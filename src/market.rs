@@ -245,7 +245,7 @@ fn now_secs() -> u64 {
 /// are sorted by name.
 pub fn generate_index(title: &str, dirs: &[PathBuf]) -> Result<MarketIndex, String> {
     let mut plugins = Vec::new();
-    let mut push_manifest = |plugins: &mut Vec<MarketEntry>, dir: &Path| {
+    let push_manifest = |plugins: &mut Vec<MarketEntry>, dir: &Path| {
         if let Some(m) = local_manifest(dir) {
             plugins.push(MarketEntry {
                 name: m.name,
