@@ -2567,7 +2567,21 @@ Press any key / click to close.";
         // edges first (parent -> node verticals; group virtual nodes included)
         let buf = f.buffer_mut();
         for node in &layout {
-            let Some(pid) = &node.parent else { continue };
+            // Members edge from their GROUP node (parent -> group -> peers),
+            // not directly from the delegating parent agent.
+            let effective_parent: Option<String> = if node.kind == GraphNodeKind::Agent {
+                reg.agents
+                    .get(&node.id)
+                    .and_then(|a| a.job_group.as_deref())
+                    .map(|gid| format!("group:{gid}"))
+                    .filter(|gid| positions.contains_key(gid))
+                    .or_else(|| node.parent.clone())
+            } else {
+                node.parent.clone()
+            };
+            let Some(pid) = &effective_parent else {
+                continue;
+            };
             let Some(&(px, py)) = positions.get(pid) else {
                 continue;
             };
@@ -3007,19 +3021,21 @@ pub fn graph_layout(reg: &Registry) -> Vec<GraphNode> {
             .iter()
             .filter_map(|id| agent_x.get(id).copied())
             .collect();
-        // Left of the leftmost member (not the mean, which overlapped the
-        // middle peer's box in the same row).
+        // Centered over members (mean x) but drawn half a row ABOVE them
+        // (y = level*7 - 4, in the gap between parent row and member row):
+        // same-row placement overlapped the middle peer's box, and
+        // left-of-members placement pushed single-peer groups offscreen.
         let x = if xs.is_empty() {
             0
         } else {
-            xs.iter().min().copied().unwrap_or(0) - 24
+            xs.iter().sum::<i32>() / xs.len() as i32
         };
         nodes.push(GraphNode {
             id: format!("group:{}", g.id),
             kind: GraphNodeKind::Group,
             level,
             x,
-            y: level as i32 * 7,
+            y: level as i32 * 7 - 4,
             parent: Some(g.parent_agent.clone()),
         });
     }
@@ -3327,8 +3343,9 @@ mod tests {
             .map(|id| layout.iter().find(|n| n.id == *id).unwrap().x)
             .collect();
         let (min_x, _max_x) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
-        // Group node sits left of the leftmost member (no same-row overlap).
-        assert!(gnode.x < min_x && gnode.x >= min_x - 48);
+        // Group node centered over members, drawn half a row above them.
+        assert!(gnode.x >= min_x && gnode.x <= *xs.iter().max().unwrap());
+        assert_eq!(gnode.y, gnode.level as i32 * 7 - 4);
         assert_eq!(layout.first().unwrap().id, main);
     }
 }
