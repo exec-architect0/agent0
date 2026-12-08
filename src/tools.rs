@@ -397,7 +397,14 @@ async fn try_module_execute(runner: &Runner, call: &ToolCall) -> Option<String> 
     None
 }
 
-pub async fn dispatch(runner: &Runner, call: &ToolCall) -> ToolOutcome {
+pub fn dispatch<'a>(
+    runner: &'a Runner,
+    call: &'a ToolCall,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolOutcome> + Send + 'a>> {
+    Box::pin(dispatch_inner(runner, call))
+}
+
+async fn dispatch_inner(runner: &Runner, call: &ToolCall) -> ToolOutcome {
     let tool = call.name.clone();
     let args = call.arguments.clone();
     let reason_check = validate_reason(&tool, &args);
@@ -852,10 +859,11 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     _ => None,
                 };
                 let mut board = runner.board.lock().await;
-                let result = match board.send(&runner.agent_id, &to, &message, &reg) {
-                    Ok(text) => Ok((text, false)),
-                    Err(e) => Ok((format!("ERROR: {e:#}"), false)),
-                };
+                let result: Result<(String, bool), anyhow::Error> =
+                    match board.send(&runner.agent_id, &to, &message, &reg) {
+                        Ok(text) => Ok((text, false)),
+                        Err(e) => Ok((format!("ERROR: {e:#}"), false)),
+                    };
                 reg.touch(&runner.agent_id);
                 // Only wake on a successful send.
                 let wake_mid = if result
