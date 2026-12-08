@@ -430,6 +430,10 @@ async fn doctor(cwd: &std::path::Path, profile: Option<&str>) -> Result<()> {
     println!("Git snapshot:\n{}", agent::git_snapshot(cwd));
     println!();
     println!(
+        "Sandbox: {} (shell/background jobs confined)",
+        cfg.sandbox_mode
+    );
+    println!(
         "Compaction: soft watermark {:.0}% of ~{} tokens (/compact or Alt+C anytime).",
         cfg.watermark * 100.0,
         cfg.context_limit_tokens

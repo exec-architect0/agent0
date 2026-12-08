@@ -983,13 +983,28 @@ pub async fn oauth_signin(
     preset: &crate::config::Preset,
 ) -> Result<String> {
     let _ = &prov.id;
-    let (auth_template, token_url) = preset
-        .oauth
-        .ok_or_else(|| anyhow!("preset '{}' does not support OAuth sign-in", preset.id))?;
+    // A custom base_url (modal/CLI override) retargets sign-in endpoints to
+    // the same host (e.g. a local/self-hosted OpenRouter-compatible auth).
+    let base = prov.base_url.trim().trim_end_matches('/');
+    let (auth_template, token_url): (String, String) = match preset.oauth {
+        Some((a, t)) => {
+            if !base.is_empty() && base != preset.base_url {
+                (
+                    format!("{base}/auth?callback_url={{redirect}}"),
+                    format!("{base}/auth/keys"),
+                )
+            } else {
+                (a.to_string(), t.to_string())
+            }
+        }
+        None => {
+            anyhow::bail!("preset '{}' does not support OAuth sign-in", preset.id)
+        }
+    };
     let (code, verifier, redirect_uri) =
-        pkce_loopback(auth_template, token_url, "agent0", "").await?;
+        pkce_loopback(&auth_template, &token_url, "agent0", "").await?;
     let resp = reqwest::Client::new()
-        .post(token_url)
+        .post(token_url.as_str())
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", &code),

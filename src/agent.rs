@@ -129,6 +129,7 @@ impl Registry {
         let p = registry_path();
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
+            crate::config::make_private_dir(parent);
         }
         let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
@@ -743,6 +744,7 @@ impl MessageBoard {
         let p = board_path();
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
+            crate::config::make_private_dir(parent);
         }
         let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;

@@ -314,6 +314,13 @@ pub struct Config {
     pub profiles: HashMap<String, Profile>,
     #[serde(default)]
     pub model_context_limits: HashMap<String, usize>,
+    /// Sandbox confinement for shell/background jobs:
+    /// "read-only" | "workspace-write" (default) | "danger-full-access".
+    #[serde(default = "default_sandbox_mode")]
+    pub sandbox_mode: String,
+}
+fn default_sandbox_mode() -> String {
+    "workspace-write".to_string()
 }
 fn default_watermark() -> f64 {
     0.78
@@ -338,6 +345,18 @@ impl Default for Config {
             permissions: PermissionsConfig::default(),
             profiles: HashMap::new(),
             model_context_limits: HashMap::new(),
+            sandbox_mode: default_sandbox_mode(),
+        }
+    }
+}
+
+impl Config {
+    /// Parsed sandbox mode (invalid values fall back to workspace-write).
+    pub fn sandbox_mode_parsed(&self) -> crate::sandbox::SandboxMode {
+        match self.sandbox_mode.trim() {
+            "read-only" => crate::sandbox::SandboxMode::ReadOnly,
+            "danger-full-access" => crate::sandbox::SandboxMode::DangerFullAccess,
+            _ => crate::sandbox::SandboxMode::WorkspaceWrite,
         }
     }
 }
@@ -347,6 +366,19 @@ pub fn clamp_watermark(v: f64) -> f64 {
         default_watermark()
     } else {
         v.clamp(0.50, 0.95)
+    }
+}
+
+/// Best-effort 0700 on a state/config directory (unix only).
+pub fn make_private_dir(p: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
     }
 }
 
@@ -409,6 +441,7 @@ impl Config {
         Ok(())
     }
     pub fn save(&self) -> Result<()> {
+        make_private_dir(&state_dir());
         let p = config_path();
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;

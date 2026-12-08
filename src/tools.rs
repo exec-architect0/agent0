@@ -648,10 +648,13 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             if command.trim().is_empty() {
                 anyhow::bail!("shell: empty command");
             }
+            let timeout_ms = arg_u64(args, "timeout_ms", 120_000);
+            let mode = runner.config.sandbox_mode_parsed();
             if args.get("run_in_background").and_then(|v| v.as_bool()) == Some(true) {
-                let rec = crate::jobs::spawn_job(&runner.agent_id, &command, &cwd)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                let rec =
+                    crate::jobs::spawn_job_confined(&runner.agent_id, &command, &cwd, Some(mode))
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e))?;
                 return Ok((
                     format!(
                         "background job {} started (status {}): {}",
@@ -660,37 +663,31 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     false,
                 ));
             }
-            let timeout_ms = arg_u64(args, "timeout_ms", 120_000);
-            let child = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(&command)
-                .current_dir(&cwd)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            // G9: user interrupt kills the child (kill_on_drop) instead of
-            // waiting out the full timeout.
-            let out = tokio::select! {
+            // Confined shell seam (dsh ctx.shell + ctx.sandbox): argv is
+            // wrapped by the sandbox backend (bwrap/seatbelt) unless the
+            // mode is danger-full-access. Interrupt drops the future and
+            // subprocess kill_on_drop kills the child/group.
+            let req = crate::shell::ShellRequest {
+                command: command.clone(),
+                cwd: cwd.clone(),
+                timeout_ms,
+                env: crate::shell::managed_env(&runner.agent_id, &cwd),
+            };
+            let outcome = tokio::select! {
                 _ = crate::agent::wait_interrupt(runner.interrupt.clone()) => {
                     anyhow::bail!("interrupted");
                 }
-                r = tokio::time::timeout(
-                    std::time::Duration::from_millis(timeout_ms),
-                    child.wait_with_output(),
-                ) => r.map_err(|_| anyhow::anyhow!("shell timed out after {timeout_ms}ms"))??,
+                r = crate::shell::exec_shell(&req, Some(mode)) => {
+                    match r {
+                        Ok(o) => o,
+                        Err(e) if e == "timed out" => {
+                            anyhow::bail!("shell timed out after {timeout_ms}ms")
+                        }
+                        Err(e) => anyhow::bail!(e),
+                    }
+                }
             };
-            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-            let err = String::from_utf8_lossy(&out.stderr).to_string();
-            if !err.is_empty() {
-                text.push_str(&format!("\n[stderr]\n{err}"));
-            }
-            text.push_str(&format!(
-                "\n[exit {} in {}]",
-                out.status.code().unwrap_or(-1),
-                cwd.display()
-            ));
-            Ok((text, false))
+            Ok((outcome.text, false))
         }
         "read_file" => {
             let path = resolve(&cwd, &arg_str(args, "path"));

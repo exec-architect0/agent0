@@ -100,6 +100,15 @@ fn tail_str(s: &str, tail_chars: usize) -> String {
 /// Spawn `command` (`sh -c`) in `cwd` as a detached background job owned by
 /// `agent_id`. Stdout and stderr are merged into the job's output ring.
 pub async fn spawn_job(agent_id: &str, command: &str, cwd: &Path) -> Result<JobRecord, String> {
+    spawn_job_confined(agent_id, command, cwd, None).await
+}
+
+pub async fn spawn_job_confined(
+    agent_id: &str,
+    command: &str,
+    cwd: &Path,
+    confine: Option<crate::sandbox::SandboxMode>,
+) -> Result<JobRecord, String> {
     if command.trim().is_empty() {
         return Err("spawn_job: empty command".to_string());
     }
@@ -148,6 +157,29 @@ pub async fn spawn_job(agent_id: &str, command: &str, cwd: &Path) -> Result<JobR
                 vec!["-c".to_string(), command.to_string()],
             )
         }
+    };
+    let (prog, prog_args) = if let Some(mode) = confine {
+        if mode == crate::sandbox::SandboxMode::DangerFullAccess {
+            (prog, prog_args)
+        } else {
+            let inner: Vec<String> = if prog == "setsid" {
+                prog_args.clone()
+            } else {
+                let mut v = vec![prog.clone()];
+                v.extend(prog_args.iter().cloned());
+                v
+            };
+            let confined = crate::sandbox::confine(mode, inner, cwd);
+            if prog == "setsid" && !confined.is_empty() {
+                (prog.clone(), confined)
+            } else if !confined.is_empty() {
+                (confined[0].clone(), confined[1..].to_vec())
+            } else {
+                (prog, prog_args)
+            }
+        }
+    } else {
+        (prog, prog_args)
     };
     let mut child = match tokio::process::Command::new(&prog)
         .args(&prog_args)
