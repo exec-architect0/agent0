@@ -296,7 +296,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             p(&[
                 ("terminal_id", s("Terminal id from terminal_open")),
                 ("tail", i("Optional tail chars to return (default 12000; 0 = all retained)")),
-            , ("wait_ms", json!({"type":"integer","description":"Wait up to this many ms for new output before returning"}))]),
+                ("wait_ms", json!({"type":"integer","description":"Wait up to this many ms for new output before returning"})),
+            ]),
             &["terminal_id"],
         ),
         meta(
