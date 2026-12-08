@@ -296,7 +296,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             p(&[
                 ("terminal_id", s("Terminal id from terminal_open")),
                 ("tail", i("Optional tail chars to return (default 12000; 0 = all retained)")),
-            ]),
+            , ("wait_ms", json!({"type":"integer","description":"Wait up to this many ms for new output before returning"}))]),
             &["terminal_id"],
         ),
         meta(
@@ -366,6 +366,28 @@ pub async fn execute(runner: &crate::agent::Runner, call: &ToolCall) -> Option<S
                 .get("tail")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_TAIL_CHARS as u64) as usize;
+            let wait_ms = call
+                .arguments
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(10_000);
+            if wait_ms > 0 {
+                if let Some(initial) = read_terminal(&terminal_id, usize::MAX) {
+                    let start_len = initial.len();
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                    while std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        let grown = read_terminal(&terminal_id, usize::MAX)
+                            .map(|s| s.len() > start_len)
+                            .unwrap_or(false);
+                        if grown {
+                            break;
+                        }
+                    }
+                }
+            }
             match read_terminal(&terminal_id, tail) {
                 Some(out) if out.is_empty() => Some("(no output yet)".to_string()),
                 Some(out) => Some(out),

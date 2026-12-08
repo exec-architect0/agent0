@@ -331,6 +331,28 @@ fn title_from_prompt(prompt: &str) -> String {
 }
 
 fn prompt_param_text(params: &Value) -> String {
+    // Upstream dsh SDK: {sessionId, contentBlocks:[{type:"text",text},...]}.
+    if let Some(blocks) = params.get("contentBlocks").and_then(|v| v.as_array()) {
+        let mut out = String::new();
+        for b in blocks {
+            match b.get("type").and_then(|v| v.as_str()) {
+                Some("text") => {
+                    if let Some(s) = b.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(s);
+                    }
+                }
+                Some("image") => out.push_str("[image]"),
+                _ => {
+                    if let Some(s) = b.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(s);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
     match params.get("prompt") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(items)) => items
@@ -531,7 +553,10 @@ pub async fn serve_stdio(host: SdkHost) -> Result<()> {
                         sessions.insert(session_id.clone(), sess);
                         write_frame(
                             &mut stdout,
-                            &result_frame(id, json!({"text": text, "sessionId": session_id})),
+                            &result_frame(
+                                id,
+                                json!({"text": text, "sessionId": session_id, "messageId": format!("msg-{}", uuid::Uuid::new_v4().simple())}),
+                            ),
                         )
                         .await?;
                     }
@@ -551,6 +576,66 @@ pub async fn serve_stdio(host: SdkHost) -> Result<()> {
                 }
             }
             "session/query" => {
+                // Upstream: query submits contentBlocks like prompt and returns
+                // {kind:"prompt", messageId}. Info-only query (no blocks) keeps
+                // our compat shape below.
+                let qtext = prompt_param_text(&params);
+                if !qtext.trim().is_empty() {
+                    let requested = str_param(&params, "sessionId")
+                        .or_else(|| str_param(&params, "session_id"));
+                    let effective_provider = provider_override(&host, &params);
+                    let has_override =
+                        params.get("provider").is_some() || params.get("model").is_some();
+                    match ensure_session(
+                        &host,
+                        &mut sessions,
+                        requested.as_deref(),
+                        &qtext,
+                        effective_provider,
+                        has_override,
+                    )
+                    .await
+                    {
+                        Ok(session_id) => {
+                            if let Some(mut sess) = sessions.remove(&session_id) {
+                                match run_session_prompt(&mut sess, &qtext).await {
+                                    Ok(outcome) => {
+                                        let text = outcome.text.clone();
+                                        let mid = format!("msg-{}", uuid::Uuid::new_v4().simple());
+                                        sessions.insert(session_id.clone(), sess);
+                                        write_frame(
+                                            &mut stdout,
+                                            &result_frame(
+                                                id,
+                                                json!({"kind": "prompt", "messageId": mid, "sessionId": session_id, "text": text}),
+                                            ),
+                                        )
+                                        .await?;
+                                    }
+                                    Err(e) => {
+                                        sessions.insert(session_id.clone(), sess);
+                                        write_frame(
+                                            &mut stdout,
+                                            &error_frame(id, -32000, &format!("{e:#}")),
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            } else {
+                                write_frame(
+                                    &mut stdout,
+                                    &error_frame(id, -32602, "session not found"),
+                                )
+                                .await?;
+                            }
+                        }
+                        Err(e) => {
+                            write_frame(&mut stdout, &error_frame(id, -32000, &format!("{e:#}")))
+                                .await?;
+                        }
+                    }
+                    continue;
+                }
                 match str_param(&params, "sessionId").or_else(|| str_param(&params, "session_id")) {
                     Some(sid) => match sessions.get(&sid) {
                         Some(sess) => {
@@ -651,9 +736,21 @@ pub async fn serve_stdio(host: SdkHost) -> Result<()> {
             "session/working-directory/set" => {
                 let sid =
                     str_param(&params, "sessionId").or_else(|| str_param(&params, "session_id"));
-                let new_cwd = str_param(&params, "cwd").map(PathBuf::from);
+                let new_cwd = str_param(&params, "path")
+                    .or_else(|| str_param(&params, "cwd"))
+                    .map(PathBuf::from);
                 match (sid, new_cwd) {
                     (Some(sid), Some(new_cwd)) => {
+                        // Relative paths resolve against the session's cwd (upstream).
+                        let new_cwd = if new_cwd.is_absolute() {
+                            new_cwd
+                        } else {
+                            let base = sessions
+                                .get(&sid)
+                                .map(|s| s.cwd.clone())
+                                .unwrap_or_else(|| host.cwd.clone());
+                            base.join(&new_cwd)
+                        };
                         if !sessions.contains_key(&sid) {
                             // Resume from the registry directly at the new cwd.
                             match registry_agent_cwd(&host, &sid).await {
@@ -703,7 +800,7 @@ pub async fn serve_stdio(host: SdkHost) -> Result<()> {
                     _ => {
                         write_frame(
                             &mut stdout,
-                            &error_frame(id, -32602, "invalid params: sessionId and cwd required"),
+                            &error_frame(id, -32602, "invalid params: sessionId and path required"),
                         )
                         .await?;
                     }

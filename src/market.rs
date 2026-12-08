@@ -245,7 +245,7 @@ fn now_secs() -> u64 {
 /// are sorted by name.
 pub fn generate_index(title: &str, dirs: &[PathBuf]) -> Result<MarketIndex, String> {
     let mut plugins = Vec::new();
-    for dir in dirs {
+    let mut push_manifest = |plugins: &mut Vec<MarketEntry>, dir: &Path| {
         if let Some(m) = local_manifest(dir) {
             plugins.push(MarketEntry {
                 name: m.name,
@@ -260,8 +260,27 @@ pub fn generate_index(title: &str, dirs: &[PathBuf]) -> Result<MarketIndex, Stri
                 repo: m.repo,
             });
         }
+    };
+    for dir in dirs {
+        if local_manifest(dir).is_some() {
+            push_manifest(&mut plugins, dir);
+            continue;
+        }
+        // Parent-of-plugins layout: scan immediate subdirectories.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                push_manifest(&mut plugins, &sub);
+            }
+        }
     }
     plugins.sort_by(|a, b| a.name.cmp(&b.name));
+    plugins.dedup_by(|a, b| a.name == b.name);
     Ok(MarketIndex {
         version: 1,
         title: title.to_string(),
@@ -270,7 +289,6 @@ pub fn generate_index(title: &str, dirs: &[PathBuf]) -> Result<MarketIndex, Stri
     })
 }
 
-/// Write an index as pretty JSON, atomically (temp file + rename).
 pub fn write_index(index: &MarketIndex, out: &Path) -> Result<(), String> {
     let body =
         serde_json::to_string_pretty(index).map_err(|e| format!("serialize market index: {e}"))?;

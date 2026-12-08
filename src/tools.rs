@@ -62,7 +62,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
 
     let mut defs = vec![
         exec("shell", "Run a shell command (sh -c) in the working directory. Output is logged unstripped; truncated preview goes to the notebook.",
-            p(&[("command", s("Shell command line")), ("timeout_ms", i("Optional timeout ms (default 120000)"))]), &["command"]),
+            p(&[("command", s("Shell command line")), ("timeout_ms", i("Optional timeout ms (default 120000)")), ("run_in_background", json!({"type":"boolean","description":"Run as a background job instead of waiting (use job_list/job_output/job_kill); returns job id immediately"}))]), &["command"]),
         exec("read_file", "Read a file (optionally line-sliced).",
             p(&[("path", s("File path")), ("start_line", i("1-indexed start line")), ("end_line", i("1-indexed end line, inclusive"))]), &["path"]),
         exec("write_file", "Write (create/overwrite) a file with content.",
@@ -647,6 +647,18 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             let command = arg_str(args, "command");
             if command.trim().is_empty() {
                 anyhow::bail!("shell: empty command");
+            }
+            if args.get("run_in_background").and_then(|v| v.as_bool()) == Some(true) {
+                let rec = crate::jobs::spawn_job(&runner.agent_id, &command, &cwd)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                return Ok((
+                    format!(
+                        "background job {} started (status {}): {}",
+                        rec.id, rec.status, rec.command
+                    ),
+                    false,
+                ));
             }
             let timeout_ms = arg_u64(args, "timeout_ms", 120_000);
             let child = tokio::process::Command::new("sh")

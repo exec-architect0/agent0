@@ -326,10 +326,23 @@ async fn run_headless(cwd: &std::path::Path, prompt: &str, profile: Option<&str>
     } else {
         prompt.to_string()
     };
-    let out = runner
-        .run_turn(&mut history, &effective, None)
-        .await
-        .context("agent run")?;
+    let out = match runner.run_turn(&mut history, &effective, None).await {
+        Ok(out) => {
+            let mut reg = runner.registry.lock().await;
+            let _ = reg.complete_agent(&agent_id);
+            out
+        }
+        Err(e) => {
+            let mut reg = runner.registry.lock().await;
+            if let Some(a) = reg.agents.get_mut(&agent_id) {
+                if a.status == crate::agent::AgentStatus::Running {
+                    a.status = crate::agent::AgentStatus::Stopped;
+                }
+            }
+            let _ = reg.save();
+            return Err(e).context("agent run");
+        }
+    };
     println!("{}", out.text);
     if out.compacted {
         eprintln!("[context was compacted at the soft watermark]");
