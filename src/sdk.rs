@@ -287,7 +287,7 @@ pub fn provider_override(host: &SdkHost, params: &Value) -> ProviderConfig {
                 .filter(|s| !s.is_empty())
             {
                 // A configured provider wins over partial fields.
-                if let Some(found) = host.config.providers.iter().find(|p| &p.id == id) {
+                if let Some(found) = host.config.providers.iter().find(|p| p.id == *id) {
                     provider = found.clone();
                 } else {
                     provider.id = id.to_string();

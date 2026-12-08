@@ -766,9 +766,8 @@ fn fold_stats(events: &[Envelope]) -> Value {
 }
 
 /// Named registry of pure `&[Envelope] -> Value` projections.
-#[derive(Clone, Default)]
 pub type ProjectionFn = Arc<dyn Fn(&[Envelope]) -> Value + Send + Sync>;
-
+#[derive(Clone, Default)]
 pub struct ProjectionRegistry {
     projections: HashMap<String, ProjectionFn>,
 }

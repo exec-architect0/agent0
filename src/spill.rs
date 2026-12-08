@@ -197,6 +197,7 @@ pub async fn execute(_runner: &Runner, _call: &ToolCall) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn temp_store() -> (SpillStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
