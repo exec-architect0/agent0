@@ -64,13 +64,13 @@ pub fn seatbelt_profile(mode: SandboxMode, workspace: &Path) -> String {
         SandboxMode::DangerFullAccess => "(version 1)(allow default)".to_string(),
         SandboxMode::ReadOnly => "(version 1)(allow default)(deny file-write*)(\
              allow file-write-subpath \"/tmp\")\
-             (allow file-write-subpath \"/private/tmp\")"
+             (allow file-write* (subpath \"/private/tmp\"))"
             .to_string(),
         SandboxMode::WorkspaceWrite => format!(
             "(version 1)(allow default)(deny file-write*)\
-             (allow file-write-subpath \"{ws}\")\
-             (allow file-write-subpath \"/tmp\")\
-             (allow file-write-subpath \"/private/tmp\")"
+             (allow file-write* (subpath \"{ws}\"))\
+             (allow file-write* (subpath \"/tmp\"))\
+             (allow file-write* (subpath \"/private/tmp\"))"
         ),
     }
 }
