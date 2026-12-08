@@ -409,14 +409,17 @@ async fn ensure_session(
             sessions.insert(id.to_string(), sess);
             return Ok(id.to_string());
         }
-        // Unknown id: fall through and create a fresh agent; the
-        // returned (generated) sessionId is authoritative.
+        // Unknown id: lazily create the agent+session pair BOUND TO the
+        // client-supplied sessionId (upstream SDK identity semantics).
     }
     let cwd = host.cwd.clone();
     let agent_id = create_main_agent(host, &cwd, &title_from_prompt(first_prompt)).await;
     let sess = LiveSession::new(host, agent_id.clone(), cwd, provider)?;
-    sessions.insert(agent_id.clone(), sess);
-    Ok(agent_id)
+    let key = requested
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| agent_id.clone());
+    sessions.insert(key.clone(), sess);
+    Ok(key)
 }
 
 pub async fn serve_stdio(host: SdkHost) -> Result<()> {

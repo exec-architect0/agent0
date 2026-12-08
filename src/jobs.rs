@@ -123,9 +123,34 @@ pub async fn spawn_job(agent_id: &str, command: &str, cwd: &Path) -> Result<JobR
         .unwrap_or_else(|p| p.into_inner())
         .insert(id.clone(), String::new());
 
-    let mut child = match tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    // Spawn in its own session/process group (Linux setsid) so job_kill can
+    // SIGKILL the whole tree, not just the `sh -c` wrapper (grandchildren
+    // like `sleep`/`node server` otherwise survive as orphans).
+    let (prog, prog_args): (String, Vec<String>) = {
+        #[cfg(target_os = "linux")]
+        {
+            if crate::config::which("setsid").is_some() {
+                (
+                    "setsid".to_string(),
+                    vec!["sh".to_string(), "-c".to_string(), command.to_string()],
+                )
+            } else {
+                (
+                    "sh".to_string(),
+                    vec!["-c".to_string(), command.to_string()],
+                )
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (
+                "sh".to_string(),
+                vec!["-c".to_string(), command.to_string()],
+            )
+        }
+    };
+    let mut child = match tokio::process::Command::new(&prog)
+        .args(&prog_args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -269,10 +294,23 @@ fn kill_inner(id: &str) -> bool {
             None => return false,
         }
     };
+    let pid = {
+        let child = handle.lock().unwrap_or_else(|p| p.into_inner());
+        child.id()
+    };
     let ok = {
         let mut child = handle.lock().unwrap_or_else(|p| p.into_inner());
         child.start_kill().is_ok()
     };
+    // SIGKILL the process group (negative pid) so grandchildren die too.
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     if ok {
         let mut map = jobs_map().lock().unwrap_or_else(|p| p.into_inner());
         if let Some(rec) = map.get_mut(id) {
