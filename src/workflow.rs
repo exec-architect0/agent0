@@ -161,7 +161,7 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
             "workflow",
             &prompts,
             &[],
-            false,
+            true,
             &runner.cwd,
         )
         .map_err(|e| format!("workflow: create_job_group failed: {e}"))?

@@ -3007,10 +3007,12 @@ pub fn graph_layout(reg: &Registry) -> Vec<GraphNode> {
             .iter()
             .filter_map(|id| agent_x.get(id).copied())
             .collect();
+        // Left of the leftmost member (not the mean, which overlapped the
+        // middle peer's box in the same row).
         let x = if xs.is_empty() {
             0
         } else {
-            xs.iter().sum::<i32>() / xs.len() as i32
+            xs.iter().min().copied().unwrap_or(0) - 24
         };
         nodes.push(GraphNode {
             id: format!("group:{}", g.id),

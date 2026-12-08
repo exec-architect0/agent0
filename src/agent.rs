@@ -194,7 +194,9 @@ impl Registry {
             None
         };
         let peer_ids: Vec<String> = peer_tasks.iter().map(|_| self.next_id("agent")).collect();
-        let want_worktrees = worktree_isolated && peer_tasks.len() > 1;
+        // Honour explicit worktree isolation even for a single peer: the
+        // caller defaults this to len>1, but explicit=true must mean true.
+        let want_worktrees = worktree_isolated;
         let mut worktree_by_peer: HashMap<String, String> = HashMap::new();
         if want_worktrees {
             let mut created: Vec<String> = Vec::new();
@@ -1088,6 +1090,17 @@ impl Runner {
                     board.deliver_pending(&self.agent_id)
                 };
                 if !delivered.is_empty() {
+                    // Preserve delivered mail in the canonical notebook +
+                    // raw log too (not only board.json / model view).
+                    {
+                        let mut nb = self.notebook.lock().await;
+                        nb.append_note(
+                            "board_delivery",
+                            None,
+                            "run-then-deliver delivery",
+                            &delivered,
+                        );
+                    }
                     tool_text.push_str(&format!("\n\n{delivered}"));
                 }
                 // G2 defer: never compact mid-batch (would orphan the tool

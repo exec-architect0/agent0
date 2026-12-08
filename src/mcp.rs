@@ -1086,17 +1086,19 @@ fn normalize_opencode_mcp(obj: &Value) -> Vec<McpServerConfig> {
             ..Default::default()
         };
         if typ == "remote" || cfg.get("url").is_some() {
-            server.transport = cfg
-                .get("type")
-                .and_then(|t| t.as_str())
-                .filter(|t| *t == "sse")
-                .map(|_| "sse".to_string())
-                .unwrap_or_else(|| "http".to_string());
             server.url = cfg
                 .get("url")
                 .and_then(|u| u.as_str())
                 .unwrap_or("")
                 .to_string();
+            // OpenCode remote servers come in SSE and streamable-HTTP
+            // flavours under type:"remote"; a /sse endpoint path selects
+            // the persistent SSE transport, everything else HTTP.
+            server.transport = if typ == "sse" || server.url.ends_with("/sse") {
+                "sse".to_string()
+            } else {
+                "http".to_string()
+            };
         } else {
             server.transport = "stdio".to_string();
             match cfg.get("command") {

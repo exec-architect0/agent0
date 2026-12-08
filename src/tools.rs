@@ -1054,7 +1054,14 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     Err(e) => spawn_failures.push(format!("{pid}: {e:#}")),
                 }
             }
-            Ok((format!("job group {gid} RUNNING\nmonitor: {}\npeers: {}\nworktree_isolated: {} disjoint_paths: {:?}{}{}", monitor.as_deref().unwrap_or("(none — single agent)"), spawned.join(", "), worktree_iso, disjoint, alignment_note, if spawn_failures.is_empty() { String::new() } else { format!("\nspawn failures: {}", spawn_failures.join("; ")) }), false))
+            let actual_worktree_iso = {
+                let reg = runner.registry.lock().await;
+                reg.groups
+                    .get(&gid)
+                    .map(|g| g.worktree_isolated)
+                    .unwrap_or(worktree_iso)
+            };
+            Ok((format!("job group {gid} RUNNING\nmonitor: {}\npeers: {}\nworktree_isolated: {} disjoint_paths: {:?}{}{}", monitor.as_deref().unwrap_or("(none — single agent)"), spawned.join(", "), actual_worktree_iso, disjoint, alignment_note, if spawn_failures.is_empty() { String::new() } else { format!("\nspawn failures: {}", spawn_failures.join("; ")) }), false))
         }
         "escalate_to_lead" => {
             let message = arg_str(args, "message");
