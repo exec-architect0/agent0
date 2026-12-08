@@ -1,0 +1,2268 @@
+//! Interactive TUI (ratatui + crossterm, mouse capture):
+//! - Multi-chat sidebar (collapsible) + tab bar: +New Chat, pinning,
+//!   running spinner, unread dot.
+//! - /compact (+ Alt+C) manual compaction; soft-watermark auto-compaction in runner.
+//! - Dead-simple Provider Setup Modal: pick preset, paste key, (optional
+//!   base URL/model override), auto-discover models, pick, done. No file editing.
+//! - Agent Graph (`G`): full-screen topology, mouse drag pan + HJKL/arrows,
+//!   click node -> live inspector (status/task/streaming notebook tail)
+//!   with Pause/Stop/Wake/Archive buttons + keybinds.
+
+use crate::agent::{notebook_root, Registry, Runner};
+use crate::config::{discover_models, presets, Config, Preset};
+use crate::notebook::Notebook;
+use crate::provider::ChatMessage;
+use anyhow::Result;
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::{Frame, Terminal};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Stdout;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch, Mutex};
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisplayMsg {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSession {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub messages: Vec<DisplayMsg>,
+    #[serde(default)]
+    pub history: Vec<ChatMessage>,
+    pub agent_id: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub streaming: String,
+    #[serde(default)]
+    pub last_usage: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedChats {
+    #[serde(default)]
+    chats: Vec<ChatSession>,
+    #[serde(default)]
+    active_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum View {
+    Chat,
+    Graph,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ModalStage {
+    Presets,
+    Fields,
+    Models,
+    Working,
+}
+
+#[derive(Clone)]
+struct ProviderModal {
+    preset_idx: usize,
+    field: usize, // 0 api_key, 1 base_url, 2 model
+    api_key: String,
+    base_url: String,
+    model: String,
+    stage: ModalStage,
+    discovered: Vec<String>,
+    discovered_idx: usize,
+    msg: String,
+    discover_failed: bool,
+    seq: u64,
+}
+
+impl ProviderModal {
+    fn new() -> Self {
+        Self {
+            preset_idx: 0,
+            field: 0,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            stage: ModalStage::Presets,
+            discovered: vec![],
+            discovered_idx: 0,
+            msg: String::new(),
+            discover_failed: false,
+            seq: 0,
+        }
+    }
+    fn preset(&self) -> Preset {
+        let ps = presets();
+        ps[self.preset_idx.min(ps.len() - 1)].clone()
+    }
+}
+
+enum AppEvent {
+    Delta {
+        chat_id: String,
+        text: String,
+    },
+    TurnDone {
+        chat_id: String,
+        text: String,
+        history: Vec<ChatMessage>,
+        usage: usize,
+        compacted: bool,
+    },
+    TurnError {
+        chat_id: String,
+        error: String,
+    },
+    CompactDone {
+        chat_id: String,
+        text: String,
+        history: Vec<ChatMessage>,
+    },
+    Discovered {
+        models: Result<Vec<String>>,
+        modal_snapshot: ProviderModal,
+    },
+    Msg(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum GraphAction {
+    Pause,
+    Stop,
+    Wake,
+    Archive,
+}
+
+pub struct App {
+    config: Config,
+    chats: Vec<ChatSession>,
+    active_id: String,
+    input: String,
+    cursor: usize, // char index
+    input_history: Vec<String>,
+    view: View,
+    sidebar_collapsed: bool,
+    scroll: u16,
+    tick: u64,
+    status: String,
+    provider_open: bool,
+    modal: ProviderModal,
+    // graph
+    graph_offset: (i32, i32),
+    graph_selected: Option<String>,
+    graph_last_mouse: Option<(u16, u16)>,
+    // shared runtime state
+    registry: Arc<Mutex<Registry>>,
+    board: Arc<Mutex<crate::agent::MessageBoard>>,
+    interrupt_tx: watch::Sender<bool>,
+    tx: mpsc::UnboundedSender<AppEvent>,
+    rx: mpsc::UnboundedReceiver<AppEvent>,
+    runtime_handle: tokio::runtime::Handle,
+    // click targets recorded during draw
+    tab_rects: Vec<(Rect, String)>,
+    sidebar_rects: Vec<(Rect, String)>,
+    new_chat_rect: Option<Rect>,
+    collapse_rect: Option<Rect>,
+    node_rects: Vec<(Rect, String)>,
+    button_rects: Vec<(Rect, GraphAction)>,
+    modal_preset_rects: Vec<(usize, Rect)>,
+    modal_button_rects: Vec<(Rect, String)>,
+    should_quit: bool,
+    cwd: std::path::PathBuf,
+    reg_cache: Option<(Registry, u64)>,
+}
+
+fn chats_path() -> std::path::PathBuf {
+    crate::config::state_dir().join("chats.json")
+}
+
+impl App {
+    pub fn new(handle: tokio::runtime::Handle, cwd: std::path::PathBuf) -> Result<Self> {
+        let mut config = Config::load();
+        config.env_seeded();
+        let _ = config.save();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (interrupt_tx, _rx) = watch::channel(false);
+        let registry = Arc::new(Mutex::new(Registry::load()?));
+        let board = Arc::new(Mutex::new(crate::agent::MessageBoard::load()));
+
+        let persisted: PersistedChats = {
+            let p = chats_path();
+            if p.exists() {
+                serde_json::from_str(&std::fs::read_to_string(&p).unwrap_or_default())
+                    .unwrap_or_default()
+            } else {
+                PersistedChats::default()
+            }
+        };
+        let mut app = Self {
+            config,
+            chats: persisted.chats,
+            active_id: persisted.active_id,
+            input: String::new(),
+            cursor: 0,
+            input_history: Vec::new(),
+            view: View::Chat,
+            sidebar_collapsed: false,
+            scroll: 0,
+            tick: 0,
+            status: String::new(),
+            provider_open: false,
+            modal: ProviderModal::new(),
+            graph_offset: (0, 0),
+            graph_selected: None,
+            graph_last_mouse: None,
+            registry,
+            board,
+            interrupt_tx,
+            tx,
+            rx,
+            runtime_handle: handle,
+            tab_rects: vec![],
+            sidebar_rects: vec![],
+            new_chat_rect: None,
+            collapse_rect: None,
+            node_rects: vec![],
+            button_rects: vec![],
+            modal_preset_rects: vec![],
+            modal_button_rects: vec![],
+            should_quit: false,
+            cwd,
+            reg_cache: None,
+        };
+        if app.chats.is_empty() {
+            app.new_chat_inner("Main chat");
+        }
+        if app.chats.iter().all(|c| c.id != app.active_id) {
+            app.active_id = app.chats[0].id.clone();
+        }
+        if !app.config.has_usable_provider() {
+            app.provider_open = true;
+            app.modal.msg = "No provider configured yet — paste an API key to get started. Nothing to edit by hand.".into();
+        }
+        Ok(app)
+    }
+
+    fn active_idx(&self) -> usize {
+        self.chats
+            .iter()
+            .position(|c| c.id == self.active_id)
+            .unwrap_or(0)
+    }
+    fn active(&self) -> &ChatSession {
+        &self.chats[self.active_idx()]
+    }
+    fn active_mut(&mut self) -> &mut ChatSession {
+        let i = self.active_idx();
+        &mut self.chats[i]
+    }
+
+    fn save_chats(&self) {
+        let p = chats_path();
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = PersistedChats {
+            chats: self.chats.clone(),
+            active_id: self.active_id.clone(),
+        };
+        if let Ok(s) = serde_json::to_string_pretty(&body) {
+            // Atomic tmp+rename: a crash mid-write must not corrupt all chats.
+            let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+
+    fn new_chat_inner(&mut self, title: &str) -> String {
+        let id = format!("chat-{}", uuid::Uuid::new_v4().simple());
+        let agent_id = format!("agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let prov = self.config.active();
+        let chat = ChatSession {
+            id: id.clone(),
+            title: title.to_string(),
+            pinned: false,
+            unread: false,
+            running: false,
+            messages: vec![DisplayMsg { role: "system".into(), text: format!("New chat. Agent {agent_id} (Level 0). Type a message, /help for commands, G for the agent graph.") }],
+            history: vec![],
+            agent_id: agent_id.clone(),
+            provider_id: prov.as_ref().map(|p| p.id.clone()).unwrap_or_default(),
+            model: prov.as_ref().map(|p| p.model.clone()).unwrap_or_default(),
+            streaming: String::new(),
+            last_usage: 0,
+        };
+        self.chats.push(chat);
+        self.active_id = id.clone();
+        // Register agent in shared registry (async task) with predetermined id.
+        let registry = self.registry.clone();
+        let cwd = self.cwd.clone();
+        let title2 = title.to_string();
+        self.runtime_handle.spawn(async move {
+            let mut reg = registry.lock().await;
+            if !reg.agents.contains_key(&agent_id) {
+                reg.agents.insert(
+                    agent_id.clone(),
+                    crate::agent::AgentState {
+                        id: agent_id.clone(),
+                        level: 0,
+                        parent: None,
+                        job_group: None,
+                        title: title2.clone(),
+                        task: title2,
+                        status: crate::agent::AgentStatus::Running,
+                        cwd: cwd.display().to_string(),
+                        worktree: None,
+                        notebook_dir: notebook_root().join(&agent_id).display().to_string(),
+                        is_monitor: false,
+                        paused_mid_run: false,
+                        created_unix: crate::config::now_unix(),
+                        last_activity_unix: crate::config::now_unix(),
+                        wake_note: None,
+                    },
+                );
+                reg.counter += 1;
+                let _ = reg.save();
+            }
+        });
+        self.save_chats();
+        id
+    }
+
+    fn provider_for_chat(&self, chat: &ChatSession) -> Option<crate::config::ProviderConfig> {
+        let mut cfg = self.config.clone();
+        if !chat.provider_id.is_empty() && chat.provider_id != cfg.active_provider {
+            cfg.active_provider = chat.provider_id.clone();
+        }
+        if !chat.model.is_empty() {
+            cfg.active_model = chat.model.clone();
+        }
+        cfg.active()
+    }
+
+    fn system_prompt(&self) -> String {
+        crate::agent::build_system_prompt(&self.cwd)
+    }
+
+    fn submit_input(&mut self) {
+        let raw = self.input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.input_history.push(raw.clone());
+        self.input.clear();
+        self.cursor = 0;
+        self.scroll = 0;
+
+        if let Some(cmd) = raw.strip_prefix('/') {
+            let cmd_name = cmd.split_whitespace().next().unwrap_or("");
+            match cmd_name {
+                "compact" | "compress" => {
+                    self.start_compaction();
+                    return;
+                }
+                "new" => {
+                    self.new_chat_inner("New chat");
+                    return;
+                }
+                "provider" | "providers" => {
+                    self.provider_open = true;
+                    self.modal.stage = ModalStage::Presets;
+                    return;
+                }
+                "graph" => {
+                    self.view = View::Graph;
+                    return;
+                }
+                "help" => {
+                    self.view = View::Help;
+                    return;
+                }
+                "pin" => {
+                    let c = self.active_mut();
+                    c.pinned = !c.pinned;
+                    let v = c.pinned;
+                    self.status = format!("chat {}pinned", if v { "" } else { "un" });
+                    self.save_chats();
+                    return;
+                }
+                "clear" => {
+                    let c = self.active_mut();
+                    c.messages.clear();
+                    c.history.clear();
+                    c.messages.push(DisplayMsg { role: "system".into(), text: "Context cleared (notebook + raw log preserved on disk; use notebook tools to revisit).".into() });
+                    self.save_chats();
+                    return;
+                }
+                "model" => {
+                    let m = cmd.split_whitespace().nth(1).unwrap_or("").to_string();
+                    if !m.is_empty() {
+                        self.active_mut().model = m.clone();
+                        self.config.active_model = m.clone();
+                        let _ = self.config.save();
+                        self.status = format!("model -> {m}");
+                    }
+                    return;
+                }
+                "quit" | "exit" => {
+                    self.should_quit = true;
+                    return;
+                }
+                _ => {
+                    if let Some(tmpl) = crate::skills::slash_command_template(&self.cwd, cmd_name) {
+                        let rest = cmd[cmd_name.len()..].trim();
+                        let prompt = if rest.is_empty() {
+                            tmpl
+                        } else {
+                            format!("{tmpl}\n\n{rest}")
+                        };
+                        self.start_turn(prompt, true);
+                        return;
+                    }
+                    // unknown slash: fall through as a normal message
+                }
+            }
+        }
+        self.start_turn(raw, true);
+    }
+
+    fn start_turn(&mut self, prompt: String, echo: bool) {
+        let chat = self.active().clone();
+        if chat.running {
+            self.status = "chat is running — Ctrl-C to hard-interrupt".into();
+            return;
+        }
+        let Some(provider) = self.provider_for_chat(&chat) else {
+            self.provider_open = true;
+            self.modal.msg = "Add a provider first (paste an API key).".into();
+            return;
+        };
+        if echo {
+            let c = self.active_mut();
+            if c.messages.len() == 1 && c.title == "New chat" {
+                c.title = truncate_title(&prompt);
+            }
+            c.messages.push(DisplayMsg {
+                role: "user".into(),
+                text: prompt.clone(),
+            });
+            c.running = true;
+            c.streaming.clear();
+            c.unread = false;
+        }
+        let _ = self.interrupt_tx.send(false);
+        let tx = self.tx.clone();
+        let registry = self.registry.clone();
+        let board = self.board.clone();
+        let interrupt = self.interrupt_tx.subscribe();
+        let cwd = self.cwd.clone();
+        let agent_id = chat.agent_id.clone();
+        let chat_id = chat.id.clone();
+        let history = chat.history.clone();
+        let system_prompt = self.system_prompt();
+        let config = self.config.clone();
+        self.runtime_handle.spawn(async move {
+            let nb = match Notebook::open(&agent_id, &notebook_root()) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::TurnError {
+                        chat_id,
+                        error: format!("{e:#}"),
+                    });
+                    return;
+                }
+            };
+            let runner = Runner {
+                agent_id: agent_id.clone(),
+                provider,
+                cwd,
+                notebook: Arc::new(Mutex::new(nb)),
+                board,
+                registry,
+                config,
+                interrupt,
+                system_prompt,
+                max_steps: 60,
+            };
+            let (dtx, mut drx) = mpsc::channel::<String>(128);
+            let tx2 = tx.clone();
+            let cid2 = chat_id.clone();
+            tokio::spawn(async move {
+                while let Some(t) = drx.recv().await {
+                    let _ = tx2.send(AppEvent::Delta {
+                        chat_id: cid2.clone(),
+                        text: t,
+                    });
+                }
+            });
+            let mut hist = history;
+            if hist.is_empty() {
+                hist.push(ChatMessage::system(&runner.system_prompt));
+            }
+            match runner.run_turn(&mut hist, &prompt, Some(dtx)).await {
+                Ok(out) => {
+                    let _ = tx.send(AppEvent::TurnDone {
+                        chat_id,
+                        text: out.text,
+                        history: out.history,
+                        usage: out.usage_tokens,
+                        compacted: out.compacted,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::TurnError {
+                        chat_id,
+                        error: format!("{e:#}"),
+                    });
+                }
+            }
+        });
+        self.save_chats();
+    }
+
+    fn start_compaction(&mut self) {
+        let chat = self.active().clone();
+        if chat.running {
+            self.status = "running — wait or Ctrl-C first".into();
+            return;
+        }
+        let Some(provider) = self.provider_for_chat(&chat) else {
+            self.provider_open = true;
+            return;
+        };
+        let c = self.active_mut();
+        c.running = true;
+        c.messages.push(DisplayMsg {
+            role: "system".into(),
+            text: "Compacting (out-of-band compaction agent over notebook + reasons)…".into(),
+        });
+        let tx = self.tx.clone();
+        let registry = self.registry.clone();
+        let board = self.board.clone();
+        let interrupt = self.interrupt_tx.subscribe();
+        let cwd = self.cwd.clone();
+        let agent_id = chat.agent_id.clone();
+        let chat_id = chat.id.clone();
+        let history = chat.history.clone();
+        let system_prompt = self.system_prompt();
+        let config = self.config.clone();
+        self.runtime_handle.spawn(async move {
+            let nb = match Notebook::open(&agent_id, &notebook_root()) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let runner = Runner {
+                agent_id,
+                provider,
+                cwd,
+                notebook: Arc::new(Mutex::new(nb)),
+                board,
+                registry,
+                config,
+                interrupt,
+                system_prompt,
+                max_steps: 1,
+            };
+            match runner.compact(&history).await {
+                Ok((handoff, boot)) => {
+                    let _ = tx.send(AppEvent::CompactDone {
+                        chat_id,
+                        text: handoff.render(),
+                        history: boot,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::TurnError {
+                        chat_id,
+                        error: format!("compaction: {e:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Cached registry snapshot for the graph (refresh ~2s), avoiding
+    /// per-frame disk IO in draw (audit fix).
+    fn graph_registry(&mut self) -> Registry {
+        let fresh = self
+            .reg_cache
+            .as_ref()
+            .map(|(_, tick)| self.tick.saturating_sub(*tick) < 20)
+            .unwrap_or(false);
+        if !fresh {
+            let reg = Registry::load().unwrap_or_default();
+            self.reg_cache = Some((reg, self.tick));
+        }
+        self.reg_cache.as_ref().unwrap().0.clone()
+    }
+
+    fn graph_action(&mut self, action: GraphAction) {
+        let Some(agent_id) = self.graph_selected.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let registry = self.registry.clone();
+        let board = self.board.clone();
+        let provider = self.config.active();
+        let config = self.config.clone();
+        let system_prompt = self.system_prompt();
+        let interrupt = self.interrupt_tx.subscribe();
+        self.runtime_handle.spawn(async move {
+            let mut reg = registry.lock().await;
+            let msg = match action {
+                GraphAction::Pause => reg.pause_agent(&agent_id),
+                GraphAction::Stop => reg.stop_agent(&agent_id),
+                GraphAction::Wake => {
+                    if provider.is_none() {
+                        // Do NOT flip registry to RUNNING with nothing to spawn (zombie guard).
+                        Ok(format!(
+                            "cannot wake {agent_id}: no provider configured (open /provider)"
+                        ))
+                    } else {
+                        let wake = reg.wake_agent(&agent_id);
+                        // respawn the preserved agent's task so Wake actually continues it
+                        if wake.is_ok() {
+                            if let (Some(prov), Some(a)) =
+                                (provider.clone(), reg.agents.get(&agent_id).cloned())
+                            {
+                                let prompt = match &a.wake_note {
+                                    Some(n) => format!("{}\n\n{n}", a.task),
+                                    None => a.task.clone(),
+                                };
+                                let cwd = std::path::PathBuf::from(&a.cwd);
+                                drop(reg);
+                                match crate::agent::spawn_subagent(
+                                    &agent_id,
+                                    &prompt,
+                                    cwd,
+                                    prov,
+                                    config,
+                                    registry.clone(),
+                                    board.clone(),
+                                    interrupt.clone(),
+                                    system_prompt,
+                                    agent_id.clone(),
+                                ) {
+                                    Ok(_) => {
+                                        let _ = tx.send(AppEvent::Msg(format!(
+                                            "agent {agent_id} woken and resumed"
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        let mut reg2 = registry.lock().await;
+                                        if let Some(a2) = reg2.agents.get_mut(&agent_id) {
+                                            a2.status = crate::agent::AgentStatus::Stopped;
+                                        }
+                                        let _ = reg2.save();
+                                        let _ = tx.send(AppEvent::Msg(format!(
+                                            "wake spawn failed for {agent_id} ({e:#}); left STOPPED"
+                                        )));
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                        wake
+                    }
+                }
+                GraphAction::Archive => reg.archive_agent(&agent_id),
+            };
+            match msg {
+                Ok(m) => {
+                    let _ = tx.send(AppEvent::Msg(m));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Msg(format!("error: {e:#}")));
+                }
+            }
+        });
+    }
+
+    fn start_discovery(&mut self) {
+        let preset = self.modal.preset();
+        let prov = if self.modal.api_key.trim().is_empty() {
+            if let Ok(k) = std::env::var(preset.key_env) {
+                preset.to_provider(k, self.modal.base_url.clone(), self.modal.model.clone())
+            } else {
+                preset.to_provider(
+                    String::new(),
+                    self.modal.base_url.clone(),
+                    self.modal.model.clone(),
+                )
+            }
+        } else {
+            preset.to_provider(
+                self.modal.api_key.trim().to_string(),
+                self.modal.base_url.clone(),
+                self.modal.model.clone(),
+            )
+        };
+        self.modal.seq += 1; // invalidate any late result from a prior discovery
+        self.modal.stage = ModalStage::Working;
+        self.modal.msg = format!("Discovering models from {}…", prov.base_url);
+        let tx = self.tx.clone();
+        let snapshot = self.modal.clone();
+        self.runtime_handle.spawn(async move {
+            let models = discover_models(&prov).await;
+            let _ = tx.send(AppEvent::Discovered {
+                models,
+                modal_snapshot: snapshot,
+            });
+        });
+    }
+
+    fn finish_provider_setup(&mut self, model: String) {
+        let preset = self.modal.preset();
+        let mut key = self.modal.api_key.trim().to_string();
+        if key.is_empty() {
+            if let Ok(k) = std::env::var(preset.key_env) {
+                key = k;
+            }
+        }
+        let prov = preset.to_provider(key, self.modal.base_url.clone(), model);
+        self.config.upsert_provider(prov);
+        let _ = self.config.save();
+        self.provider_open = false;
+        let (ap, am) = (
+            self.config.active_provider.clone(),
+            self.config.active_model.clone(),
+        );
+        let c = self.active_mut();
+        c.provider_id = ap.clone();
+        c.model = am.clone();
+        c.messages.push(DisplayMsg {
+            role: "system".into(),
+            text: format!("Provider {ap} active (model {am})."),
+        });
+        self.status = format!("provider {} ready", self.config.active_provider);
+        self.save_chats();
+    }
+
+    fn poll_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::Delta { chat_id, text } => {
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.streaming.push_str(&text);
+                    }
+                }
+                AppEvent::TurnDone {
+                    chat_id,
+                    text,
+                    history,
+                    usage,
+                    compacted,
+                } => {
+                    let is_active = chat_id == self.active_id;
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.running = false;
+                        c.streaming.clear();
+                        c.history = history;
+                        c.last_usage = usage;
+                        let mut body = text.clone();
+                        if compacted {
+                            body.push_str("\n\n[context compacted at soft watermark — fresh agent booted from handoff + compacted notebook + git snapshot]");
+                        }
+                        c.messages.push(DisplayMsg {
+                            role: "assistant".into(),
+                            text: body,
+                        });
+                        if !is_active {
+                            c.unread = true;
+                        }
+                    }
+                    self.scroll = 0;
+                    self.save_chats();
+                }
+                AppEvent::TurnError { chat_id, error } => {
+                    let is_active = chat_id == self.active_id;
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.running = false;
+                        c.streaming.clear();
+                        if !is_active {
+                            c.unread = true;
+                        }
+                        c.messages.push(DisplayMsg {
+                            role: "system".into(),
+                            text: format!("error: {error}"),
+                        });
+                    }
+                    self.status = format!("error: {error}");
+                    self.save_chats();
+                }
+                AppEvent::CompactDone {
+                    chat_id,
+                    text,
+                    history,
+                } => {
+                    let is_active = chat_id == self.active_id;
+                    if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.running = false;
+                        if !is_active {
+                            c.unread = true;
+                        }
+                        c.history = history;
+                        c.messages.push(DisplayMsg {
+                            role: "system".into(),
+                            text: format!("Compaction complete.\n{text}"),
+                        });
+                    }
+                    self.save_chats();
+                }
+                AppEvent::Discovered {
+                    models,
+                    modal_snapshot,
+                } => {
+                    if modal_snapshot.seq != self.modal.seq {
+                        // Stale result (user edited/cancelled since): ignore.
+                        self.status = "ignored stale model-discovery result".into();
+                        return;
+                    }
+                    self.modal = modal_snapshot;
+                    match models {
+                        Ok(list) => {
+                            self.modal.discovered = list;
+                            self.modal.discovered_idx = 0;
+                            self.modal.stage = ModalStage::Models;
+                            self.modal.msg =
+                                "Pick a model (↑↓ + Enter), or Esc to edit fields.".into();
+                            self.modal.discover_failed = false;
+                        }
+                        Err(e) => {
+                            self.modal.stage = ModalStage::Fields;
+                            self.modal.discover_failed = true;
+                            self.modal.msg = format!("Discovery failed ({e:#}). Press Enter again to save with the model typed / preset default.");
+                        }
+                    }
+                }
+                AppEvent::Msg(m) => {
+                    self.status = m;
+                }
+            }
+        }
+    }
+
+    pub async fn run(&mut self) -> Result<()> {
+        enable_raw_mode()?;
+        let mut stdout = std::io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            crossterm::event::EnableMouseCapture,
+            crossterm::event::EnableBracketedPaste
+        )?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+        let result = self.event_loop(&mut terminal).await;
+        disable_raw_mode()?;
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste
+        )?;
+        terminal.show_cursor()?;
+        result
+    }
+
+    async fn event_loop(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    ) -> Result<()> {
+        loop {
+            self.poll_events();
+            let tick = self.tick;
+            terminal.draw(|f| self.draw(f, tick))?;
+            if self.should_quit {
+                break;
+            }
+            if event::poll(Duration::from_millis(100))? {
+                let ev = event::read()?;
+                self.handle_event(ev);
+                if self.should_quit {
+                    break;
+                }
+            }
+            self.tick = self.tick.wrapping_add(1);
+        }
+        self.active_mut().running = false;
+        self.save_chats();
+        Ok(())
+    }
+
+    fn handle_event(&mut self, ev: Event) {
+        match ev {
+            Event::Paste(text) => {
+                if self.provider_open {
+                    self.modal_paste(&text);
+                } else if self.view == View::Chat {
+                    self.insert_input(&text.replace('\n', " "));
+                }
+            }
+            Event::Mouse(me) => self.handle_mouse(me),
+            Event::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    return;
+                }
+                if self.provider_open {
+                    self.handle_modal_key(key.code, key.modifiers);
+                    return;
+                }
+                match self.view {
+                    View::Help => {
+                        self.view = View::Chat;
+                    }
+                    View::Graph => self.handle_graph_key(key.code, key.modifiers),
+                    View::Chat => self.handle_chat_key(key.code, key.modifiers),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn insert_input(&mut self, text: &str) {
+        let mut chars: Vec<char> = self.input.chars().collect();
+        for ch in text.chars() {
+            if self.cursor <= chars.len() {
+                chars.insert(self.cursor.min(chars.len()), ch);
+                self.cursor += 1;
+            }
+        }
+        self.input = chars.into_iter().collect();
+    }
+
+    fn handle_chat_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        match code {
+            KeyCode::Char('c') if ctrl => {
+                if self.active().running {
+                    let _ = self.interrupt_tx.send(true);
+                    self.status = "hard interrupt sent".into();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.new_chat_inner("New chat");
+            }
+            KeyCode::Char('b') if ctrl => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+            }
+            KeyCode::Char('p') if ctrl => {
+                let c = self.active_mut();
+                c.pinned = !c.pinned;
+                self.save_chats();
+            }
+            KeyCode::Char('w') if ctrl => {
+                if self.chats.len() > 1 {
+                    let idx = self.active_idx();
+                    self.chats.remove(idx);
+                    self.active_id = self.chats[idx.min(self.chats.len() - 1)].id.clone();
+                    self.save_chats();
+                }
+            }
+            KeyCode::Char('c') if alt => self.start_compaction(),
+            KeyCode::Char('g') if ctrl => {
+                self.view = View::Graph;
+            }
+            KeyCode::Char('G') if self.input.is_empty() => {
+                self.view = View::Graph;
+            }
+            KeyCode::Char('?') if self.input.is_empty() => {
+                self.view = View::Help;
+            }
+            KeyCode::F(1) => {
+                self.view = View::Help;
+            }
+            KeyCode::Char(d) if alt && d.is_ascii_digit() => {
+                if let Some(n) = d.to_digit(10) {
+                    if n >= 1 && (n as usize) <= self.chats.len() {
+                        self.active_id = self.chats[n as usize - 1].id.clone();
+                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == self.active_id) {
+                            c.unread = false;
+                        }
+                    }
+                }
+            }
+            KeyCode::Enter => self.submit_input(),
+            KeyCode::Backspace => {
+                if self.cursor > 0 {
+                    let mut chars: Vec<char> = self.input.chars().collect();
+                    chars.remove(self.cursor - 1);
+                    self.cursor -= 1;
+                    self.input = chars.into_iter().collect();
+                }
+            }
+            KeyCode::Delete => {
+                let mut chars: Vec<char> = self.input.chars().collect();
+                if self.cursor < chars.len() {
+                    chars.remove(self.cursor);
+                    self.input = chars.into_iter().collect();
+                }
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => {
+                let len = self.input.chars().count();
+                if self.cursor < len {
+                    self.cursor += 1;
+                }
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.chars().count(),
+            KeyCode::Up => {
+                // recall previous input
+                if let Some(prev) = self.input_history.last().cloned() {
+                    self.input = prev;
+                    self.cursor = self.input.chars().count();
+                }
+            }
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                self.insert_input(&ch.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_graph_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => self.view = View::Chat,
+            KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Char('G') => self.view = View::Chat,
+            KeyCode::Left | KeyCode::Char('h') => self.graph_offset.0 += 4,
+            KeyCode::Right | KeyCode::Char('l') => self.graph_offset.0 -= 4,
+            KeyCode::Up | KeyCode::Char('k') => self.graph_offset.1 += 2,
+            KeyCode::Down | KeyCode::Char('j') => self.graph_offset.1 -= 2,
+            KeyCode::Char('0') => self.graph_offset = (0, 0),
+            KeyCode::Char('n') => {
+                let cid = self.new_chat_inner("New chat");
+                if let Some(c) = self.chats.iter().find(|c| c.id == cid) {
+                    self.graph_selected = Some(c.agent_id.clone());
+                }
+                self.reg_cache = None;
+            }
+            KeyCode::Char('p') => self.graph_action(GraphAction::Pause),
+            KeyCode::Char('s') => self.graph_action(GraphAction::Stop),
+            KeyCode::Char('w') => self.graph_action(GraphAction::Wake),
+            KeyCode::Char('a') => self.graph_action(GraphAction::Archive),
+            KeyCode::Tab => self.cycle_graph_selection(1),
+            KeyCode::BackTab => self.cycle_graph_selection(-1),
+            _ => {}
+        }
+    }
+
+    fn cycle_graph_selection(&mut self, dir: i32) {
+        let reg = self.graph_registry();
+        let mut ids: Vec<String> = reg.agents.values().map(|a| a.id.clone()).collect();
+        ids.sort();
+        if ids.is_empty() {
+            return;
+        }
+        let cur = self
+            .graph_selected
+            .as_ref()
+            .and_then(|s| ids.iter().position(|i| i == s))
+            .unwrap_or(0);
+        let next = (cur as i32 + dir).rem_euclid(ids.len() as i32) as usize;
+        self.graph_selected = Some(ids[next].clone());
+    }
+
+    fn handle_mouse(&mut self, me: crossterm::event::MouseEvent) {
+        let (x, y) = (me.column, me.row);
+        // Provider modal intercepts all mouse.
+        if self.provider_open {
+            if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+                for (idx, r) in self.modal_preset_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.modal.seq += 1;
+                        self.modal.discover_failed = false;
+                        self.modal.preset_idx = idx;
+                        self.modal.stage = ModalStage::Fields;
+                        self.modal.msg = format!(
+                            "#{} — paste your API key (Enter = discover & save).",
+                            self.modal.preset().name
+                        );
+                        return;
+                    }
+                }
+                for (r, label) in self.modal_button_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        match label.as_str() {
+                            "discover" => self.start_discovery(),
+                            "save" => {
+                                let m = if self.modal.discovered.is_empty() {
+                                    let p = self.modal.preset();
+                                    if self.modal.model.trim().is_empty() {
+                                        p.default_model.to_string()
+                                    } else {
+                                        self.modal.model.trim().to_string()
+                                    }
+                                } else {
+                                    self.modal
+                                        .discovered
+                                        .get(self.modal.discovered_idx)
+                                        .cloned()
+                                        .unwrap_or_default()
+                                };
+                                self.finish_provider_setup(m);
+                            }
+                            "cancel" if self.config.has_usable_provider() => {
+                                self.provider_open = false;
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        match self.view {
+            View::Graph => self.handle_graph_mouse(me),
+            View::Chat => self.handle_chat_mouse(me),
+            View::Help => {
+                if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.view = View::Chat;
+                }
+            }
+        }
+    }
+
+    fn handle_chat_mouse(&mut self, me: crossterm::event::MouseEvent) {
+        let (x, y) = (me.column, me.row);
+        match me.kind {
+            MouseEventKind::ScrollDown => {
+                self.scroll = self.scroll.saturating_add(2);
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll = self.scroll.saturating_sub(2);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(r) = self.new_chat_rect {
+                    if rect_contains(r, x, y) {
+                        self.new_chat_inner("New chat");
+                        return;
+                    }
+                }
+                if let Some(r) = self.collapse_rect {
+                    if rect_contains(r, x, y) {
+                        self.sidebar_collapsed = !self.sidebar_collapsed;
+                        return;
+                    }
+                }
+                for (r, id) in self.tab_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.active_id = id.clone();
+                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                            c.unread = false;
+                        }
+                        return;
+                    }
+                }
+                for (r, id) in self.sidebar_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.active_id = id.clone();
+                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                            c.unread = false;
+                        }
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_graph_mouse(&mut self, me: crossterm::event::MouseEvent) {
+        let (x, y) = (me.column, me.row);
+        match me.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                for (r, action) in self.button_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.graph_action(action);
+                        return;
+                    }
+                }
+                for (r, id) in self.node_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.graph_selected = Some(id);
+                        return;
+                    }
+                }
+                self.graph_last_mouse = Some((x, y));
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((lx, ly)) = self.graph_last_mouse {
+                    self.graph_offset.0 += x as i32 - lx as i32;
+                    self.graph_offset.1 += y as i32 - ly as i32;
+                }
+                self.graph_last_mouse = Some((x, y));
+            }
+            MouseEventKind::Up(_) => {
+                self.graph_last_mouse = None;
+            }
+            MouseEventKind::ScrollDown => self.graph_offset.1 -= 2,
+            MouseEventKind::ScrollUp => self.graph_offset.1 += 2,
+            _ => {}
+        }
+    }
+
+    fn modal_paste(&mut self, text: &str) {
+        self.modal.discover_failed = false;
+        self.modal.seq += 1; // invalidate any in-flight discovery
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if self.modal.stage == ModalStage::Fields {
+            match self.modal.field {
+                0 => self.modal.api_key.push_str(&clean),
+                1 => self.modal.base_url.push_str(&clean),
+                _ => self.modal.model.push_str(&clean),
+            }
+        }
+    }
+
+    fn handle_modal_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        if ctrl && code == KeyCode::Char('c') {
+            if self.config.has_usable_provider() {
+                self.provider_open = false;
+            }
+            return;
+        }
+        match self.modal.stage {
+            ModalStage::Presets => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal.preset_idx = self.modal.preset_idx.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let max = presets().len().saturating_sub(1);
+                    if self.modal.preset_idx < max {
+                        self.modal.preset_idx += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    self.modal.stage = ModalStage::Fields;
+                    self.modal.field = 0;
+                    self.modal.msg = format!(
+                        "{}: paste API key, then Enter to discover models & save.",
+                        self.modal.preset().name
+                    );
+                }
+                KeyCode::Esc if self.config.has_usable_provider() => {
+                    self.provider_open = false;
+                }
+                _ => {}
+            },
+            ModalStage::Fields => match code {
+                KeyCode::Tab | KeyCode::Down => {
+                    self.modal.field = (self.modal.field + 1) % 3;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    self.modal.field = (self.modal.field + 2) % 3;
+                }
+                KeyCode::Enter => {
+                    if self.modal.discover_failed {
+                        let p = self.modal.preset();
+                        let m = if self.modal.model.trim().is_empty() {
+                            p.default_model.to_string()
+                        } else {
+                            self.modal.model.trim().to_string()
+                        };
+                        self.finish_provider_setup(m);
+                    } else {
+                        self.start_discovery();
+                    }
+                }
+                KeyCode::Esc => {
+                    self.modal.stage = ModalStage::Presets;
+                }
+                KeyCode::Backspace => {
+                    self.modal.discover_failed = false;
+                    self.modal.seq += 1;
+                    match self.modal.field {
+                        0 => {
+                            self.modal.api_key.pop();
+                        }
+                        1 => {
+                            self.modal.base_url.pop();
+                        }
+                        _ => {
+                            self.modal.model.pop();
+                        }
+                    }
+                }
+                KeyCode::Char(ch) if !ctrl => {
+                    self.modal.discover_failed = false;
+                    self.modal.seq += 1;
+                    match self.modal.field {
+                        0 => self.modal.api_key.push(ch),
+                        1 => self.modal.base_url.push(ch),
+                        _ => self.modal.model.push(ch),
+                    }
+                }
+                _ => {}
+            },
+            ModalStage::Models => match code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.modal.discovered_idx = self.modal.discovered_idx.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.modal.discovered_idx + 1 < self.modal.discovered.len() {
+                        self.modal.discovered_idx += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    let m = self
+                        .modal
+                        .discovered
+                        .get(self.modal.discovered_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.finish_provider_setup(m);
+                }
+                KeyCode::Esc => {
+                    self.modal.stage = ModalStage::Fields;
+                }
+                _ => {}
+            },
+            ModalStage::Working => {
+                if code == KeyCode::Esc {
+                    self.modal.stage = ModalStage::Fields;
+                    self.modal.msg =
+                        "Discovery cancelled (result may still arrive; Esc again goes back)".into();
+                }
+            }
+        }
+    }
+
+    // ---------------- Drawing ----------------
+
+    fn draw(&mut self, f: &mut Frame, tick: u64) {
+        match self.view {
+            View::Graph => self.draw_graph(f, tick),
+            View::Help => {
+                self.draw_chat(f, tick);
+                self.draw_help(f);
+            }
+            View::Chat => self.draw_chat(f, tick),
+        }
+        if self.provider_open {
+            self.draw_provider_modal(f, tick);
+        }
+    }
+
+    fn draw_chat(&mut self, f: &mut Frame, tick: u64) {
+        let area = f.area();
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(0),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        self.draw_tabs(f, rows[0], tick);
+        // main: sidebar + chat
+        let main_chunks = if self.sidebar_collapsed {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(0), Constraint::Min(0)])
+                .split(rows[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(30), Constraint::Min(0)])
+                .split(rows[1])
+        };
+        if !self.sidebar_collapsed {
+            self.draw_sidebar(f, main_chunks[0], tick);
+        }
+        self.draw_messages(f, main_chunks[1]);
+        // input
+        let input_block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Message  (Enter=send · /compact · G=graph · F1=help) ");
+        let inner = input_block.inner(rows[2]);
+        f.render_widget(input_block, rows[2]);
+        let text = format!("› {}", self.input);
+        f.render_widget(Paragraph::new(text), inner);
+        let cx = inner.x + 2 + (self.cursor as u16).min(inner.width.saturating_sub(3));
+        if inner.width > 2 && inner.height > 0 {
+            f.set_cursor_position((cx, inner.y));
+        }
+        self.draw_status(f, rows[3], tick);
+    }
+
+    fn draw_tabs(&mut self, f: &mut Frame, area: Rect, tick: u64) {
+        self.tab_rects.clear();
+        let spin = SPINNER[(tick / 2 % 10) as usize];
+        let collapse_label = if self.sidebar_collapsed {
+            " » "
+        } else {
+            " « "
+        };
+        let collapse_rect = Rect {
+            x: area.x,
+            y: area.y,
+            width: 3,
+            height: area.height,
+        };
+        self.collapse_rect = Some(collapse_rect);
+        let mut spans: Vec<Span> = vec![Span::styled(
+            collapse_label.to_string(),
+            Style::default().fg(Color::Yellow),
+        )];
+        let mut x = area.x + 3;
+        let order = sorted_chat_indices(&self.chats);
+        for &idx in &order {
+            let c = &self.chats[idx];
+            let active = c.id == self.active_id;
+            let mut label = String::new();
+            if c.pinned {
+                label.push('📌');
+            }
+            if c.running {
+                label.push_str(spin);
+                label.push(' ');
+            }
+            if c.unread && !active {
+                label.push_str("● ");
+            }
+            label.push_str(&crate::config::truncate(&c.title, 18));
+            label.push_str("  ");
+            let w = (label.chars().count() as u16) + 2;
+            if x + w > area.x + area.width.saturating_sub(1) {
+                break;
+            }
+            let rect = Rect {
+                x,
+                y: area.y,
+                width: w,
+                height: area.height,
+            };
+            self.tab_rects.push((rect, c.id.clone()));
+            let style = if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else if c.unread {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            spans.push(Span::styled(format!(" {label}"), style));
+            x += w;
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" agent0 chats  (click tab · Ctrl-N new · Ctrl-B sidebar · Ctrl-P pin) ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(Line::from(spans)), inner);
+    }
+
+    fn draw_sidebar(&mut self, f: &mut Frame, area: Rect, tick: u64) {
+        self.sidebar_rects.clear();
+        let spin = SPINNER[(tick / 2 % 10) as usize];
+        let block = Block::default().borders(Borders::ALL).title(" Chats ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        // + New Chat button
+        let btn = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width.min(16),
+            height: 1,
+        };
+        self.new_chat_rect = Some(btn);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "[+ New Chat]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            btn,
+        );
+        let mut lines: Vec<Line> = vec![Line::from("")];
+        let order = sorted_chat_indices(&self.chats);
+        for &idx in &order {
+            let c = &self.chats[idx];
+            let active = c.id == self.active_id;
+            let mut s = String::new();
+            if c.pinned {
+                s.push('📌');
+            }
+            if c.running {
+                s.push_str(spin);
+                s.push(' ');
+            } else if c.unread && !active {
+                s.push_str("● ");
+            } else {
+                s.push_str("  ");
+            }
+            s.push_str(&crate::config::truncate(&c.title, 20));
+            let y = inner.y + 2 + self.sidebar_rects.len() as u16;
+            if y >= inner.y + inner.height {
+                break;
+            }
+            let rect = Rect {
+                x: inner.x,
+                y,
+                width: inner.width,
+                height: 1,
+            };
+            self.sidebar_rects.push((rect, c.id.clone()));
+            let style = if active {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else if c.unread {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            lines.push(Line::from(Span::styled(s, style)));
+        }
+        let hint = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "Ctrl-B collapse",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "Ctrl-P pin active",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                "Alt+1-9 switch",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        lines.extend(hint);
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_messages(&mut self, f: &mut Frame, area: Rect) {
+        let chat = self.active().clone();
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {}  ·  {}  ", chat.title, chat.agent_id));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let mut lines: Vec<Line> = Vec::new();
+        for m in &chat.messages {
+            let (label, color) = match m.role.as_str() {
+                "user" => ("you", Color::Green),
+                "assistant" => ("agent", Color::Cyan),
+                _ => ("system", Color::Yellow),
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{label}: "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )));
+            for l in m.text.lines() {
+                lines.push(Line::from(format!("  {l}")));
+            }
+            if m.text.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(""));
+        }
+        if !chat.streaming.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "agent (streaming):",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for l in chat.streaming.lines() {
+                lines.push(Line::from(format!("  {l}")));
+            }
+        }
+        if chat.running && chat.streaming.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "agent is running… (Ctrl-C hard-interrupts)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        let total = lines.len() as u16;
+        let visible = inner.height;
+        let max_scroll = total.saturating_sub(visible);
+        // scroll=0 means pinned to bottom (unless user scrolled up via wheel which sets >0 counting from top-ish). Wheel adjusts `scroll` as offset from bottom.
+        let y = if self.scroll == 0 {
+            max_scroll
+        } else {
+            max_scroll.saturating_sub(self.scroll)
+        };
+        f.render_widget(Paragraph::new(lines).scroll((y, 0)), inner);
+    }
+
+    fn draw_status(&mut self, f: &mut Frame, area: Rect, tick: u64) {
+        let chat = self.active();
+        let spin = SPINNER[(tick / 2 % 10) as usize];
+        let limit = self.config.context_limit_tokens.max(1);
+        let pct = if limit > 0 {
+            (chat.last_usage as f64 / limit as f64 * 100.0) as usize
+        } else {
+            0
+        };
+        let wm = (self.config.watermark * 100.0) as usize;
+        let bar_len = 12usize;
+        let filled = ((pct as f64 / 100.0) * bar_len as f64) as usize;
+        let bar: String =
+            "█".repeat(filled.min(bar_len)) + &"░".repeat(bar_len.saturating_sub(filled));
+        let prov = if chat.provider_id.is_empty() {
+            self.config.active_provider.clone()
+        } else {
+            chat.provider_id.clone()
+        };
+        let model = if chat.model.is_empty() {
+            self.config.active_model.clone()
+        } else {
+            chat.model.clone()
+        };
+        let running = if chat.running {
+            format!("{spin} running ")
+        } else {
+            String::new()
+        };
+        let text = if !self.status.is_empty() {
+            self.status.clone()
+        } else {
+            format!("{running}{prov}/{model} · ctx {bar} {pct}% (compact at {wm}%) · G graph · /provider · /compact · Ctrl-C interrupt/quit")
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray))),
+            area,
+        );
+    }
+
+    fn draw_help(&mut self, f: &mut Frame) {
+        let area = centered(f.area(), 70, 60);
+        f.render_widget(Clear, area);
+        let text = "\
+agent0 keybinds
+──────────────
+Enter            send message
+Ctrl-N           new chat
+Ctrl-B           toggle sidebar
+Ctrl-P (in chat) pin active chat
+Ctrl-W           close active chat
+Alt+1..9         switch chat
+Tab click        switch chat · wheel scrolls
+Ctrl-C           hard-interrupt running chat (idle: quit)
+Alt+C / /compact compact context now (out-of-band agent)
+G (empty input)  agent graph · Ctrl-G anywhere in chat
+/provider        provider setup modal (paste key, auto-discover models)
+/model <name>    switch model · /pin · /clear · /new · /quit
+F1 or ?          this help
+
+Graph: drag mouse / HJKL / arrows pan · wheel scrolls
+       click node · Tab cycles · 0 resets pan
+       P pause · S stop · W wake · A archive
+
+Reason rule: every execution tool call needs a non-empty
+`reason` (or \"nan\"/\"none\" for trivial actions). Notebook
+tools (read_slice/search/raw_log) are on-demand — the
+notebook stays hidden from context until fetched.
+
+Press any key / click to close.";
+        let block = Block::default().borders(Borders::ALL).title(" Help ");
+        f.render_widget(block.clone(), area);
+        let inner = block.inner(area);
+        f.render_widget(Paragraph::new(text), inner);
+    }
+
+    fn draw_provider_modal(&mut self, f: &mut Frame, tick: u64) {
+        let area = centered(f.area(), 76, 80);
+        f.render_widget(Clear, area);
+        let spin = SPINNER[(tick / 2 % 10) as usize];
+        let title = format!(
+            " Provider Setup — {} ",
+            match self.modal.stage {
+                ModalStage::Presets => "1 choose provider",
+                ModalStage::Fields => "2 paste API key",
+                ModalStage::Models => "3 pick model",
+                ModalStage::Working => "discovering…",
+            }
+        );
+        let block = Block::default().borders(Borders::ALL).title(title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.modal_preset_rects.clear();
+        self.modal_button_rects.clear();
+        let mut lines: Vec<Line> = Vec::new();
+        match self.modal.stage {
+            ModalStage::Presets => {
+                lines.push(Line::from(
+                    "↑↓ select · Enter choose · click a row. No config-file editing — ever.",
+                ));
+                lines.push(Line::from(""));
+                for (i, p) in presets().iter().enumerate() {
+                    let y = inner.y + 2 + i as u16;
+                    if y >= inner.y + inner.height {
+                        break;
+                    }
+                    self.modal_preset_rects.push((
+                        i,
+                        Rect {
+                            x: inner.x,
+                            y,
+                            width: inner.width,
+                            height: 1,
+                        },
+                    ));
+                    let sel = i == self.modal.preset_idx;
+                    let marker = if sel { "▶" } else { " " };
+                    let style = if sel {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "{marker} {:<18} {:<34} key: {} ({})",
+                            p.name, p.base_url, p.key_hint, p.key_env
+                        ),
+                        style,
+                    )));
+                }
+            }
+            ModalStage::Fields => {
+                let p = self.modal.preset();
+                lines.push(Line::from(format!(
+                    "Provider: {}  ({})",
+                    p.name, p.base_url
+                )));
+                lines.push(Line::from(
+                    "Paste your API key below. Base URL / model are optional overrides.",
+                ));
+                lines.push(Line::from(""));
+                let fields: [(&str, String, &str); 3] = [
+                    ("API key *", mask(&self.modal.api_key), "Tab cycles fields"),
+                    (
+                        "Base URL (optional)",
+                        if self.modal.base_url.is_empty() {
+                            p.base_url.to_string()
+                        } else {
+                            self.modal.base_url.clone()
+                        },
+                        "",
+                    ),
+                    (
+                        "Model (optional)",
+                        if self.modal.model.is_empty() {
+                            p.default_model.to_string()
+                        } else {
+                            self.modal.model.clone()
+                        },
+                        "",
+                    ),
+                ];
+                for (i, (label, val, hint)) in fields.iter().enumerate() {
+                    let active = i == self.modal.field;
+                    let marker = if active { "▶" } else { " " };
+                    let style = if active {
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{marker} {label:<22} "), style),
+                        Span::styled(
+                            val.clone(),
+                            if active {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            },
+                        ),
+                        Span::styled(format!("  {hint}"), Style::default().fg(Color::DarkGray)),
+                    ]));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(
+                    "Enter: auto-discover models & save · Esc: back · Tab: next field",
+                ));
+                // buttons
+                let by = inner.y + inner.height.saturating_sub(2);
+                if by > inner.y {
+                    let discover_rect = Rect {
+                        x: inner.x + 1,
+                        y: inner.y + (lines.len() as u16) + 1,
+                        width: 24,
+                        height: 1,
+                    };
+                    let cancel_rect = Rect {
+                        x: discover_rect.x + 26,
+                        y: discover_rect.y,
+                        width: 12,
+                        height: 1,
+                    };
+                    if discover_rect.y < inner.y + inner.height {
+                        self.modal_button_rects
+                            .push((discover_rect, "discover".into()));
+                        self.modal_button_rects.push((cancel_rect, "cancel".into()));
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            "[Discover models & save]",
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        )));
+                    }
+                }
+            }
+            ModalStage::Models => {
+                lines.push(Line::from(format!(
+                    "Models from {} — ↑↓ + Enter to activate:",
+                    self.modal.preset().base_url
+                )));
+                lines.push(Line::from(""));
+                let start = self.modal.discovered_idx.saturating_sub(6);
+                for (i, m) in self
+                    .modal
+                    .discovered
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(14)
+                {
+                    let sel = i == self.modal.discovered_idx;
+                    let marker = if sel { "▶" } else { " " };
+                    let style = if sel {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    lines.push(Line::from(Span::styled(format!("{marker} {m}"), style)));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(
+                    "Esc: edit fields instead · Enter: save & activate",
+                ));
+            }
+            ModalStage::Working => {
+                lines.push(Line::from(format!("{spin} {}", self.modal.msg)));
+                lines.push(Line::from("Esc cancels back to fields."));
+            }
+        }
+        if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                self.modal.msg.clone(),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_graph(&mut self, f: &mut Frame, tick: u64) {
+        let area = f.area();
+        let chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
+            .split(area);
+        self.node_rects.clear();
+        self.button_rects.clear();
+        let reg = self.graph_registry();
+        let positions = graph_positions(&reg);
+        // header inside graph pane
+        let gblock = Block::default()
+            .borders(Borders::ALL)
+            .title(" Agent Graph — drag / HJKL pan · click node · N new agent · G/Esc back ");
+        let ginner = gblock.inner(chunks[0]);
+        f.render_widget(gblock, chunks[0]);
+        let spin = SPINNER[(tick / 2 % 10) as usize];
+        // edges first (parent -> child verticals)
+        let buf = f.buffer_mut();
+        for (id, &(gx, gy)) in &positions {
+            let Some(a) = reg.agents.get(id) else {
+                continue;
+            };
+            let Some(pid) = &a.parent else { continue };
+            let Some(&(px, py)) = positions.get(pid) else {
+                continue;
+            };
+            let (x1, y1) = (px + 10, py + 3);
+            let (x2, y2) = (gx + 10, gy);
+            let sx = cl_chunks_x(ginner, x1, self.graph_offset.0);
+            let sy = cl_chunks_y(ginner, y1, self.graph_offset.1);
+            let tx = cl_chunks_x(ginner, x2, self.graph_offset.0);
+            let ty = cl_chunks_y(ginner, y2, self.graph_offset.1);
+            if sx.is_none() || sy.is_none() || tx.is_none() || ty.is_none() {
+                continue;
+            }
+            let (sx, sy, tx, ty) = (sx.unwrap(), sy.unwrap(), tx.unwrap(), ty.unwrap());
+            let mut y = sy.min(ty);
+            while y <= sy.max(ty) {
+                if y >= ginner.y && y < ginner.y + ginner.height {
+                    buf[(sx, y)].set_char('│');
+                }
+                y += 1;
+            }
+            let (xa, xb) = (sx.min(tx), sx.max(tx));
+            let mut x = xa;
+            while x <= xb {
+                if x >= ginner.x && x < ginner.x + ginner.width {
+                    buf[(x, ty)].set_char('─');
+                }
+                x += 1;
+            }
+            if ty > ginner.y && ty < ginner.y + ginner.height && tx < ginner.x + ginner.width {
+                buf[(tx, ty)].set_char('▼');
+            }
+            let _ = spin;
+        }
+        // nodes
+        let mut sorted: Vec<(&String, &(i32, i32))> = positions.iter().collect();
+        sorted.sort_by_key(|(_, (x, _))| *x);
+        for (id, &(gx, gy)) in sorted {
+            let Some(a) = reg.agents.get(id) else {
+                continue;
+            };
+            let Some(sx) =
+                cl_chunks_x(ginner, gx + 10, self.graph_offset.0).map(|v| v.saturating_sub(10))
+            else {
+                continue;
+            };
+            let Some(sy) = cl_chunks_y(ginner, gy, self.graph_offset.1) else {
+                continue;
+            };
+            if sx + 20 > ginner.x + ginner.width || sy + 3 > ginner.y + ginner.height {
+                continue;
+            }
+            let rect = Rect {
+                x: sx,
+                y: sy,
+                width: 20,
+                height: 3,
+            };
+            self.node_rects.push((rect, id.clone()));
+            let selected = self.graph_selected.as_deref() == Some(id.as_str());
+            let color = match a.status {
+                crate::agent::AgentStatus::Running => Color::Green,
+                crate::agent::AgentStatus::SleepingMonitor => Color::Blue,
+                crate::agent::AgentStatus::Paused => Color::Yellow,
+                crate::agent::AgentStatus::Stopped => Color::Red,
+                crate::agent::AgentStatus::Completed => Color::DarkGray,
+                crate::agent::AgentStatus::Archived => Color::DarkGray,
+            };
+            let border_style = if selected {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(color)
+            };
+            let title = format!("{} L{}", truncate(&a.title, 12), a.level);
+            let body = format!(
+                "{}\n{}",
+                a.status.label(),
+                if a.is_monitor {
+                    "monitor"
+                } else {
+                    &a.id[..a.id.len().min(10)]
+                }
+            );
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(title);
+            let inner = block.inner(rect);
+            f.render_widget(block, rect);
+            f.render_widget(Paragraph::new(body), inner);
+            let _ = spin;
+        }
+        if positions.is_empty() {
+            f.render_widget(
+                Paragraph::new("No agents yet — send a message in a chat first."),
+                ginner,
+            );
+        }
+        self.draw_inspector(f, chunks[1], &reg);
+    }
+
+    fn draw_inspector(&mut self, f: &mut Frame, area: Rect, reg: &Registry) {
+        let block = Block::default().borders(Borders::ALL).title(" Inspector ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let selected = self
+            .graph_selected
+            .clone()
+            .and_then(|id| reg.agents.get(&id).cloned());
+        let Some(a) = selected else {
+            f.render_widget(Paragraph::new("Click (or Tab to) an agent node.\n\nP pause · S stop · W wake · A archive\nButtons below act on the selected agent."), inner);
+            if self.graph_selected.is_none() {
+                if let Some(first) = reg.agents.values().next() {
+                    // don't auto-set during draw (borrow); leave empty until user acts
+                    let _ = first;
+                }
+            }
+            return;
+        };
+        let mut lines: Vec<Line> = Vec::new();
+        lines.push(Line::from(format!("{} ({})", a.id, a.title)));
+        lines.push(Line::from(format!(
+            "level {} · parent {} · group {}",
+            a.level,
+            a.parent.as_deref().unwrap_or("-"),
+            a.job_group.as_deref().unwrap_or("-")
+        )));
+        lines.push(Line::from(format!("status: {}", a.status.label())));
+        lines.push(Line::from(format!("monitor: {}", a.is_monitor)));
+        lines.push(Line::from(format!("cwd: {}", a.cwd)));
+        if let Some(w) = &a.worktree {
+            lines.push(Line::from(format!("worktree: {w}")));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "task:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        for l in a.task.lines() {
+            lines.push(Line::from(format!("  {l}")));
+        }
+        if let Some(note) = &a.wake_note {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                note.clone(),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "live notebook tail:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        if let Some(nb) = Notebook::load_existing(&a.id, &notebook_root()) {
+            let tail = nb.last_cells_text(10);
+            for l in tail.lines().take(28) {
+                lines.push(Line::from(format!("  {}", crate::config::truncate(l, 90))));
+            }
+        }
+        // buttons (mouse clickable) at bottom rows of inner area
+        let btn_y = inner.y + inner.height.saturating_sub(2);
+        let labels = [
+            (GraphAction::Pause, "[Pause P]"),
+            (GraphAction::Stop, "[Stop S]"),
+            (GraphAction::Wake, "[Wake W]"),
+            (GraphAction::Archive, "[Archive A]"),
+        ];
+        let mut bx = inner.x + 1;
+        let mut spans: Vec<Span> = Vec::new();
+        for (action, label) in labels {
+            let w = label.chars().count() as u16 + 1;
+            if bx + w <= inner.x + inner.width {
+                self.button_rects.push((
+                    Rect {
+                        x: bx,
+                        y: btn_y,
+                        width: w,
+                        height: 1,
+                    },
+                    action,
+                ));
+            }
+            spans.push(Span::styled(
+                format!("{label} "),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            bx += w;
+        }
+        let text_area = Rect {
+            height: inner.height.saturating_sub(2),
+            ..inner
+        };
+        f.render_widget(Paragraph::new(lines), text_area);
+        if inner.height >= 2 {
+            f.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect {
+                    y: btn_y,
+                    height: 1,
+                    ..inner
+                },
+            );
+        }
+        let _ = Alignment::Left;
+    }
+}
+
+/// Pure graph layout: level rows, x spread by index within level. Unit-tested.
+pub fn graph_positions(reg: &Registry) -> HashMap<String, (i32, i32)> {
+    let mut by_level: HashMap<u32, Vec<String>> = HashMap::new();
+    for a in reg.agents.values() {
+        by_level.entry(a.level).or_default().push(a.id.clone());
+    }
+    let mut out = HashMap::new();
+    for (level, mut ids) in by_level {
+        ids.sort();
+        let n = ids.len() as i32;
+        for (i, id) in ids.iter().enumerate() {
+            let x = (i as i32 - n / 2) * 24;
+            let y = level as i32 * 7;
+            out.insert(id.clone(), (x, y));
+        }
+    }
+    out
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    crate::config::truncate(s, max)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+fn truncate_title(s: &str) -> String {
+    let one = s.lines().next().unwrap_or(s);
+    crate::config::truncate(one, 32)
+}
+fn mask(s: &str) -> String {
+    if s.is_empty() {
+        "(paste here — typed/pasted key is masked)".to_string()
+    } else {
+        format!(
+            "{} ({} chars)",
+            "•".repeat(s.chars().count().min(24)),
+            s.chars().count()
+        )
+    }
+}
+fn sorted_chat_indices(chats: &[ChatSession]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..chats.len()).collect();
+    idx.sort_by_key(|&i| (std::cmp::Reverse(chats[i].pinned), i));
+    idx
+}
+fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+fn centered(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - pct_y) / 2),
+            Constraint::Percentage(pct_y),
+            Constraint::Percentage((100 - pct_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - pct_x) / 2),
+            Constraint::Percentage(pct_x),
+            Constraint::Percentage((100 - pct_x) / 2),
+        ])
+        .split(rows[1])[1]
+}
+fn cl_chunks_x(area: Rect, v: i32, offset: i32) -> Option<u16> {
+    let p = area.x as i32 + 2 + v + offset;
+    if p >= area.x as i32 && p < (area.x + area.width) as i32 {
+        Some(p as u16)
+    } else {
+        None
+    }
+}
+fn cl_chunks_y(area: Rect, v: i32, offset: i32) -> Option<u16> {
+    let p = area.y as i32 + 1 + v + offset;
+    if p >= area.y as i32 && p < (area.y + area.height) as i32 {
+        Some(p as u16)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn graph_layout_levels_and_spread() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("agent0-test-home-{}", std::process::id()));
+            std::env::set_var("AGENT0_HOME", &dir);
+        });
+        let mut reg = Registry::default();
+        let cwd = std::path::PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (_g, _m, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let pos = graph_positions(&reg);
+        assert_eq!(pos[&main].1, 0);
+        assert_eq!(pos[&peers[0]].1, 7);
+        // peers spread apart on x
+        assert_ne!(pos[&peers[0]].0, pos[&peers[1]].0);
+    }
+    #[test]
+    fn mask_hides_key() {
+        let m = mask("sk-secret123");
+        assert!(!m.contains("secret"));
+        assert!(m.contains("12 chars"));
+    }
+    #[test]
+    fn sorted_chats_pinned_first() {
+        let mk = |id: &str, pinned: bool| ChatSession {
+            id: id.into(),
+            title: id.into(),
+            pinned,
+            unread: false,
+            running: false,
+            messages: vec![],
+            history: vec![],
+            agent_id: "a".into(),
+            provider_id: String::new(),
+            model: String::new(),
+            streaming: String::new(),
+            last_usage: 0,
+        };
+        let chats = vec![mk("a", false), mk("b", true), mk("c", false)];
+        let order = sorted_chat_indices(&chats);
+        assert_eq!(order[0], 1);
+    }
+}

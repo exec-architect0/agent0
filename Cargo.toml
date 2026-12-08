@@ -1,0 +1,28 @@
+[package]
+name = "agent0"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Rust AI coding agent harness: DeepSeek Harness architecture with CLM notebook/compaction, multi-agent hierarchy, MCP/LSP/skills, ratatui TUI"
+repository = "https://github.com/exec-architect0/agent0"
+readme = "README.md"
+
+[[bin]]
+name = "agent0"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+ratatui = "0.29"
+crossterm = "0.28"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+futures = "0.3"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
