@@ -153,10 +153,13 @@ pub fn list_generations(dir: &Path) -> Vec<(u32, PathBuf)> {
 
 /// Event sub-object of an envelope value, or the value itself when bare.
 fn event_object_mut(v: &mut Value) -> Option<&mut Map<String, Value>> {
-    match v {
-        Value::Object(map) if map.contains_key("event") => map.get_mut("event")?.as_object_mut(),
-        Value::Object(map) => Some(map),
-        _ => None,
+    let Value::Object(map) = v else {
+        return None;
+    };
+    if map.contains_key("event") {
+        map.get_mut("event")?.as_object_mut()
+    } else {
+        Some(map)
     }
 }
 

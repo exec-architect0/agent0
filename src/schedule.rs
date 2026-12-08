@@ -555,6 +555,7 @@ pub async fn schedule_loop(
                         .and_then(|a| a.job_group.clone());
                     let mut board_guard = board.lock().await;
                     board_guard.messages.push(BoardMessage {
+                        original_to: None,
                         id: format!("msg-{}", uuid::Uuid::new_v4().simple()),
                         from: "schedule".to_string(),
                         to: parent.clone(),

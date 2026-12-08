@@ -40,11 +40,9 @@ struct TerminalHandle {
     record: TerminalRecord,
 }
 
-fn terminals_map() -> Arc<Mutex<HashMap<String, TerminalHandle>>> {
-    static TERMINALS: OnceLock<Arc<Mutex<HashMap<String, TerminalHandle>>>> = OnceLock::new();
-    TERMINALS
-        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-        .clone()
+fn terminals_map() -> &'static Mutex<HashMap<String, TerminalHandle>> {
+    static TERMINALS: OnceLock<Mutex<HashMap<String, TerminalHandle>>> = OnceLock::new();
+    TERMINALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Append `text` to a ring buffer, retaining only the tail (at most

@@ -264,8 +264,11 @@ impl ServiceRegistry {
     /// Look up a service by name, downcasting to `T`. `None` if absent or
     /// if the registered value is not a `T`.
     pub fn get<T: Any + Send + Sync>(&self, name: &str) -> Option<Arc<T>> {
-        let entry = lock(&self.services).get(name)?;
-        entry.value.clone().downcast::<T>().ok()
+        let value = {
+            let guard = lock(&self.services);
+            guard.get(name)?.value.clone()
+        };
+        value.downcast::<T>().ok()
     }
 
     pub fn has(&self, name: &str) -> bool {

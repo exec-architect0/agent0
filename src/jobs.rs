@@ -35,29 +35,24 @@ pub struct JobRecord {
     pub finished_ms: Option<u64>,
 }
 
-fn jobs_map() -> Arc<Mutex<HashMap<String, JobRecord>>> {
-    static JOBS: OnceLock<Arc<Mutex<HashMap<String, JobRecord>>>> = OnceLock::new();
-    JOBS.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-        .clone()
+fn jobs_map() -> &'static Mutex<HashMap<String, JobRecord>> {
+    static JOBS: OnceLock<Mutex<HashMap<String, JobRecord>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn outputs_map() -> Arc<Mutex<HashMap<String, String>>> {
-    static OUTPUTS: OnceLock<Arc<Mutex<HashMap<String, String>>>> = OnceLock::new();
-    OUTPUTS
-        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-        .clone()
+fn outputs_map() -> &'static Mutex<HashMap<String, String>> {
+    static OUTPUTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    OUTPUTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn children_map() -> Arc<Mutex<HashMap<String, Arc<Mutex<tokio::process::Child>>>>> {
-    static CHILDREN: OnceLock<Arc<Mutex<HashMap<String, Arc<Mutex<tokio::process::Child>>>>>> =
+fn children_map() -> &'static Mutex<HashMap<String, Arc<Mutex<tokio::process::Child>>>> {
+    static CHILDREN: OnceLock<Mutex<HashMap<String, Arc<Mutex<tokio::process::Child>>>>> =
         OnceLock::new();
-    CHILDREN
-        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-        .clone()
+    CHILDREN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Global job registry (id -> record), initialized on first use.
-pub fn registry() -> Arc<Mutex<HashMap<String, JobRecord>>> {
+pub fn registry() -> &'static Mutex<HashMap<String, JobRecord>> {
     jobs_map()
 }
 

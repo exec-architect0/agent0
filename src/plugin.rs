@@ -374,7 +374,7 @@ pub(crate) async fn install_git_at(
         .args(["clone", "--depth", "1", url])
         .arg(&dest)
         .kill_on_drop(true)
-        .wait_with_output()
+        .output()
         .await
         .map_err(|e| format!("git clone failed to spawn: {e}"))?;
     if !output.status.success() {

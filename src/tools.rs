@@ -1269,7 +1269,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     ));
                 }
                 if lines.len() == 1 {
-                    lines.push("(no children)");
+                    lines.push("(no children)".to_string());
                 }
             }
             Ok((lines.join("\n"), false))

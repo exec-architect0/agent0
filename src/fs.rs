@@ -63,21 +63,21 @@ impl FsTarget {
 /// Filesystem backend. Async methods return boxed futures (rather than
 /// `async fn` in trait) so backends are usable as `dyn FsBackend`.
 pub trait FsBackend: Send + Sync {
-    fn read(
-        &self,
-        t: &FsTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
-    fn write(
-        &self,
-        t: &FsTarget,
-        content: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+    fn read<'a>(
+        &'a self,
+        t: &'a FsTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+    fn write<'a>(
+        &'a self,
+        t: &'a FsTarget,
+        content: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
     /// List entry paths under `dir`, sorted; `max == 0` means no cap.
-    fn list(
-        &self,
-        dir: &FsTarget,
+    fn list<'a>(
+        &'a self,
+        dir: &'a FsTarget,
         max: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>>;
     fn stat_exists(&self, t: &FsTarget) -> bool;
 }
 
@@ -87,10 +87,10 @@ pub trait FsBackend: Send + Sync {
 pub struct LocalFs;
 
 impl FsBackend for LocalFs {
-    fn read(
-        &self,
-        t: &FsTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+    fn read<'a>(
+        &'a self,
+        t: &'a FsTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
             tokio::fs::read_to_string(&t.abs_path)
                 .await
@@ -98,11 +98,11 @@ impl FsBackend for LocalFs {
         })
     }
 
-    fn write(
-        &self,
-        t: &FsTarget,
-        content: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+    fn write<'a>(
+        &'a self,
+        t: &'a FsTarget,
+        content: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(parent) = t.abs_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -117,11 +117,11 @@ impl FsBackend for LocalFs {
         })
     }
 
-    fn list(
-        &self,
-        dir: &FsTarget,
+    fn list<'a>(
+        &'a self,
+        dir: &'a FsTarget,
         max: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
         Box::pin(async move {
             let mut rd = tokio::fs::read_dir(&dir.abs_path)
                 .await
@@ -186,18 +186,18 @@ impl SandboxFs {
 }
 
 impl FsBackend for SandboxFs {
-    fn read(
-        &self,
-        t: &FsTarget,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+    fn read<'a>(
+        &'a self,
+        t: &'a FsTarget,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move { self.inner.read(t).await })
     }
 
-    fn write(
-        &self,
-        t: &FsTarget,
-        content: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+    fn write<'a>(
+        &'a self,
+        t: &'a FsTarget,
+        content: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             match self.mode {
                 crate::sandbox::SandboxMode::ReadOnly => {
@@ -221,11 +221,11 @@ impl FsBackend for SandboxFs {
         })
     }
 
-    fn list(
-        &self,
-        dir: &FsTarget,
+    fn list<'a>(
+        &'a self,
+        dir: &'a FsTarget,
         max: usize,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, String>> + Send + 'a>> {
         Box::pin(async move { self.inner.list(dir, max).await })
     }
 

@@ -430,7 +430,7 @@ pub async fn web_fetch(url: &str) -> Result<String, String> {
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
-        .map(|v| v.to_string_lossy().to_lowercase())
+        .map(|v| v.to_str().unwrap_or_default().to_lowercase())
         .unwrap_or_default();
 
     let mut buf: Vec<u8> = Vec::new();

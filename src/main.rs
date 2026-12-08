@@ -911,7 +911,7 @@ async fn plugin_cmd(args: &[String]) -> Result<()> {
             let name = args.get(1).ok_or_else(|| {
                 anyhow::anyhow!("usage: agent0 plugin inspect <name> [--profile P]")
             })?;
-            let e = plugin::inspect(&profile, name)?;
+            let e = plugin::inspect(&profile, name).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{e:#?}");
             Ok(())
         }
@@ -919,7 +919,8 @@ async fn plugin_cmd(args: &[String]) -> Result<()> {
             let name = args
                 .get(1)
                 .ok_or_else(|| anyhow::anyhow!("usage: agent0 plugin {action} <name>"))?;
-            let e = plugin::set_enabled(&profile, name, action == "enable")?;
+            let e = plugin::set_enabled(&profile, name, action == "enable")
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{} -> enabled={}", e.name, e.enabled);
             Ok(())
         }
@@ -930,7 +931,9 @@ async fn plugin_cmd(args: &[String]) -> Result<()> {
             let name = args
                 .get(2)
                 .ok_or_else(|| anyhow::anyhow!("usage: agent0 plugin install-git <url> <name>"))?;
-            let e = plugin::install_git(&profile, url, name).await?;
+            let e = plugin::install_git(&profile, url, name)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("installed {} {}", e.name, e.version);
             Ok(())
         }
@@ -938,7 +941,8 @@ async fn plugin_cmd(args: &[String]) -> Result<()> {
             let src = args
                 .get(1)
                 .ok_or_else(|| anyhow::anyhow!("usage: agent0 plugin install-local <path>"))?;
-            let e = plugin::install_local(&profile, std::path::Path::new(src))?;
+            let e = plugin::install_local(&profile, std::path::Path::new(src))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("installed {} {}", e.name, e.version);
             Ok(())
         }
@@ -946,7 +950,10 @@ async fn plugin_cmd(args: &[String]) -> Result<()> {
             let name = args
                 .get(1)
                 .ok_or_else(|| anyhow::anyhow!("usage: agent0 plugin remove <name>"))?;
-            println!("{}", plugin::remove_plugin(&profile, name)?);
+            println!(
+                "{}",
+                plugin::remove_plugin(&profile, name).map_err(|e| anyhow::anyhow!("{e}"))?
+            );
             Ok(())
         }
         other => {
@@ -972,8 +979,10 @@ async fn market_cmd(args: &[String]) -> Result<()> {
             if dirs.is_empty() {
                 anyhow::bail!("usage: agent0 market generate <title> <out.json> <dirs...>");
             }
-            let index = market::generate_index(&title, &dirs)?;
-            market::write_index(&index, std::path::Path::new(&out))?;
+            let index =
+                market::generate_index(&title, &dirs).map_err(|e| anyhow::anyhow!("{e}"))?;
+            market::write_index(&index, std::path::Path::new(&out))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("wrote {} plugins to {out}", index.plugins.len());
             Ok(())
         }
@@ -983,7 +992,9 @@ async fn market_cmd(args: &[String]) -> Result<()> {
                 anyhow::anyhow!("usage: agent0 market search <query> --index <url>")
             })?;
             let category = opt_flag(args, "--category");
-            let index = market::fetch_index(&url).await?;
+            let index = market::fetch_index(&url)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             for e in market::search(&index, &query, category.as_deref(), 50) {
                 println!("{:<28} {:<10} {}", e.name, e.default_version, e.description);
             }

@@ -39,6 +39,7 @@ impl Telemetry {
             .filter(|s| !s.is_empty());
         let state = crate::config::state_dir();
         let anon_id = std::fs::read_to_string(state.join("identity.txt"))
+            .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "anon-unknown".to_string());
