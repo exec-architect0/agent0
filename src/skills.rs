@@ -330,7 +330,7 @@ mod tests {
         let out = expand_slash_template(t, "src/main.rs very carefully");
         assert_eq!(
             out,
-            "Review src/main.rs for very carefully: src/main.rs very carefully (src/main.rs very carefully) [] []"
+            "Review src/main.rs for very: src/main.rs very carefully (src/main.rs very carefully) [] [carefully]"
         );
         assert!(!out.contains("name: review"));
         let out2 = expand_slash_template("plain $1", "");
