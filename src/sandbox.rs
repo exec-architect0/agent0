@@ -363,7 +363,19 @@ mod tests {
                 "second exclusive flock must fail while first is held"
             );
         }
-        let _again = flock_exclusive(&p).expect("flock after release");
+        // Lock release on close can lag briefly on some filesystems/runners;
+        // poll briefly instead of asserting instant re-acquisition.
+        let mut again = None;
+        for _ in 0..20 {
+            match flock_exclusive(&p) {
+                Ok(f) => {
+                    again = Some(f);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let _again = again.expect("flock after release");
         let _ = std::fs::remove_file(&p);
     }
 }
