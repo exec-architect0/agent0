@@ -2640,7 +2640,7 @@ Press any key / click to close.";
                         g.id,
                         g.peers.len(),
                         match &g.monitor {
-                            Some(_) => format!(" + mon"),
+                            Some(_) => " + mon".to_string(),
                             None => String::new(),
                         }
                     ),
@@ -2715,7 +2715,7 @@ Press any key / click to close.";
             return;
         };
         let mut lines: Vec<Line> = Vec::new();
-        let mut labels: Vec<(GraphAction, &'static str)> = Vec::new();
+        let labels: Vec<(GraphAction, &'static str)>;
         if let Some(gid) = sel_id.strip_prefix("group:") {
             let Some(g) = reg.groups.get(gid).cloned() else {
                 f.render_widget(Paragraph::new("Selected group no longer exists."), inner);

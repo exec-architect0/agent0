@@ -11,7 +11,7 @@ use crate::config::state_dir;
 use crate::provider::{ToolCall, ToolDef};
 use serde::Serialize;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Reference to a spilled file.
 #[derive(Debug, Clone, Serialize)]

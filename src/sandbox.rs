@@ -173,6 +173,7 @@ impl SandboxPolicy {
 pub fn flock_exclusive(path: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
         .open(path)?;
     #[cfg(unix)]

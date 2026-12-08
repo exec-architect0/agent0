@@ -8,7 +8,6 @@
 //! `terminal_open`, `terminal_send`, and `terminal_close` require `reason`.
 
 use crate::provider::{ToolCall, ToolDef};
-use portable_pty::{Child as _, MasterPty as _, PtySystem as _, SlavePty as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;

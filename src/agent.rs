@@ -896,10 +896,7 @@ impl Runner {
         ));
         let reply = tokio::select! {
             _ = wait_interrupt(self.interrupt.clone()) => None,
-            r = complete(&self.provider, history, &[], None) => match r {
-                Ok(reply) => Some(reply),
-                Err(_) => None,
-            },
+            r = complete(&self.provider, history, &[], None) => r.ok(),
         };
         if let Some(reply) = reply {
             history.push(ChatMessage::assistant(&reply.text));
@@ -942,15 +939,15 @@ impl Runner {
         // where the boot notebook alone instantly re-triggers).
         let mut compacted_since_provider_call = false;
 
+        let mut delivered_this_step = false;
         for _step in 0..self.max_steps {
-            let mut delivered_this_step = false;
             if *self.interrupt.borrow() {
                 return Err(anyhow!("interrupted by user"));
             }
             // Lifecycle control: Pause/Stop/Archive from the graph (or a tool)
             // actually stops this runner at the next step boundary. 11b: own
             // group STOPPED/ARCHIVED also stops the runner here.
-            let mut compact_flagged = false;
+            let compact_flagged: bool;
             {
                 let mut reg = self.registry.lock().await;
                 if let Some(a) = reg.agents.get(&self.agent_id) {
@@ -1032,8 +1029,9 @@ impl Runner {
                 }
             };
 
-            // G1: a provider reply arrived — the gap is closed.
-            compacted_since_provider_call = false;
+            // G1 note: flag stays set for the rest of the turn once a
+            // compaction ran (boot re-estimate decides next turn); manual
+            // request flag above still forces compaction on demand.
             if let Some(u) = reply.usage_tokens {
                 last_provider_usage = u;
             }

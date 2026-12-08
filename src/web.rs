@@ -335,12 +335,10 @@ pub fn parse_deepseek_body(v: &Value) -> Vec<SearchHit> {
         data.and_then(|x| x.as_array()),
         v.get("items").and_then(|x| x.as_array()),
     ];
-    for candidate in candidates {
-        if let Some(arr) = candidate {
-            let hits = hits_from_array(arr);
-            if !hits.is_empty() {
-                return hits;
-            }
+    for arr in candidates.into_iter().flatten() {
+        let hits = hits_from_array(arr);
+        if !hits.is_empty() {
+            return hits;
         }
     }
     Vec::new()

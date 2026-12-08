@@ -491,8 +491,7 @@ impl SessionLog {
 
     /// Publish all in-memory events as `session.v4.jsonl` via a temp file
     /// + hard-link rename, but only if that file does not already exist;
-    /// an existing committed generation is returned untouched (never
-    /// overwritten).
+    /// an existing committed generation is returned untouched (never overwritten).
     pub fn publish_successor(&self) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.dir)?;
         let target = generation_path(&self.dir, CURRENT_FORMAT_VERSION);
@@ -768,8 +767,10 @@ fn fold_stats(events: &[Envelope]) -> Value {
 
 /// Named registry of pure `&[Envelope] -> Value` projections.
 #[derive(Clone, Default)]
+pub type ProjectionFn = Arc<dyn Fn(&[Envelope]) -> Value + Send + Sync>;
+
 pub struct ProjectionRegistry {
-    projections: HashMap<String, Arc<dyn Fn(&[Envelope]) -> Value + Send + Sync>>,
+    projections: HashMap<String, ProjectionFn>,
 }
 
 impl ProjectionRegistry {
@@ -843,7 +844,7 @@ fn count_lines(path: &Path) -> usize {
     };
     std::io::BufReader::new(f)
         .lines()
-        .filter_map(|l| l.ok())
+        .map_while(Result::ok)
         .filter(|l| !l.trim().is_empty())
         .count()
 }

@@ -97,7 +97,7 @@ impl Telemetry {
                 else {
                     return;
                 };
-                let _ = runtime.block_on(async move {
+                runtime.block_on(async move {
                     let client = reqwest::Client::builder()
                         .timeout(Duration::from_secs(10))
                         .build();

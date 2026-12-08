@@ -275,7 +275,7 @@ pub fn provider_override(host: &SdkHost, params: &Value) -> ProviderConfig {
     let mut provider = host.provider.clone();
     match params.get("provider") {
         Some(Value::String(id)) if !id.is_empty() => {
-            match host.config.providers.iter().find(|p| &p.id == id) {
+            match host.config.providers.iter().find(|p| p.id == id) {
                 Some(found) => provider = found.clone(),
                 None => provider.id = id.clone(),
             }

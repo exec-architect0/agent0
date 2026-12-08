@@ -409,7 +409,7 @@ mod tests {
 
         let merged = register_template_commands(&temp_dir("cmds-empty"));
         for b in &cmds {
-            assert!(merged.iter().any(|c| &c.name == &b.name && c.builtin));
+            assert!(merged.iter().any(|c| c.name == b.name && c.builtin));
         }
         // Template specs (if any on this host) never claim builtin.
         assert!(template_commands(&temp_dir("cmds-tmpl"))

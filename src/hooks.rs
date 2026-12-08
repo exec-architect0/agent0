@@ -293,9 +293,10 @@ pub async fn run_event(event: &str, payload: &serde_json::Value) -> HookOutcome 
     run_hooks(&specs, event, payload).await
 }
 
-static DISCOVER_CACHE: OnceLock<Mutex<Option<(PathBuf, Vec<HookSpec>)>>> = OnceLock::new();
+type DiscoverCacheEntry = Option<(PathBuf, Vec<HookSpec>)>;
+static DISCOVER_CACHE: OnceLock<Mutex<DiscoverCacheEntry>> = OnceLock::new();
 
-fn discover_cache() -> &'static Mutex<Option<(PathBuf, Vec<HookSpec>)>> {
+fn discover_cache() -> &'static Mutex<DiscoverCacheEntry> {
     DISCOVER_CACHE.get_or_init(|| Mutex::new(None))
 }
 
