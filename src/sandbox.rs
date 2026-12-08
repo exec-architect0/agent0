@@ -372,7 +372,7 @@ mod tests {
                     again = Some(f);
                     break;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
         }
         let _again = again.expect("flock after release");
