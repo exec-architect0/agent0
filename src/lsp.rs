@@ -32,13 +32,20 @@ pub fn detect_server(path: &Path) -> Option<(String, Vec<String>)> {
     };
     for cand in candidates {
         if crate::config::which(cand).is_some() {
-            let args: Vec<String> = if *cand == "typescript-language-server"
-                || *cand == "pyright-langserver"
-                || *cand == "pyright"
-            {
-                vec!["--stdio".to_string()]
-            } else {
-                vec![]
+            let args: Vec<String> = match *cand {
+                "typescript-language-server"
+                | "pyright-langserver"
+                | "pyright"
+                | "vscode-json-language-server" => vec!["--stdio".to_string()],
+                "bash-language-server" => vec!["start".to_string()],
+                "taplo" => vec!["lsp".to_string()],
+                "solargraph" => vec!["stdio".to_string()],
+                "jdtls" => {
+                    let data_dir = std::env::temp_dir().join(format!("jdtls-data-{ext}"));
+                    let _ = std::fs::create_dir_all(&data_dir);
+                    vec!["-data".to_string(), data_dir.display().to_string()]
+                }
+                _ => vec![],
             };
             return Some((cand.to_string(), args));
         }
@@ -91,6 +98,16 @@ pub struct LspClient {
     _stdin: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
     next_id: u64,
+    pending: Vec<Value>,
+    server_caps: Value,
+}
+
+fn pull_diagnostics_supported(server_caps: &Value) -> bool {
+    server_caps
+        .get("textDocument")
+        .and_then(|t| t.get("diagnostic"))
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
 }
 
 impl LspClient {
@@ -99,10 +116,18 @@ impl LspClient {
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .current_dir(root)
             .spawn()
             .with_context(|| format!("spawn LSP {server}"))?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    eprintln!("[lsp stderr] {line}");
+                }
+            });
+        }
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let mut c = Self {
@@ -110,25 +135,30 @@ impl LspClient {
             _stdin: stdin,
             reader: BufReader::new(stdout),
             next_id: 1,
+            pending: Vec::new(),
+            server_caps: Value::Null,
         };
         let root_uri = file_uri(root);
-        c.request(
-            "initialize",
-            json!({
-                "processId": std::process::id(),
-                "rootUri": root_uri,
-                "rootPath": root.display().to_string(),
-                "capabilities": {
-                    "textDocument": {
-                        "publishDiagnostics": {"relatedInformation": true},
-                        "definition": {"dynamicRegistration": false},
-                        "references": {"dynamicRegistration": false}
-                    }
-                },
-                "workspaceFolders": [{"uri": root_uri, "name": "workspace"}]
-            }),
-        )
-        .await?;
+        let init = c
+            .request(
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "rootPath": root.display().to_string(),
+                    "capabilities": {
+                        "textDocument": {
+                            "publishDiagnostics": {"relatedInformation": true},
+                            "diagnostic": {},
+                            "definition": {"dynamicRegistration": false},
+                            "references": {"dynamicRegistration": false}
+                        }
+                    },
+                    "workspaceFolders": [{"uri": root_uri, "name": "workspace"}]
+                }),
+            )
+            .await?;
+        c.server_caps = init.get("capabilities").cloned().unwrap_or(Value::Null);
         c.notify("initialized", json!({})).await;
         Ok(c)
     }
@@ -187,8 +217,13 @@ impl LspClient {
                 }
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
-            // server requests/notifications (e.g. window/workDoneProgress): ignore;
-            // respond to server->client requests with null to keep it happy
+            // Server notifications (method, no id) are buffered: diagnostics
+            // published while a request is in flight must not be lost.
+            if msg.get("method").is_some() && msg.get("id").is_none() {
+                self.pending.push(msg);
+                continue;
+            }
+            // Server->client requests: respond with null to keep it happy.
             if msg.get("method").is_some() && msg.get("id").is_some() {
                 let rid = msg.get("id").cloned().unwrap_or(Value::Null);
                 let _ = self
@@ -204,6 +239,32 @@ impl LspClient {
             .await;
     }
 
+    fn take_pending_diagnostics(&mut self, uri: &str) -> Vec<String> {
+        let drained = std::mem::take(&mut self.pending);
+        let mut out = Vec::new();
+        for msg in drained {
+            let is_matching_diag = msg.get("method").and_then(|m| m.as_str())
+                == Some("textDocument/publishDiagnostics")
+                && msg
+                    .get("params")
+                    .and_then(|p| p.get("uri"))
+                    .and_then(|u| u.as_str())
+                    == Some(uri);
+            if is_matching_diag {
+                if let Some(arr) = msg
+                    .get("params")
+                    .and_then(|p| p.get("diagnostics"))
+                    .and_then(|d| d.as_array())
+                {
+                    out.extend(arr.iter().map(format_diagnostic));
+                }
+            } else {
+                self.pending.push(msg);
+            }
+        }
+        out
+    }
+
     /// didOpen + collect publishDiagnostics for a short window; also try pull diagnostics.
     pub async fn diagnostics(&mut self, path: &Path) -> Result<Vec<String>> {
         let uri = file_uri(path);
@@ -214,33 +275,51 @@ impl LspClient {
             json!({"textDocument":{"uri":uri,"languageId":lang,"version":1,"text":text}}),
         )
         .await;
-        // pull diagnostics if server supports it
-        if let Ok(Ok(r)) = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.request(
-                "textDocument/diagnostic",
-                json!({"textDocument":{"uri":uri}}),
-            ),
-        )
-        .await
-        {
-            let items = r
-                .get("items")
-                .and_then(|i| i.as_array())
-                .cloned()
-                .unwrap_or_default();
-            if !items.is_empty() {
-                return Ok(items.iter().map(format_diagnostic).collect());
+        // 1. Push diagnostics already buffered during earlier requests.
+        let mut diags = self.take_pending_diagnostics(&uri);
+        // 2. Pull diagnostics if the server advertised support. Notifications
+        //    arriving during the pull are buffered in `pending` (request()),
+        //    so nothing is lost by pulling first.
+        if pull_diagnostics_supported(&self.server_caps) {
+            if let Ok(Ok(r)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.request(
+                    "textDocument/diagnostic",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+            )
+            .await
+            {
+                let items = r
+                    .get("items")
+                    .and_then(|i| i.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if !items.is_empty() {
+                    return Ok(items.iter().map(format_diagnostic).collect());
+                }
             }
+            diags.extend(self.take_pending_diagnostics(&uri));
         }
-        // collect push notifications briefly
-        let mut diags = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        // 3. Collect remaining push notifications for a short window.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout(Duration::from_millis(400), self.read_message()).await {
                 Ok(Ok(msg)) => {
+                    if msg.get("method").is_some() && msg.get("id").is_some() {
+                        let rid = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let _ = self
+                            .send_raw(&json!({"jsonrpc":"2.0","id":rid,"result":Value::Null}))
+                            .await;
+                        continue;
+                    }
                     if msg.get("method").and_then(|m| m.as_str())
                         == Some("textDocument/publishDiagnostics")
+                        && msg
+                            .get("params")
+                            .and_then(|p| p.get("uri"))
+                            .and_then(|u| u.as_str())
+                            == Some(uri.as_str())
                     {
                         if let Some(arr) = msg
                             .get("params")
@@ -249,6 +328,8 @@ impl LspClient {
                         {
                             diags.extend(arr.iter().map(format_diagnostic));
                         }
+                    } else if msg.get("method").is_some() {
+                        self.pending.push(msg);
                     }
                 }
                 Ok(Err(_)) => break, // server closed/errored: stop waiting
@@ -457,5 +538,13 @@ mod tests {
     fn format_diagnostic_shape() {
         let d = json!({"range":{"start":{"line":4,"character":2}},"severity":1,"message":"mismatch","source":"rustc"});
         assert!(format_diagnostic(&d).contains("error L5:3"));
+    }
+    #[test]
+    fn pull_diagnostics_capability_detection() {
+        assert!(pull_diagnostics_supported(
+            &json!({"textDocument":{"diagnostic":{}}})
+        ));
+        assert!(!pull_diagnostics_supported(&json!({"textDocument":{}})));
+        assert!(!pull_diagnostics_supported(&Value::Null));
     }
 }

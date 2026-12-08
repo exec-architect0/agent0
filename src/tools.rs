@@ -60,7 +60,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     let s = |d: &str| json!({"type":"string","description":d});
     let i = |d: &str| json!({"type":"integer","description":d});
 
-    vec![
+    let mut defs = vec![
         exec("shell", "Run a shell command (sh -c) in the working directory. Output is logged unstripped; truncated preview goes to the notebook.",
             p(&[("command", s("Shell command line")), ("timeout_ms", i("Optional timeout ms (default 120000)"))]), &["command"]),
         exec("read_file", "Read a file (optionally line-sliced).",
@@ -112,7 +112,34 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             p(&[("exec_id", i("Exec id"))]), &["exec_id"]),
         meta("notebook_edit_note", "Append a footnote/correction to an earlier cell. Diff-preserving: commands and failure history are never overwritten. (No insert tool — indices never shift.)",
             p(&[("exec_id", i("Exec id")), ("footnote", s("Footnote text"))]), &["exec_id", "footnote"]),
-    ]
+        meta("list_group_agents", "List your job-group roster (monitor + peers with status/task), or your direct children if you are not in a group.",
+            p(&[]), &[]),
+    ];
+    // Job-2 modules (dsh parity): aggregate every subsystem's tool surface.
+    defs.extend(crate::session::tool_definitions());
+    defs.extend(crate::jobs::tool_definitions());
+    defs.extend(crate::terminal::tool_definitions());
+    defs.extend(crate::web::tool_definitions());
+    defs.extend(crate::document::tool_definitions());
+    defs.extend(crate::ptc::tool_definitions());
+    defs.extend(crate::workflow::tool_definitions());
+    defs.extend(crate::goal::tool_definitions());
+    defs.extend(crate::team::tool_definitions());
+    defs.extend(crate::schedule::tool_definitions());
+    defs.extend(crate::feedback::tool_definitions());
+    defs.extend(crate::attachment::tool_definitions());
+    defs.extend(crate::deliverables::tool_definitions());
+    defs.extend(crate::workspace::tool_definitions());
+    defs.extend(crate::interaction::tool_definitions());
+    defs.extend(crate::subagent_ext::tool_definitions());
+    defs.extend(crate::browser_use::tool_definitions());
+    defs.extend(crate::computer_use::tool_definitions());
+    defs.extend(crate::forge::tool_definitions());
+    defs.extend(crate::im::tool_definitions());
+    defs.extend(crate::connector::tool_definitions());
+    defs.extend(crate::plugin::tool_definitions());
+    defs.extend(crate::market::tool_definitions());
+    defs
 }
 
 /// Tools that require `reason`.
@@ -135,6 +162,41 @@ const REASON_REQUIRED: &[&str] = &[
     "wake_agent",
     "load_skill",
     "request_compaction",
+    // Job-2 module execution tools (reason-required tiers).
+    "todo_write",
+    "job_kill",
+    "terminal_open",
+    "terminal_send",
+    "terminal_close",
+    "web_search",
+    "web_fetch",
+    "document_convert",
+    "document_render",
+    "document_recalculate",
+    "run_code",
+    "workflow",
+    "create_goal",
+    "update_goal",
+    "team_task_create",
+    "team_task_update",
+    "schedule_create",
+    "schedule_edit",
+    "feedback",
+    "read_image",
+    "present",
+    "workspace_create",
+    "ask_user_question",
+    "exit_plan_mode",
+    "subagent_fork",
+    "subagent_external",
+    "browser_call",
+    "computer_call",
+    "forge_list",
+    "forge_view",
+    "im_send",
+    "connector_register",
+    "plugin_manager",
+    "plugin_market",
 ];
 
 pub fn validate_reason(tool: &str, args: &Value) -> Result<String> {
@@ -152,6 +214,189 @@ pub fn validate_reason(tool: &str, args: &Value) -> Result<String> {
     Ok(reason.to_string())
 }
 
+/// G3 schema validation (pure): look the tool up in `tool_definitions()`
+/// and check required fields (present & non-null), property types
+/// (integer accepts integral floats), and `additionalProperties: false`.
+/// Unknown tools yield no violations (execute reports them). Meta tools too.
+pub fn schema_violations(tool: &str, args: &Value) -> Vec<String> {
+    let defs = tool_definitions();
+    let Some(def) = defs.iter().find(|d| d.name == tool) else {
+        return Vec::new();
+    };
+    let params = &def.parameters;
+    let mut violations: Vec<String> = Vec::new();
+    let Some(obj) = args.as_object() else {
+        return vec![format!("arguments for '{tool}' must be a JSON object")];
+    };
+    if let Some(required) = params.get("required").and_then(|r| r.as_array()) {
+        for req in required {
+            let Some(name) = req.as_str() else { continue };
+            match obj.get(name) {
+                None => violations.push(format!("missing required field '{name}'")),
+                Some(Value::Null) => {
+                    violations.push(format!("required field '{name}' must be non-null"))
+                }
+                _ => {}
+            }
+        }
+    }
+    let props = params
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let additional_false =
+        params.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false);
+    for (key, val) in obj {
+        let Some(schema) = props.get(key) else {
+            if additional_false {
+                violations.push(format!(
+                    "unknown field '{key}' (additionalProperties=false)"
+                ));
+            }
+            continue;
+        };
+        if let Some(ty) = schema.get("type").and_then(|t| t.as_str()) {
+            let ok = match ty {
+                "string" => val.is_string(),
+                "number" => val.is_number(),
+                "integer" => {
+                    val.is_i64()
+                        || val.is_u64()
+                        || val
+                            .as_f64()
+                            .map(|f| f.is_finite() && f.fract() == 0.0)
+                            .unwrap_or(false)
+                }
+                "boolean" => val.is_boolean(),
+                "object" => val.is_object(),
+                "array" => val.is_array(),
+                _ => true,
+            };
+            if !ok {
+                violations.push(format!("field '{key}' must be of type {ty}"));
+            }
+        }
+    }
+    violations
+}
+
+/// Permissions gate (item 4): returns Some(ERROR text) when the call is
+/// denied, after schema validation and before execute/hooks.
+async fn permission_denied(runner: &Runner, tool: &str, args: &Value) -> Option<String> {
+    let perms = &runner.config.permissions;
+    if perms.deny_tools.iter().any(|t| t == tool) {
+        return Some(format!(
+            "ERROR: tool '{tool}' is denied by config permissions (deny_tools)"
+        ));
+    }
+    if tool == "shell" {
+        let cmd = arg_str(args, "command").to_lowercase();
+        for pat in &perms.shell_deny {
+            if !pat.is_empty() && cmd.contains(&pat.to_lowercase()) {
+                return Some(format!(
+                    "ERROR: shell command matches shell_deny pattern '{pat}'"
+                ));
+            }
+        }
+    }
+    if matches!(tool, "write_file" | "edit_file") && !perms.allow_write_outside_workspace {
+        let target = normalize_path(&resolve(&runner.cwd, &arg_str(args, "path")));
+        let base = normalize_path(&runner.cwd);
+        if !target.starts_with(&base) {
+            return Some(format!(
+                "ERROR: {tool} path {} is outside workspace {} (allow_write_outside_workspace=false)",
+                target.display(),
+                base.display()
+            ));
+        }
+    }
+    if perms.confirm_tools.iter().any(|t| t == tool) {
+        let summary = command_summary(tool, args);
+        if let Err(e) = crate::approval::gate(runner, tool, args, &summary).await {
+            return Some(format!("ERROR: approval denied for '{tool}': {e}"));
+        }
+    }
+    None
+}
+
+/// Bridge to Job-2 subsystem modules: each owns disjoint tool names and
+/// returns Some(text) when handled. Order is irrelevant (names disjoint).
+/// Reason/schema/permission/hook gates in dispatch() already ran, and the
+/// outcome is recorded by the dispatcher like every core tool.
+async fn try_module_execute(runner: &Runner, call: &ToolCall) -> Option<String> {
+    if let Some(s) = crate::session::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::jobs::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::terminal::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::web::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::document::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::ptc::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::workflow::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::goal::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::team::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::schedule::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::feedback::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::attachment::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::deliverables::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::workspace::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::interaction::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::subagent_ext::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::browser_use::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::computer_use::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::forge::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::im::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::connector::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::plugin::execute(runner, call).await {
+        return Some(s);
+    }
+    if let Some(s) = crate::market::execute(runner, call).await {
+        return Some(s);
+    }
+    None
+}
+
 pub async fn dispatch(runner: &Runner, call: &ToolCall) -> ToolOutcome {
     let tool = call.name.clone();
     let args = call.arguments.clone();
@@ -163,25 +408,92 @@ pub async fn dispatch(runner: &Runner, call: &ToolCall) -> ToolOutcome {
         nb.reserve()
     };
 
+    let summary = command_summary(&tool, &args);
     let (output, compaction_requested) = match reason_check {
         Err(e) => (
             format!("ERROR: {e:#}\nYour call was: {} {}", tool, args),
             false,
         ),
-        Ok(_reason) => match execute(runner, &tool, &args).await {
-            Ok((text, comp)) => (text, comp),
-            Err(e) => (format!("ERROR: {e:#}"), false),
-        },
+        Ok(_reason_ok) => {
+            // G3 schema validation (after reason, before execute).
+            let violations = schema_violations(&tool, &args);
+            if !violations.is_empty() {
+                (
+                    format!(
+                        "ERROR: schema validation failed for tool '{tool}': {}\nYour call was: {} {}",
+                        violations.join("; "),
+                        tool,
+                        args
+                    ),
+                    false,
+                )
+            } else if let Some(denied) = permission_denied(runner, &tool, &args).await {
+                // Item 4 permissions (deny/confirm/shell_deny/workspace).
+                (denied, false)
+            } else {
+                // Hooks: PreToolUse may block before execute.
+                let pre_payload = json!({
+                    "tool": tool,
+                    "args": args,
+                    "agent_id": runner.agent_id,
+                    "cwd": runner.cwd.display().to_string(),
+                    "exec_id": exec_id,
+                });
+                let pre = crate::hooks::run_event("PreToolUse", &pre_payload).await;
+                if pre.blocked {
+                    (
+                        format!("ERROR: PreToolUse hook blocked '{tool}': {}", pre.output),
+                        false,
+                    )
+                } else {
+                    let (mut text, comp) = match try_module_execute(runner, call).await {
+                        Some(module_text) => (module_text, false),
+                        None => match execute(runner, &tool, &args).await {
+                            Ok((text, comp)) => (text, comp),
+                            Err(e) => (format!("ERROR: {e:#}"), false),
+                        },
+                    };
+                    // Hooks: PostToolUse note appended; block ignored.
+                    let post_payload = json!({
+                        "tool": tool,
+                        "args": args,
+                        "agent_id": runner.agent_id,
+                        "cwd": runner.cwd.display().to_string(),
+                        "exec_id": exec_id,
+                        "output": truncate(&text, 2000),
+                    });
+                    let post = crate::hooks::run_event("PostToolUse", &post_payload).await;
+                    if !post.output.trim().is_empty() {
+                        text.push_str(&format!(
+                            "\n[PostToolUse hook] {}",
+                            truncate(&post.output, 2000)
+                        ));
+                    }
+                    (text, comp)
+                }
+            }
+        }
     };
 
-    let summary = command_summary(&tool, &args);
     let reason = validate_reason(&tool, &args).ok();
     {
         let mut nb = runner.notebook.lock().await;
         nb.record(exec_id, "tool", &tool, reason, &summary, &output);
     }
+    // Spill policy (dsh ctx.spillStore): oversized outputs are preserved in
+    // the raw log (above) and spilled to a locator file for the model view.
+    let model_text = if output.chars().count() > 12000 {
+        crate::spill::apply_policy(
+            &output,
+            12000,
+            &crate::spill::SpillStore::for_agent(&runner.agent_id),
+            "tool-output.txt",
+        )
+    } else {
+        truncate(&output, 12000)
+    };
     ToolOutcome {
-        text: truncate(&output, 12000),
+        text: model_text,
         exec_id,
         compaction_requested,
     }
@@ -196,9 +508,34 @@ fn command_summary(tool: &str, args: &Value) -> String {
     };
     match tool {
         "shell" => get("command"),
-        "read_file" | "write_file" | "edit_file" | "lsp_diagnostics" | "lsp_definition"
-        | "lsp_references" => get("path"),
-        "grep" => format!("grep {}", get("pattern")),
+        "read_file" => {
+            // G6: sliced reads carry their line range so stale detection
+            // and compaction can tell full vs partial reads apart.
+            let path = get("path");
+            if args.get("start_line").is_some() || args.get("end_line").is_some() {
+                let start = arg_u64(args, "start_line", 1);
+                let end = args
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "EOF".to_string());
+                format!("{path}#L{start}-L{end}")
+            } else {
+                path
+            }
+        }
+        "write_file" | "edit_file" | "lsp_diagnostics" | "lsp_definition" | "lsp_references" => {
+            get("path")
+        }
+        "grep" => {
+            let path = get("path");
+            let shown = if path.trim().is_empty() {
+                "."
+            } else {
+                path.trim()
+            };
+            format!("grep {} @ {}", get("pattern"), shown)
+        }
         "glob" => format!("glob {}", get("pattern")),
         "board_send" => format!("board->{}: {}", get("to"), truncate(&get("message"), 120)),
         "delegate" => format!("delegate: {}", truncate(&get("task"), 160)),
@@ -244,6 +581,18 @@ fn normalize_path(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// 11f: notify the group monitor about a disjoint-write denial via a
+/// `CONFLICT:` board message (watchdog_scan wakes sleeping monitors with
+/// pending CONFLICT mail). Lock order registry -> board.
+async fn notify_conflict(runner: &Runner, err: &str) {
+    let reg = runner.registry.lock().await;
+    let Some(mid) = reg.monitor_of(&runner.agent_id) else {
+        return;
+    };
+    let mut board = runner.board.lock().await;
+    let _ = board.send(&runner.agent_id, &mid, &format!("CONFLICT: {err}"), &reg);
 }
 
 /// Disjoint-path confinement (non-worktree mode): if the calling agent is a
@@ -301,12 +650,17 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
-            let out = tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                child.wait_with_output(),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("shell timed out after {timeout_ms}ms"))??;
+            // G9: user interrupt kills the child (kill_on_drop) instead of
+            // waiting out the full timeout.
+            let out = tokio::select! {
+                _ = crate::agent::wait_interrupt(runner.interrupt.clone()) => {
+                    anyhow::bail!("interrupted");
+                }
+                r = tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    child.wait_with_output(),
+                ) => r.map_err(|_| anyhow::anyhow!("shell timed out after {timeout_ms}ms"))??,
+            };
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
             let err = String::from_utf8_lossy(&out.stderr).to_string();
             if !err.is_empty() {
@@ -335,7 +689,10 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
         }
         "write_file" => {
             let path = resolve(&cwd, &arg_str(args, "path"));
-            check_disjoint_write(runner, &path).await?;
+            if let Err(e) = check_disjoint_write(runner, &path).await {
+                notify_conflict(runner, &format!("{e:#}")).await;
+                anyhow::bail!("{e:#}");
+            }
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
@@ -348,7 +705,10 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
         }
         "edit_file" => {
             let path = resolve(&cwd, &arg_str(args, "path"));
-            check_disjoint_write(runner, &path).await?;
+            if let Err(e) = check_disjoint_write(runner, &path).await {
+                notify_conflict(runner, &format!("{e:#}")).await;
+                anyhow::bail!("{e:#}");
+            }
             let content = tokio::fs::read_to_string(&path).await?;
             let old = arg_str(args, "old_text");
             let new = arg_str(args, "new_text");
@@ -443,6 +803,22 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 ),
             };
             let mut reg = runner.registry.lock().await;
+            // 11j scope: only the group parent, its monitor, or a peer.
+            {
+                let allowed = reg.groups.get(&gid).map(|g| {
+                    g.parent_agent == runner.agent_id
+                        || g.monitor.as_deref() == Some(runner.agent_id.as_str())
+                        || g.peers.iter().any(|p| p == &runner.agent_id)
+                });
+                match allowed {
+                    None => anyhow::bail!("no group {gid}"),
+                    Some(false) => anyhow::bail!(
+                        "agent {} may not set state of group {gid} (only its parent, monitor, or peers)",
+                        runner.agent_id
+                    ),
+                    Some(true) => {}
+                }
+            }
             Ok((reg.set_group_state(&gid, state)?, false))
         }
         "mcp_call" => {
@@ -461,15 +837,56 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
         "board_send" => {
             let to_raw = arg_str(args, "to");
             let message = arg_str(args, "message");
-            let mut reg = runner.registry.lock().await;
-            let to = resolve_recipient_locked(&to_raw, runner, &reg);
-            let mut board = runner.board.lock().await;
-            let result = match board.send(&runner.agent_id, &to, &message, &reg) {
-                Ok(text) => Ok((text, false)),
-                Err(e) => Ok((format!("ERROR: {e:#}"), false)),
+            // 11g: a sleeping monitor recipient gets a real runner after the
+            // send (guards dropped first — wake locks registry/board itself).
+            let (result, wake_mid) = {
+                let mut reg = runner.registry.lock().await;
+                let to = resolve_recipient_locked(&to_raw, runner, &reg);
+                let wake_mid = match reg.agents.get(&to) {
+                    Some(a)
+                        if a.is_monitor
+                            && a.status == crate::agent::AgentStatus::SleepingMonitor =>
+                    {
+                        Some(to.clone())
+                    }
+                    _ => None,
+                };
+                let mut board = runner.board.lock().await;
+                let result = match board.send(&runner.agent_id, &to, &message, &reg) {
+                    Ok(text) => Ok((text, false)),
+                    Err(e) => Ok((format!("ERROR: {e:#}"), false)),
+                };
+                reg.touch(&runner.agent_id);
+                // Only wake on a successful send.
+                let wake_mid = if result
+                    .as_ref()
+                    .map(|(t, _)| t.starts_with("board:"))
+                    .unwrap_or(false)
+                {
+                    wake_mid
+                } else {
+                    None
+                };
+                (result, wake_mid)
             };
-            reg.touch(&runner.agent_id);
-            result
+            let mut result = result?;
+            if let Some(mid) = wake_mid {
+                let ok = crate::agent::wake_monitor_runner(
+                    runner.registry.clone(),
+                    runner.board.clone(),
+                    runner.provider.clone(),
+                    runner.config.clone(),
+                    runner.interrupt.clone(),
+                    runner.system_prompt.clone(),
+                    &mid,
+                    &format!("board message from {}", runner.agent_id),
+                )
+                .await;
+                if ok {
+                    result.0.push_str(&format!("\nmonitor {mid} woken"));
+                }
+            }
+            Ok(result)
         }
         "delegate" => {
             let task = arg_str(args, "task");
@@ -491,6 +908,10 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         .collect()
                 })
                 .unwrap_or_default();
+            // 11c: peer_tasks must be non-empty after the [task] default.
+            if peer_tasks.is_empty() {
+                anyhow::bail!("delegate: peer_tasks must be non-empty (got an empty list)");
+            }
             let worktree_iso = args
                 .get("worktree_isolated")
                 .and_then(|v| v.as_bool())
@@ -506,10 +927,39 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     &cwd,
                 )?
             };
-            // Monitor alignment run: the lead gets a real (short) runner to
-            // align boundaries with peers via the board, then sleeps again
-            // (spawn_subagent parks monitors back to SleepingMonitor).
+            // 11c roster FIRST: update the monitor's task with peer ids +
+            // tasks + disjoint/worktree map BEFORE the alignment wake
+            // (wake_monitor_runner reads the task from the registry).
+            let mut alignment_note = String::new();
             if let Some(mid) = &monitor {
+                {
+                    let mut reg = runner.registry.lock().await;
+                    let mut roster = format!(
+                        "You are the Monitor/Lead for job group {gid}. Align tasks/boundaries with peers via the board, then sleep. Original task: {task}\nPeers:\n"
+                    );
+                    for (i, pid) in peers.iter().enumerate() {
+                        let slice = disjoint
+                            .get(i)
+                            .cloned()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                reg.agents
+                                    .get(pid)
+                                    .and_then(|a| a.worktree.clone())
+                                    .or_else(|| reg.agents.get(pid).map(|a| a.cwd.clone()))
+                            })
+                            .unwrap_or_else(|| cwd.display().to_string());
+                        roster.push_str(&format!(
+                            "- {pid}: {} (slice: {slice})\n",
+                            peer_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
+                        ));
+                    }
+                    if let Some(m) = reg.agents.get_mut(mid) {
+                        m.task = roster;
+                        m.last_activity_unix = now_unix();
+                    }
+                    let _ = reg.save();
+                }
                 let _ = crate::agent::wake_monitor_runner(
                     runner.registry.clone(),
                     runner.board.clone(),
@@ -521,11 +971,34 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     "initial alignment: contact peers, confirm boundaries/disjoint paths, then sleep",
                 )
                 .await;
+                // 11c AWAIT alignment: poll every 250ms up to 90s until the
+                // monitor is back to SleepingMonitor / no longer Running.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+                loop {
+                    let done = {
+                        let reg = runner.registry.lock().await;
+                        match reg.agents.get(mid) {
+                            Some(a) => {
+                                a.status == crate::agent::AgentStatus::SleepingMonitor
+                                    || a.status != crate::agent::AgentStatus::Running
+                            }
+                            None => true,
+                        }
+                    };
+                    if done {
+                        break;
+                    }
+                    if *runner.interrupt.borrow() || std::time::Instant::now() >= deadline {
+                        alignment_note = "\nalignment timed out, peers starting anyway".to_string();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
             }
-            // spawn peers
+            // spawn peers with monitor/sibling/slice prefix (11c)
             let mut spawned = Vec::new();
             let mut spawn_failures: Vec<String> = Vec::new();
-            for (pid, ptask) in peers.iter().zip(peer_tasks.iter()) {
+            for (i, (pid, ptask)) in peers.iter().zip(peer_tasks.iter()).enumerate() {
                 let agent_cwd = {
                     let reg = runner.registry.lock().await;
                     reg.agents
@@ -533,9 +1006,21 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         .map(|a| PathBuf::from(&a.cwd))
                         .unwrap_or_else(|| cwd.clone())
                 };
+                let slice = disjoint
+                    .get(i)
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| agent_cwd.display().to_string());
+                let prompt = format!(
+                    "Monitor: {}. Siblings: {}.\nYour slice: {}.\n\n{}",
+                    monitor.as_deref().unwrap_or("(none)"),
+                    peers.join(", "),
+                    slice,
+                    ptask
+                );
                 match spawn_subagent(
                     &runner.agent_id,
-                    ptask,
+                    &prompt,
                     agent_cwd,
                     runner.provider.clone(),
                     runner.config.clone(),
@@ -549,7 +1034,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     Err(e) => spawn_failures.push(format!("{pid}: {e:#}")),
                 }
             }
-            Ok((format!("job group {gid} RUNNING\nmonitor: {}\npeers: {}\nworktree_isolated: {} disjoint_paths: {:?}{}", monitor.as_deref().unwrap_or("(none — single agent)"), spawned.join(", "), worktree_iso, disjoint, if spawn_failures.is_empty() { String::new() } else { format!("\nspawn failures: {}", spawn_failures.join("; ")) }), false))
+            Ok((format!("job group {gid} RUNNING\nmonitor: {}\npeers: {}\nworktree_isolated: {} disjoint_paths: {:?}{}{}", monitor.as_deref().unwrap_or("(none — single agent)"), spawned.join(", "), worktree_iso, disjoint, alignment_note, if spawn_failures.is_empty() { String::new() } else { format!("\nspawn failures: {}", spawn_failures.join("; ")) }), false))
         }
         "escalate_to_lead" => {
             let message = arg_str(args, "message");
@@ -607,6 +1092,45 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             // RUNNING (double-spawn guard). Capture resume params, drop guard.
             let (msg, resume) = {
                 let mut reg = runner.registry.lock().await;
+                // 11j wake scope: child of caller, parent of caller, same
+                // group, or caller is the monitor of the target's group.
+                {
+                    let caller_is_monitor_of_target = {
+                        let caller = reg.agents.get(&runner.agent_id);
+                        let target = reg.agents.get(&agent_id);
+                        match (caller, target) {
+                            (Some(c), Some(t)) if c.is_monitor => match &t.job_group {
+                                Some(gid) => reg
+                                    .groups
+                                    .get(gid)
+                                    .map(|g| g.monitor.as_deref() == Some(c.id.as_str()))
+                                    .unwrap_or(false),
+                                None => false,
+                            },
+                            _ => false,
+                        }
+                    };
+                    let allowed = {
+                        let caller = reg.agents.get(&runner.agent_id);
+                        let target = reg.agents.get(&agent_id);
+                        match (caller, target) {
+                            (Some(c), Some(t)) => {
+                                t.parent.as_deref() == Some(c.id.as_str()) // child of caller
+                                    || c.parent.as_deref() == Some(t.id.as_str()) // parent of caller
+                                    || (c.job_group.is_some()
+                                        && c.job_group == t.job_group) // same group
+                                    || caller_is_monitor_of_target
+                            }
+                            _ => false,
+                        }
+                    };
+                    if !allowed {
+                        anyhow::bail!(
+                            "agent {} may not wake {agent_id} (only child, parent, same-group peer, or its group's monitor)",
+                            runner.agent_id
+                        );
+                    }
+                }
                 let msg = reg.wake_agent(&agent_id)?;
                 let resume = reg.agents.get(&agent_id).map(|a| {
                     (
@@ -621,10 +1145,22 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             };
             let mut note = msg;
             if let Some((task, agent_cwd, is_monitor, wake_note, was_paused)) = resume {
-                let prompt = if is_monitor {
-                    format!("{task}\n\n{wake_note}")
+                // 11k: tail of the target's notebook (read-only open).
+                let tail = Notebook::load_existing(&agent_id, &crate::agent::notebook_root())
+                    .map(|nb| {
+                        let text = nb.last_cells_text(6);
+                        text.chars().take(3000).collect::<String>()
+                    })
+                    .unwrap_or_default();
+                let tail_section = if tail.trim().is_empty() {
+                    String::new()
                 } else {
-                    format!("{task}\n\n{wake_note}\n\n(Resumed after wake: re-verify modified files, then continue the task from your notebook — use notebook_search/read_slice for prior state.)")
+                    format!("\n\nRecent notebook tail for {agent_id}:\n{tail}")
+                };
+                let prompt = if is_monitor {
+                    format!("{task}\n\n{wake_note}{tail_section}")
+                } else {
+                    format!("{task}\n\n{wake_note}{tail_section}\n\n(Resumed after wake: re-verify modified files, then continue the task from your notebook — use notebook_search/read_slice for prior state.)")
                 };
                 match crate::agent::spawn_subagent(
                     &runner.agent_id,
@@ -685,6 +1221,59 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             "[compaction requested — running out-of-band compaction now]".into(),
             true,
         )),
+        "list_group_agents" => {
+            // 11d: caller's group roster, else direct children.
+            let reg = runner.registry.lock().await;
+            let caller_gid = reg
+                .agents
+                .get(&runner.agent_id)
+                .and_then(|a| a.job_group.clone());
+            let mut lines: Vec<String> = Vec::new();
+            if let Some(gid) = caller_gid {
+                let g = reg
+                    .groups
+                    .get(&gid)
+                    .ok_or_else(|| anyhow::anyhow!("no group {gid}"))?;
+                lines.push(format!("group {gid} roster (state {:?}):", g.state));
+                let mut members: Vec<String> = Vec::new();
+                if let Some(m) = &g.monitor {
+                    members.push(m.clone());
+                }
+                members.extend(g.peers.iter().cloned());
+                for id in &members {
+                    if let Some(a) = reg.agents.get(id) {
+                        lines.push(format!(
+                            "- {} [{}]{} task: {}",
+                            a.id,
+                            a.status.label(),
+                            if a.is_monitor { " (monitor)" } else { "" },
+                            truncate(&a.task, 200)
+                        ));
+                    }
+                }
+            } else {
+                lines.push(format!("children of {}:", runner.agent_id));
+                let mut kids: Vec<&crate::agent::AgentState> = reg
+                    .agents
+                    .values()
+                    .filter(|a| a.parent.as_deref() == Some(runner.agent_id.as_str()))
+                    .collect();
+                kids.sort_by(|x, y| x.id.cmp(&y.id));
+                for a in kids {
+                    lines.push(format!(
+                        "- {} [{}]{} task: {}",
+                        a.id,
+                        a.status.label(),
+                        if a.is_monitor { " (monitor)" } else { "" },
+                        truncate(&a.task, 200)
+                    ));
+                }
+                if lines.len() == 1 {
+                    lines.push("(no children)");
+                }
+            }
+            Ok((lines.join("\n"), false))
+        }
         // notebook meta tools
         "notebook_read_slice" => {
             let nb = runner.notebook.lock().await;
@@ -1015,6 +1604,43 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn schema_validation_cases() {
+        // missing required
+        let v = schema_violations("shell", &json!({"reason":"x"}));
+        assert!(
+            v.iter()
+                .any(|s| s.contains("missing required field 'command'")),
+            "{v:?}"
+        );
+        // wrong type
+        let v = schema_violations(
+            "shell",
+            &json!({"command":"ls","timeout_ms":"soon","reason":"x"}),
+        );
+        assert!(v.iter().any(|s| s.contains("'timeout_ms'")), "{v:?}");
+        // extra prop (additionalProperties=false)
+        let v = schema_violations("shell", &json!({"command":"ls","reason":"x","bogus":1}));
+        assert!(
+            v.iter().any(|s| s.contains("unknown field 'bogus'")),
+            "{v:?}"
+        );
+        // null required
+        let v = schema_violations("read_file", &json!({"path":null,"reason":"x"}));
+        assert!(v.iter().any(|s| s.contains("non-null")), "{v:?}");
+        // ok, incl. integral float for integer
+        assert!(schema_violations(
+            "shell",
+            &json!({"command":"ls","timeout_ms":1000.0,"reason":"x"})
+        )
+        .is_empty());
+        assert!(schema_violations("notebook_search", &json!({"query":"x"})).is_empty());
+        assert!(schema_violations("notebook_search", &json!({"query":42}))
+            .iter()
+            .any(|s| s.contains("'query'")));
+        // unknown tool: no violations (execute reports it)
+        assert!(schema_violations("nope_tool", &json!({})).is_empty());
     }
     #[test]
     fn glob_matching() {

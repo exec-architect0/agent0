@@ -4,6 +4,7 @@
 //! (.claude/, CLAUDE.md) layout conventions.
 
 use anyhow::Result;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub struct Skill {
@@ -64,6 +65,8 @@ pub fn collect_instructions(cwd: &Path) -> Vec<(PathBuf, String)> {
 }
 
 pub fn instructions_block(cwd: &Path) -> String {
+    const CAP: usize = 32_768;
+    const MARKER: &str = "\n…[instructions truncated]";
     let items = collect_instructions(cwd);
     if items.is_empty() {
         return String::new();
@@ -71,6 +74,11 @@ pub fn instructions_block(cwd: &Path) -> String {
     let mut s = String::from("\n\n## Project instructions (AGENTS.md / SYSTEM.md / CLAUDE.md)\n");
     for (path, content) in items {
         s.push_str(&format!("\n### {}\n{}\n", path.display(), content));
+    }
+    if s.chars().count() > CAP {
+        let keep = CAP.saturating_sub(MARKER.chars().count());
+        s = s.chars().take(keep).collect();
+        s.push_str(MARKER);
     }
     s
 }
@@ -152,7 +160,15 @@ pub fn discover_skills(cwd: &Path) -> Vec<Skill> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let content = std::fs::read_to_string(&skill_md).unwrap_or_default();
+            // Head-only read: frontmatter/description lives in the first
+            // 8192 bytes; avoids loading arbitrarily large SKILL.md bodies.
+            let content = std::fs::File::open(&skill_md)
+                .and_then(|mut f| {
+                    let mut buf = Vec::new();
+                    f.by_ref().take(8192).read_to_end(&mut buf)?;
+                    Ok(String::from_utf8_lossy(&buf).into_owned())
+                })
+                .unwrap_or_default();
             let (name, description) = parse_frontmatter(&content, &fallback);
             if seen_names.contains(&name) {
                 continue;
@@ -227,6 +243,60 @@ pub fn discover_slash_commands(cwd: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+fn strip_leading_frontmatter(template: &str) -> &str {
+    let first = template.split_inclusive('\n').next().unwrap_or("");
+    if first.trim() != "---" {
+        return template;
+    }
+    let mut offset = first.len();
+    for line in template[offset..].split_inclusive('\n') {
+        offset += line.len();
+        if line.trim() == "---" {
+            return &template[offset..];
+        }
+    }
+    template
+}
+
+/// Expand a slash-command template: strips a leading frontmatter block,
+/// replaces `$ARGUMENTS` / `$@` with `rest` and `$1`..`$9` with the
+/// whitespace-split tokens of `rest` (missing tokens -> empty).
+pub fn expand_slash_template(template: &str, rest: &str) -> String {
+    let body = strip_leading_frontmatter(template);
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    let mut out = String::with_capacity(body.len() + rest.len());
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < body.len() {
+        if bytes[i] == b'$' {
+            if body[i..].starts_with("$ARGUMENTS") {
+                out.push_str(rest);
+                i += "$ARGUMENTS".len();
+                continue;
+            }
+            let next = body[i + 1..].chars().next();
+            match next {
+                Some('@') => {
+                    out.push_str(rest);
+                    i += 2;
+                    continue;
+                }
+                Some(d @ '1'..='9') => {
+                    let idx = d as usize - '1' as usize;
+                    out.push_str(tokens.get(idx).copied().unwrap_or(""));
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch_len = body[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&body[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 pub fn slash_command_template(cwd: &Path, name: &str) -> Option<String> {
     let clean = name.trim_start_matches('/');
     for (n, p) in discover_slash_commands(cwd) {
@@ -252,5 +322,23 @@ mod tests {
         let md = "# Title\nFirst real line here.\n";
         let (_, d) = parse_frontmatter(md, "x");
         assert_eq!(d, "First real line here.");
+    }
+    #[test]
+    fn expand_slash_args_and_tokens() {
+        let t =
+            "---\nname: review\ndescription: R\n---\nReview $1 for $2: $ARGUMENTS ($@) [$9] [$3]";
+        let out = expand_slash_template(t, "src/main.rs very carefully");
+        assert_eq!(
+            out,
+            "Review src/main.rs for very carefully: src/main.rs very carefully (src/main.rs very carefully) [] []"
+        );
+        assert!(!out.contains("name: review"));
+        let out2 = expand_slash_template("plain $1", "");
+        assert_eq!(out2, "plain ");
+        // no frontmatter: body untouched except expansion; lone $ preserved
+        assert_eq!(
+            expand_slash_template("cost $1 and $x", "a"),
+            "cost a and $x"
+        );
     }
 }

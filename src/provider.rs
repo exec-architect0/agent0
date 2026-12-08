@@ -97,8 +97,23 @@ fn http_err(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
     anyhow!("provider HTTP {}: {}", status, truncate(body, 600))
 }
 
-/// Unified completion. If `tx` is Some, OpenAI-compatible providers stream
-/// deltas; Anthropic/Gemini emit the completed text once.
+fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    prov: &ProviderConfig,
+) -> reqwest::RequestBuilder {
+    for (k, v) in &prov.headers {
+        req = req.header(k, v);
+    }
+    if prov.id == "openrouter" {
+        req = req
+            .header("HTTP-Referer", "https://github.com/exec-architect0/agent0")
+            .header("X-Title", "agent0");
+    }
+    req
+}
+
+/// Unified completion. If `tx` is Some, providers stream text deltas
+/// (OpenAI-compatible SSE, Anthropic SSE, Gemini `alt=sse`).
 pub async fn complete(
     prov: &ProviderConfig,
     messages: &[ChatMessage],
@@ -160,12 +175,7 @@ async fn complete_openai(
     if !prov.api_key.is_empty() {
         req = req.bearer_auth(&prov.api_key);
     }
-    if prov.id == "openrouter" {
-        req = req.header("X-Title", "agent0");
-    }
-    for (k, v) in &prov.headers {
-        req = req.header(k, v);
-    }
+    req = apply_extra_headers(req, prov);
     let resp = req
         .send()
         .await
@@ -383,6 +393,176 @@ fn anthropic_convert(messages: &[ChatMessage]) -> (String, Vec<Value>) {
     (system, out)
 }
 
+#[derive(Debug, Default)]
+struct AnthropicBlock {
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// Pure, line-based Anthropic SSE accumulator (unit-tested).
+#[derive(Debug, Default)]
+pub(crate) struct AnthropicStreamState {
+    pub text: String,
+    pub input_tokens: Option<usize>,
+    pub output_tokens: Option<usize>,
+    pub finished: bool,
+    blocks: std::collections::BTreeMap<usize, AnthropicBlock>,
+}
+
+impl AnthropicStreamState {
+    /// Apply one SSE line; returns text_delta payload to forward, if any.
+    pub(crate) fn apply_line(&mut self, raw_line: &str) -> Option<String> {
+        let line = raw_line.trim();
+        let data = line.strip_prefix("data:").map(|d| d.trim()).unwrap_or(line);
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let v: Value = serde_json::from_str(data).ok()?;
+        match v.get("type").and_then(|t| t.as_str()) {
+            Some("message_start") => {
+                let usage = v
+                    .get("usage")
+                    .or_else(|| v.get("message").and_then(|m| m.get("usage")));
+                if let Some(u) = usage {
+                    if let Some(n) = u.get("input_tokens").and_then(|n| n.as_u64()) {
+                        self.input_tokens = Some(n as usize);
+                    }
+                    if let Some(n) = u.get("output_tokens").and_then(|n| n.as_u64()) {
+                        self.output_tokens = Some(n as usize);
+                    }
+                }
+            }
+            Some("content_block_start") => {
+                if let Some(cb) = v.get("content_block") {
+                    if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                        let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                        let args = match cb.get("input") {
+                            Some(input) if input != &json!({}) => input.to_string(),
+                            _ => String::new(),
+                        };
+                        self.blocks.insert(
+                            idx,
+                            AnthropicBlock {
+                                id: cb
+                                    .get("id")
+                                    .and_then(|i| i.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                name: cb
+                                    .get("name")
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                args,
+                            },
+                        );
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let idx = v.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = v.get("delta") {
+                    match delta.get("type").and_then(|t| t.as_str()) {
+                        Some("text_delta") => {
+                            let t = delta.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                            self.text.push_str(t);
+                            return Some(t.to_string());
+                        }
+                        Some("input_json_delta") => {
+                            let frag = delta
+                                .get("partial_json")
+                                .and_then(|p| p.as_str())
+                                .unwrap_or("");
+                            self.blocks.entry(idx).or_default().args.push_str(frag);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(u) = v.get("usage") {
+                    if let Some(n) = u.get("input_tokens").and_then(|n| n.as_u64()) {
+                        self.input_tokens = Some(n as usize);
+                    }
+                    if let Some(n) = u.get("output_tokens").and_then(|n| n.as_u64()) {
+                        self.output_tokens = Some(n as usize);
+                    }
+                }
+            }
+            Some("message_stop") => {
+                self.finished = true;
+            }
+            _ => {}
+        }
+        None
+    }
+
+    pub(crate) fn finish(self) -> AssistantReply {
+        let tool_calls = self
+            .blocks
+            .into_values()
+            .filter(|b| !b.name.is_empty())
+            .map(|b| ToolCall {
+                id: if b.id.is_empty() {
+                    format!("call_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    b.id
+                },
+                name: b.name,
+                arguments: if b.args.trim().is_empty() {
+                    json!({})
+                } else {
+                    parse_tool_args(&b.args)
+                },
+            })
+            .collect();
+        let usage_tokens = match (self.input_tokens, self.output_tokens) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        AssistantReply {
+            text: self.text,
+            tool_calls,
+            usage_tokens,
+        }
+    }
+}
+
+pub(crate) fn parse_anthropic_sse_line(
+    line: &str,
+    state: &mut AnthropicStreamState,
+) -> Option<String> {
+    state.apply_line(line)
+}
+
+async fn complete_anthropic_stream(
+    resp: reqwest::Response,
+    tx: mpsc::Sender<String>,
+) -> Result<AssistantReply> {
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut state = AnthropicStreamState::default();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.context("stream chunk")?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buffer.find('\n') {
+            let line: String = buffer.drain(..=nl).collect();
+            if let Some(text) = parse_anthropic_sse_line(&line, &mut state) {
+                let _ = tx.send(text).await;
+            }
+        }
+    }
+    if !buffer.is_empty() {
+        if let Some(text) = parse_anthropic_sse_line(&buffer, &mut state) {
+            let _ = tx.send(text).await;
+        }
+    }
+    Ok(state.finish())
+}
+
 async fn complete_anthropic(
     prov: &ProviderConfig,
     messages: &[ChatMessage],
@@ -392,6 +572,9 @@ async fn complete_anthropic(
     let url = format!("{}/messages", prov.base_url.trim_end_matches('/'));
     let (system, msgs) = anthropic_convert(messages);
     let mut body = json!({"model": prov.model, "max_tokens": 16384, "messages": msgs});
+    if tx.is_some() {
+        body["stream"] = json!(true);
+    }
     if !system.is_empty() {
         body["system"] = json!(system);
     }
@@ -408,11 +591,15 @@ async fn complete_anthropic(
     if !prov.api_key.is_empty() {
         req = req.header("x-api-key", &prov.api_key);
     }
+    req = apply_extra_headers(req, prov);
     let resp = req.send().await.with_context(|| format!("POST {url}"))?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         return Err(http_err(status, &text));
+    }
+    if let Some(tx) = tx {
+        return complete_anthropic_stream(resp, tx).await;
     }
     let v: Value = resp.json().await.context("parse Anthropic response")?;
     let mut text = String::new();
@@ -438,11 +625,6 @@ async fn complete_anthropic(
             }
         }
     }
-    if let Some(tx) = tx {
-        if !text.is_empty() {
-            let _ = tx.send(text.clone()).await;
-        }
-    }
     let usage = v
         .get("usage")
         .and_then(|u| u.get("input_tokens"))
@@ -465,6 +647,10 @@ async fn complete_anthropic(
 fn gemini_convert(messages: &[ChatMessage]) -> (String, Vec<Value>) {
     let mut system = String::new();
     let mut contents: Vec<Value> = Vec::new();
+    // Gemini functionResponse needs the function *name*, but tool messages
+    // only carry the call id — map id -> name from earlier assistant calls.
+    let mut id_to_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for m in messages {
         match m.role.as_str() {
             "system" => {
@@ -474,9 +660,16 @@ fn gemini_convert(messages: &[ChatMessage]) -> (String, Vec<Value>) {
                 system.push_str(&m.content);
             }
             "tool" => {
-                contents.push(json!({"role":"user","parts":[{"functionResponse":{"name": m.tool_call_id.clone().unwrap_or_default(), "response":{"result": m.content}}}]}));
+                let call_id = m.tool_call_id.clone().unwrap_or_default();
+                let name = id_to_name.get(&call_id).cloned().unwrap_or(call_id);
+                contents.push(json!({"role":"user","parts":[{"functionResponse":{"name": name, "response":{"result": m.content}}}]}));
             }
             "assistant" => {
+                for tc in &m.tool_calls {
+                    if !tc.id.is_empty() {
+                        id_to_name.insert(tc.id.clone(), tc.name.clone());
+                    }
+                }
                 let mut parts: Vec<Value> = Vec::new();
                 if !m.content.is_empty() {
                     parts.push(json!({"text": m.content}));
@@ -492,6 +685,114 @@ fn gemini_convert(messages: &[ChatMessage]) -> (String, Vec<Value>) {
     (system, contents)
 }
 
+/// Pure, line-based Gemini SSE accumulator (unit-tested).
+#[derive(Debug, Default)]
+pub(crate) struct GeminiStreamState {
+    pub text: String,
+    pub usage_tokens: Option<usize>,
+    calls: Vec<(String, Value)>,
+}
+
+impl GeminiStreamState {
+    /// Apply one SSE line; returns concatenated text delta to forward, if any.
+    pub(crate) fn apply_line(&mut self, raw_line: &str) -> Option<String> {
+        let line = raw_line.trim();
+        let data = line.strip_prefix("data:").map(|d| d.trim()).unwrap_or(line);
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let v: Value = serde_json::from_str(data).ok()?;
+        if let Some(n) = v
+            .get("usageMetadata")
+            .and_then(|u| u.get("totalTokenCount"))
+            .and_then(|n| n.as_u64())
+        {
+            self.usage_tokens = Some(n as usize);
+        }
+        let mut delta_text = String::new();
+        if let Some(parts) = v
+            .get("candidates")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(|p| p.as_array())
+        {
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                    self.text.push_str(t);
+                    delta_text.push_str(t);
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    let name = fc.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let args = fc.get("args").cloned().unwrap_or(json!({}));
+                    if let Some((_, existing)) = self.calls.iter_mut().find(|(n, _)| n == name) {
+                        match (&mut *existing, &args) {
+                            (Value::Object(dst), Value::Object(src)) => {
+                                for (k, val) in src {
+                                    dst.insert(k.clone(), val.clone());
+                                }
+                            }
+                            (slot, _) => *slot = args,
+                        }
+                    } else {
+                        self.calls.push((name.to_string(), args));
+                    }
+                }
+            }
+        }
+        if delta_text.is_empty() {
+            None
+        } else {
+            Some(delta_text)
+        }
+    }
+
+    pub(crate) fn finish(self) -> AssistantReply {
+        let tool_calls = self
+            .calls
+            .into_iter()
+            .map(|(name, arguments)| ToolCall {
+                id: format!("gemini_{name}_{}", uuid::Uuid::new_v4().simple()),
+                name,
+                arguments,
+            })
+            .collect();
+        AssistantReply {
+            text: self.text,
+            tool_calls,
+            usage_tokens: self.usage_tokens,
+        }
+    }
+}
+
+async fn complete_gemini_stream(
+    resp: reqwest::Response,
+    tx: mpsc::Sender<String>,
+) -> Result<AssistantReply> {
+    let mut stream = resp.bytes_stream();
+    let mut buffer = String::new();
+    let mut state = GeminiStreamState::default();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.context("stream chunk")?;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buffer.find('\n') {
+            let line: String = buffer.drain(..=nl).collect();
+            if let Some(text) = state.apply_line(&line) {
+                let _ = tx.send(text).await;
+            }
+        }
+    }
+    if !buffer.is_empty() {
+        if let Some(text) = state.apply_line(&buffer) {
+            let _ = tx.send(text).await;
+        }
+    }
+    Ok(state.finish())
+}
+
 async fn complete_gemini(
     prov: &ProviderConfig,
     messages: &[ChatMessage],
@@ -499,7 +800,15 @@ async fn complete_gemini(
     tx: Option<mpsc::Sender<String>>,
 ) -> Result<AssistantReply> {
     let base = prov.base_url.trim_end_matches('/');
-    let url = format!("{}/models/{}:generateContent", base, prov.model);
+    let streaming = tx.is_some();
+    let url = if streaming {
+        format!(
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            base, prov.model
+        )
+    } else {
+        format!("{}/models/{}:generateContent", base, prov.model)
+    };
     let (system, contents) = gemini_convert(messages);
     let mut body = json!({"contents": contents});
     if !system.is_empty() {
@@ -512,11 +821,15 @@ async fn complete_gemini(
     if !prov.api_key.is_empty() {
         req = req.header("x-goog-api-key", &prov.api_key);
     }
+    req = apply_extra_headers(req, prov);
     let resp = req.send().await.with_context(|| format!("POST {url}"))?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         return Err(http_err(status, &text));
+    }
+    if let Some(tx) = tx {
+        return complete_gemini_stream(resp, tx).await;
     }
     let v: Value = resp.json().await.context("parse Gemini response")?;
     let mut text = String::new();
@@ -544,11 +857,6 @@ async fn complete_gemini(
                     arguments: fc.get("args").cloned().unwrap_or(json!({})),
                 });
             }
-        }
-    }
-    if let Some(tx) = tx {
-        if !text.is_empty() {
-            let _ = tx.send(text.clone()).await;
         }
     }
     Ok(AssistantReply {
@@ -591,5 +899,73 @@ mod tests {
         assert_eq!(sys, "SYS");
         assert_eq!(out.len(), 3);
         assert_eq!(out[2]["content"][0]["type"], "tool_result");
+    }
+    #[test]
+    fn gemini_convert_maps_tool_result_name() {
+        let msgs = vec![
+            ChatMessage::user("hi"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "shell".into(),
+                    arguments: json!({"command":"ls"}),
+                }],
+                tool_call_id: None,
+            },
+            ChatMessage::tool_result("call-1", "out"),
+            ChatMessage::tool_result("unknown-id", "fallback"),
+        ];
+        let (_, out) = gemini_convert(&msgs);
+        assert_eq!(out[1]["parts"][0]["functionCall"]["name"], "shell");
+        assert_eq!(out[2]["parts"][0]["functionResponse"]["name"], "shell");
+        assert_eq!(out[3]["parts"][0]["functionResponse"]["name"], "unknown-id");
+    }
+    #[test]
+    fn anthropic_sse_stream_parser() {
+        let mut st = AnthropicStreamState::default();
+        let mut forwarded = Vec::new();
+        for line in [
+            "event: message_start",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"shell\",\"input\":{}}}",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\"}}",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"ls\\\"}\"}}",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}",
+            "data: {\"type\":\"message_stop\"}",
+        ] {
+            if let Some(t) = parse_anthropic_sse_line(line, &mut st) {
+                forwarded.push(t);
+            }
+        }
+        assert_eq!(forwarded.join(""), "Hello");
+        let r = st.finish();
+        assert_eq!(r.text, "Hello");
+        assert_eq!(r.usage_tokens, Some(18));
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].id, "toolu_1");
+        assert_eq!(r.tool_calls[0].arguments["command"], "ls");
+    }
+    #[test]
+    fn gemini_sse_stream_parser_merges_args() {
+        let mut st = GeminiStreamState::default();
+        assert_eq!(
+            st.apply_line(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hi \"}]}}]}"
+            ),
+            Some("Hi ".to_string())
+        );
+        st.apply_line("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"shell\",\"args\":{\"command\":\"ls\"}}}]}}]}");
+        st.apply_line("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"shell\",\"args\":{\"reason\":\"check\"}}},{\"text\":\"there\"}]}}],\"usageMetadata\":{\"totalTokenCount\":9}}");
+        let r = st.finish();
+        assert_eq!(r.text, "Hi there");
+        assert_eq!(r.usage_tokens, Some(9));
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].arguments["command"], "ls");
+        assert_eq!(r.tool_calls[0].arguments["reason"], "check");
     }
 }

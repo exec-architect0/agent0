@@ -8,7 +8,7 @@
 //!   click node -> live inspector (status/task/streaming notebook tail)
 //!   with Pause/Stop/Wake/Archive buttons + keybinds.
 
-use crate::agent::{notebook_root, Registry, Runner};
+use crate::agent::{notebook_root, JobGroupState, Registry, Runner};
 use crate::config::{discover_models, presets, Config, Preset};
 use crate::notebook::Notebook;
 use crate::provider::ChatMessage;
@@ -21,10 +21,10 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,6 +72,8 @@ struct PersistedChats {
     chats: Vec<ChatSession>,
     #[serde(default)]
     active_id: String,
+    #[serde(default)]
+    sidebar_collapsed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,6 +154,11 @@ enum AppEvent {
         modal_snapshot: ProviderModal,
     },
     Msg(String),
+    AgentDelta {
+        agent_id: String,
+        text: String,
+    },
+    OAuthKey(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -160,6 +167,9 @@ enum GraphAction {
     Stop,
     Wake,
     Archive,
+    GroupStop,
+    GroupArchive,
+    GroupRun,
 }
 
 pub struct App {
@@ -183,7 +193,8 @@ pub struct App {
     // shared runtime state
     registry: Arc<Mutex<Registry>>,
     board: Arc<Mutex<crate::agent::MessageBoard>>,
-    interrupt_tx: watch::Sender<bool>,
+    chat_interrupts: HashMap<String, watch::Sender<bool>>,
+    watchdog_tx: watch::Sender<bool>,
     tx: mpsc::UnboundedSender<AppEvent>,
     rx: mpsc::UnboundedReceiver<AppEvent>,
     runtime_handle: tokio::runtime::Handle,
@@ -199,6 +210,21 @@ pub struct App {
     should_quit: bool,
     cwd: std::path::PathBuf,
     reg_cache: Option<(Registry, u64)>,
+    tab_offset: usize,
+    sidebar_offset: usize,
+    pin_rects: Vec<(Rect, String)>,
+    tab_scroll_rects: Vec<(Rect, i32)>,
+    inspector_cache: Option<(String, u64, String)>,
+    live_buffers: HashMap<String, String>,
+    inspector_scroll: u16,
+    inspector_rect: Option<Rect>,
+    status_set_tick: u64,
+    history_idx: Option<usize>,
+    history_draft: String,
+    modal_configured_rects: Vec<(String, Rect)>,
+    modal_field_rects: Vec<(usize, Rect)>,
+    modal_model_rects: Vec<(usize, Rect)>,
+    last_model_click: Option<(usize, std::time::Instant)>,
 }
 
 fn chats_path() -> std::path::PathBuf {
@@ -211,7 +237,7 @@ impl App {
         config.env_seeded();
         let _ = config.save();
         let (tx, rx) = mpsc::unbounded_channel();
-        let (interrupt_tx, _rx) = watch::channel(false);
+        let (watchdog_tx, _watchdog_rx) = watch::channel(false);
         let registry = Arc::new(Mutex::new(Registry::load()?));
         let board = Arc::new(Mutex::new(crate::agent::MessageBoard::load()));
 
@@ -232,7 +258,7 @@ impl App {
             cursor: 0,
             input_history: Vec::new(),
             view: View::Chat,
-            sidebar_collapsed: false,
+            sidebar_collapsed: persisted.sidebar_collapsed,
             scroll: 0,
             tick: 0,
             status: String::new(),
@@ -243,7 +269,8 @@ impl App {
             graph_last_mouse: None,
             registry,
             board,
-            interrupt_tx,
+            chat_interrupts: HashMap::new(),
+            watchdog_tx,
             tx,
             rx,
             runtime_handle: handle,
@@ -258,7 +285,27 @@ impl App {
             should_quit: false,
             cwd,
             reg_cache: None,
+            tab_offset: 0,
+            sidebar_offset: 0,
+            pin_rects: vec![],
+            tab_scroll_rects: vec![],
+            inspector_cache: None,
+            live_buffers: HashMap::new(),
+            inspector_scroll: 0,
+            inspector_rect: None,
+            status_set_tick: 0,
+            history_idx: None,
+            history_draft: String::new(),
+            modal_configured_rects: vec![],
+            modal_field_rects: vec![],
+            modal_model_rects: vec![],
+            last_model_click: None,
         };
+        // Restart recovery: restored chats are never "running" from a prior session.
+        for c in &mut app.chats {
+            c.running = false;
+            c.streaming.clear();
+        }
         if app.chats.is_empty() {
             app.new_chat_inner("Main chat");
         }
@@ -268,6 +315,36 @@ impl App {
         if !app.config.has_usable_provider() {
             app.provider_open = true;
             app.modal.msg = "No provider configured yet — paste an API key to get started. Nothing to edit by hand.".into();
+        }
+        if let Some(prov) = app.config.active() {
+            let registry = app.registry.clone();
+            let board = app.board.clone();
+            let config = app.config.clone();
+            let interrupt = app.watchdog_tx.subscribe();
+            let sched_interrupt = app.watchdog_tx.subscribe();
+            let prompt = app.system_prompt();
+            app.runtime_handle.spawn(async move {
+                let _ =
+                    crate::agent::watchdog_loop(registry, board, prov, config, interrupt, prompt)
+                        .await;
+            });
+            if let Some(prov2) = app.config.active() {
+                let registry2 = app.registry.clone();
+                let board2 = app.board.clone();
+                let config2 = app.config.clone();
+                let prompt2 = app.system_prompt();
+                app.runtime_handle.spawn(async move {
+                    let _ = crate::schedule::schedule_loop(
+                        registry2,
+                        board2,
+                        prov2,
+                        config2,
+                        sched_interrupt,
+                        prompt2,
+                    )
+                    .await;
+                });
+            }
         }
         Ok(app)
     }
@@ -286,6 +363,55 @@ impl App {
         &mut self.chats[i]
     }
 
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_set_tick = self.tick;
+    }
+
+    fn interrupt_for(&mut self, chat_id: &str) -> watch::Receiver<bool> {
+        self.chat_interrupts
+            .entry(chat_id.to_string())
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe()
+    }
+
+    fn signal_interrupt(&mut self, chat_id: &str, value: bool) {
+        let tx = self
+            .chat_interrupts
+            .entry(chat_id.to_string())
+            .or_insert_with(|| watch::channel(false).0);
+        let _ = tx.send(value);
+    }
+
+    fn activate_chat(&mut self, chat_id: &str) {
+        self.active_id = chat_id.to_string();
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            c.unread = false;
+        }
+        self.save_chats();
+    }
+
+    fn toggle_pin(&mut self, chat_id: &str) {
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            c.pinned = !c.pinned;
+            let v = c.pinned;
+            self.set_status(format!("chat {}pinned", if v { "" } else { "un" }));
+        }
+        self.save_chats();
+    }
+
+    fn is_viewed(&self, chat_id: &str) -> bool {
+        self.view == View::Chat && chat_id == self.active_id
+    }
+
+    fn consume_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.scroll = 0;
+        self.history_idx = None;
+        self.history_draft.clear();
+    }
+
     fn save_chats(&self) {
         let p = chats_path();
         if let Some(parent) = p.parent() {
@@ -294,6 +420,7 @@ impl App {
         let body = PersistedChats {
             chats: self.chats.clone(),
             active_id: self.active_id.clone(),
+            sidebar_collapsed: self.sidebar_collapsed,
         };
         if let Ok(s) = serde_json::to_string_pretty(&body) {
             // Atomic tmp+rename: a crash mid-write must not corrupt all chats.
@@ -349,6 +476,7 @@ impl App {
                         created_unix: crate::config::now_unix(),
                         last_activity_unix: crate::config::now_unix(),
                         wake_note: None,
+                        compact_requested: false,
                     },
                 );
                 reg.counter += 1;
@@ -380,40 +508,76 @@ impl App {
             return;
         }
         self.input_history.push(raw.clone());
-        self.input.clear();
-        self.cursor = 0;
-        self.scroll = 0;
+        self.history_idx = None;
+        self.history_draft.clear();
 
         if let Some(cmd) = raw.strip_prefix('/') {
             let cmd_name = cmd.split_whitespace().next().unwrap_or("");
             match cmd_name {
                 "compact" | "compress" => {
                     self.start_compaction();
+                    self.consume_input();
                     return;
                 }
                 "new" => {
                     self.new_chat_inner("New chat");
+                    self.consume_input();
                     return;
                 }
                 "provider" | "providers" => {
                     self.provider_open = true;
                     self.modal.stage = ModalStage::Presets;
+                    self.consume_input();
                     return;
                 }
                 "graph" => {
                     self.view = View::Graph;
+                    self.consume_input();
                     return;
                 }
                 "help" => {
                     self.view = View::Help;
+                    self.consume_input();
                     return;
                 }
                 "pin" => {
-                    let c = self.active_mut();
-                    c.pinned = !c.pinned;
-                    let v = c.pinned;
-                    self.status = format!("chat {}pinned", if v { "" } else { "un" });
-                    self.save_chats();
+                    let id = self.active_id.clone();
+                    self.toggle_pin(&id);
+                    self.consume_input();
+                    return;
+                }
+                "profile" => {
+                    let name = cmd.split_whitespace().nth(1).unwrap_or("").to_string();
+                    if name.is_empty() {
+                        self.set_status("usage: /profile <name>");
+                    } else {
+                        let append = self
+                            .config
+                            .profiles
+                            .get(&name)
+                            .map(|p| p.system_append.clone())
+                            .unwrap_or_default();
+                        match self.config.apply_profile(&name) {
+                            Ok(()) => {
+                                let _ = self.config.save();
+                                self.set_status(format!("profile {name} applied"));
+                                let txt = if append.is_empty() {
+                                    format!("Profile '{name}' applied.")
+                                } else {
+                                    format!("Profile '{name}' applied. System append: {append}")
+                                };
+                                self.active_mut().messages.push(DisplayMsg {
+                                    role: "system".into(),
+                                    text: txt,
+                                });
+                                self.save_chats();
+                            }
+                            Err(e) => {
+                                self.set_status(format!("profile {name}: {e:#}"));
+                            }
+                        }
+                    }
+                    self.consume_input();
                     return;
                 }
                 "clear" => {
@@ -422,6 +586,7 @@ impl App {
                     c.history.clear();
                     c.messages.push(DisplayMsg { role: "system".into(), text: "Context cleared (notebook + raw log preserved on disk; use notebook tools to revisit).".into() });
                     self.save_chats();
+                    self.consume_input();
                     return;
                 }
                 "model" => {
@@ -430,42 +595,44 @@ impl App {
                         self.active_mut().model = m.clone();
                         self.config.active_model = m.clone();
                         let _ = self.config.save();
-                        self.status = format!("model -> {m}");
+                        self.set_status(format!("model -> {m}"));
                     }
+                    self.consume_input();
                     return;
                 }
                 "quit" | "exit" => {
                     self.should_quit = true;
+                    self.consume_input();
                     return;
                 }
                 _ => {
                     if let Some(tmpl) = crate::skills::slash_command_template(&self.cwd, cmd_name) {
                         let rest = cmd[cmd_name.len()..].trim();
-                        let prompt = if rest.is_empty() {
-                            tmpl
-                        } else {
-                            format!("{tmpl}\n\n{rest}")
-                        };
-                        self.start_turn(prompt, true);
+                        let prompt = crate::skills::expand_slash_template(&tmpl, rest);
+                        if self.start_turn(prompt, true) {
+                            self.consume_input();
+                        }
                         return;
                     }
                     // unknown slash: fall through as a normal message
                 }
             }
         }
-        self.start_turn(raw, true);
+        if self.start_turn(raw, true) {
+            self.consume_input();
+        }
     }
 
-    fn start_turn(&mut self, prompt: String, echo: bool) {
+    fn start_turn(&mut self, prompt: String, echo: bool) -> bool {
         let chat = self.active().clone();
         if chat.running {
-            self.status = "chat is running — Ctrl-C to hard-interrupt".into();
-            return;
+            self.set_status("chat is running — Ctrl-C to hard-interrupt");
+            return false;
         }
         let Some(provider) = self.provider_for_chat(&chat) else {
             self.provider_open = true;
             self.modal.msg = "Add a provider first (paste an API key).".into();
-            return;
+            return false;
         };
         if echo {
             let c = self.active_mut();
@@ -480,11 +647,11 @@ impl App {
             c.streaming.clear();
             c.unread = false;
         }
-        let _ = self.interrupt_tx.send(false);
+        let interrupt = self.interrupt_for(&chat.id);
+        self.signal_interrupt(&chat.id, false);
         let tx = self.tx.clone();
         let registry = self.registry.clone();
         let board = self.board.clone();
-        let interrupt = self.interrupt_tx.subscribe();
         let cwd = self.cwd.clone();
         let agent_id = chat.agent_id.clone();
         let chat_id = chat.id.clone();
@@ -548,12 +715,13 @@ impl App {
             }
         });
         self.save_chats();
+        true
     }
 
     fn start_compaction(&mut self) {
         let chat = self.active().clone();
         if chat.running {
-            self.status = "running — wait or Ctrl-C first".into();
+            self.set_status("running — wait or Ctrl-C first");
             return;
         }
         let Some(provider) = self.provider_for_chat(&chat) else {
@@ -569,7 +737,7 @@ impl App {
         let tx = self.tx.clone();
         let registry = self.registry.clone();
         let board = self.board.clone();
-        let interrupt = self.interrupt_tx.subscribe();
+        let interrupt = self.interrupt_for(&chat.id);
         let cwd = self.cwd.clone();
         let agent_id = chat.agent_id.clone();
         let chat_id = chat.id.clone();
@@ -579,7 +747,13 @@ impl App {
         self.runtime_handle.spawn(async move {
             let nb = match Notebook::open(&agent_id, &notebook_root()) {
                 Ok(n) => n,
-                Err(_) => return,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::TurnError {
+                        chat_id,
+                        error: format!("{e:#}"),
+                    });
+                    return;
+                }
             };
             let runner = Runner {
                 agent_id,
@@ -636,8 +810,33 @@ impl App {
         let provider = self.config.active();
         let config = self.config.clone();
         let system_prompt = self.system_prompt();
-        let interrupt = self.interrupt_tx.subscribe();
+        let active_id = self.active_id.clone();
+        let interrupt = self.interrupt_for(&active_id);
         self.runtime_handle.spawn(async move {
+            if matches!(
+                action,
+                GraphAction::GroupStop | GraphAction::GroupArchive | GraphAction::GroupRun
+            ) {
+                let gid = agent_id
+                    .strip_prefix("group:")
+                    .unwrap_or(&agent_id)
+                    .to_string();
+                let state = match action {
+                    GraphAction::GroupStop => JobGroupState::Stopped,
+                    GraphAction::GroupArchive => JobGroupState::Archived,
+                    _ => JobGroupState::Running,
+                };
+                let mut reg = registry.lock().await;
+                match reg.set_group_state(&gid, state) {
+                    Ok(m) => {
+                        let _ = tx.send(AppEvent::Msg(m));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::Msg(format!("error: {e:#}")));
+                    }
+                }
+                return;
+            }
             let mut reg = registry.lock().await;
             let msg = match action {
                 GraphAction::Pause => reg.pause_agent(&agent_id),
@@ -661,7 +860,17 @@ impl App {
                                 };
                                 let cwd = std::path::PathBuf::from(&a.cwd);
                                 drop(reg);
-                                match crate::agent::spawn_subagent(
+                                let (dtx, mut drx) = mpsc::unbounded_channel::<(String, String)>();
+                                let tx_fwd = tx.clone();
+                                tokio::spawn(async move {
+                                    while let Some((aid, text)) = drx.recv().await {
+                                        let _ = tx_fwd.send(AppEvent::AgentDelta {
+                                            agent_id: aid,
+                                            text,
+                                        });
+                                    }
+                                });
+                                match crate::agent::spawn_subagent_streaming(
                                     &agent_id,
                                     &prompt,
                                     cwd,
@@ -672,6 +881,7 @@ impl App {
                                     interrupt.clone(),
                                     system_prompt,
                                     agent_id.clone(),
+                                    Some(dtx),
                                 ) {
                                     Ok(_) => {
                                         let _ = tx.send(AppEvent::Msg(format!(
@@ -696,6 +906,7 @@ impl App {
                     }
                 }
                 GraphAction::Archive => reg.archive_agent(&agent_id),
+                _ => Ok(format!("group {agent_id}")),
             };
             match msg {
                 Ok(m) => {
@@ -703,6 +914,63 @@ impl App {
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Msg(format!("error: {e:#}")));
+                }
+            }
+        });
+    }
+
+    fn modal_clear_for_preset(&mut self) {
+        self.modal.api_key.clear();
+        self.modal.base_url.clear();
+        self.modal.model.clear();
+        self.modal.discovered.clear();
+        self.modal.discovered_idx = 0;
+        self.modal.discover_failed = false;
+        self.last_model_click = None;
+    }
+
+    fn activate_configured_provider(&mut self, provider_id: &str) {
+        let Some(prov) = self
+            .config
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.config.active_provider = prov.id.clone();
+        self.config.active_model = prov.model.clone();
+        let _ = self.config.save();
+        self.provider_open = false;
+        let (ap, am) = (prov.id.clone(), prov.model.clone());
+        let c = self.active_mut();
+        c.provider_id = ap.clone();
+        c.model = am.clone();
+        c.messages.push(DisplayMsg {
+            role: "system".into(),
+            text: format!("Provider {ap} active (model {am})."),
+        });
+        self.set_status(format!("provider {ap} ready"));
+        self.save_chats();
+    }
+
+    fn start_oauth_signin(&mut self) {
+        let preset = self.modal.preset();
+        let prov = preset.to_provider(
+            self.modal.api_key.trim().to_string(),
+            self.modal.base_url.clone(),
+            self.modal.model.clone(),
+        );
+        self.modal.msg = "Opening browser sign-in…".into();
+        let tx = self.tx.clone();
+        self.runtime_handle.spawn(async move {
+            match crate::mcp::oauth_signin(&prov, &preset).await {
+                Ok(key) => {
+                    let _ = tx.send(AppEvent::OAuthKey(key));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Msg(format!("browser sign-in failed: {e:#}")));
                 }
             }
         });
@@ -749,6 +1017,13 @@ impl App {
                 key = k;
             }
         }
+        if key.is_empty() {
+            if let Some(stored) = self.config.providers.iter().find(|p| p.id == preset.id) {
+                if !stored.api_key.is_empty() {
+                    key = stored.api_key.clone();
+                }
+            }
+        }
         let prov = preset.to_provider(key, self.modal.base_url.clone(), model);
         self.config.upsert_provider(prov);
         let _ = self.config.save();
@@ -764,17 +1039,31 @@ impl App {
             role: "system".into(),
             text: format!("Provider {ap} active (model {am})."),
         });
-        self.status = format!("provider {} ready", self.config.active_provider);
+        self.set_status(format!("provider {} ready", self.config.active_provider));
         self.save_chats();
     }
 
     fn poll_events(&mut self) {
+        if self.tick.saturating_sub(self.status_set_tick) > 80 {
+            self.status.clear();
+        }
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::Delta { chat_id, text } => {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.streaming.push_str(&text);
                     }
+                }
+                AppEvent::AgentDelta { agent_id, text } => {
+                    let buf = self.live_buffers.entry(agent_id).or_default();
+                    buf.push_str(&text);
+                    cap_tail(buf, 4000);
+                }
+                AppEvent::OAuthKey(key) => {
+                    self.modal.api_key = key;
+                    self.set_status(
+                        "browser sign-in complete — API key filled (Enter discovers & saves)",
+                    );
                 }
                 AppEvent::TurnDone {
                     chat_id,
@@ -783,7 +1072,7 @@ impl App {
                     usage,
                     compacted,
                 } => {
-                    let is_active = chat_id == self.active_id;
+                    let viewed = self.is_viewed(&chat_id);
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
                         c.streaming.clear();
@@ -797,7 +1086,7 @@ impl App {
                             role: "assistant".into(),
                             text: body,
                         });
-                        if !is_active {
+                        if !viewed {
                             c.unread = true;
                         }
                     }
@@ -805,11 +1094,11 @@ impl App {
                     self.save_chats();
                 }
                 AppEvent::TurnError { chat_id, error } => {
-                    let is_active = chat_id == self.active_id;
+                    let viewed = self.is_viewed(&chat_id);
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
                         c.streaming.clear();
-                        if !is_active {
+                        if !viewed {
                             c.unread = true;
                         }
                         c.messages.push(DisplayMsg {
@@ -817,7 +1106,7 @@ impl App {
                             text: format!("error: {error}"),
                         });
                     }
-                    self.status = format!("error: {error}");
+                    self.set_status(format!("error: {error}"));
                     self.save_chats();
                 }
                 AppEvent::CompactDone {
@@ -825,10 +1114,10 @@ impl App {
                     text,
                     history,
                 } => {
-                    let is_active = chat_id == self.active_id;
+                    let viewed = self.is_viewed(&chat_id);
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
-                        if !is_active {
+                        if !viewed {
                             c.unread = true;
                         }
                         c.history = history;
@@ -845,7 +1134,7 @@ impl App {
                 } => {
                     if modal_snapshot.seq != self.modal.seq {
                         // Stale result (user edited/cancelled since): ignore.
-                        self.status = "ignored stale model-discovery result".into();
+                        self.set_status("ignored stale model-discovery result");
                         return;
                     }
                     self.modal = modal_snapshot;
@@ -866,7 +1155,7 @@ impl App {
                     }
                 }
                 AppEvent::Msg(m) => {
-                    self.status = m;
+                    self.set_status(m);
                 }
             }
         }
@@ -915,7 +1204,9 @@ impl App {
             }
             self.tick = self.tick.wrapping_add(1);
         }
-        self.active_mut().running = false;
+        for c in &mut self.chats {
+            c.running = false;
+        }
         self.save_chats();
         Ok(())
     }
@@ -967,8 +1258,9 @@ impl App {
         match code {
             KeyCode::Char('c') if ctrl => {
                 if self.active().running {
-                    let _ = self.interrupt_tx.send(true);
-                    self.status = "hard interrupt sent".into();
+                    let id = self.active_id.clone();
+                    self.signal_interrupt(&id, true);
+                    self.set_status("hard interrupt sent");
                 } else {
                     self.should_quit = true;
                 }
@@ -978,18 +1270,21 @@ impl App {
             }
             KeyCode::Char('b') if ctrl => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
+                self.save_chats();
             }
             KeyCode::Char('p') if ctrl => {
-                let c = self.active_mut();
-                c.pinned = !c.pinned;
-                self.save_chats();
+                let id = self.active_id.clone();
+                self.toggle_pin(&id);
             }
             KeyCode::Char('w') if ctrl => {
                 if self.chats.len() > 1 {
                     let idx = self.active_idx();
+                    let closing_id = self.chats[idx].id.clone();
+                    self.signal_interrupt(&closing_id, true);
+                    self.chat_interrupts.remove(&closing_id);
                     self.chats.remove(idx);
-                    self.active_id = self.chats[idx.min(self.chats.len() - 1)].id.clone();
-                    self.save_chats();
+                    let next_id = self.chats[idx.min(self.chats.len() - 1)].id.clone();
+                    self.activate_chat(&next_id);
                 }
             }
             KeyCode::Char('c') if alt => self.start_compaction(),
@@ -1007,11 +1302,8 @@ impl App {
             }
             KeyCode::Char(d) if alt && d.is_ascii_digit() => {
                 if let Some(n) = d.to_digit(10) {
-                    if n >= 1 && (n as usize) <= self.chats.len() {
-                        self.active_id = self.chats[n as usize - 1].id.clone();
-                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == self.active_id) {
-                            c.unread = false;
-                        }
+                    if let Some(id) = sorted_chat_id(&self.chats, n as usize) {
+                        self.activate_chat(&id);
                     }
                 }
             }
@@ -1041,9 +1333,33 @@ impl App {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.chars().count(),
             KeyCode::Up => {
-                // recall previous input
-                if let Some(prev) = self.input_history.last().cloned() {
-                    self.input = prev;
+                if !self.input_history.is_empty() {
+                    match self.history_idx {
+                        None => {
+                            self.history_draft = self.input.clone();
+                            let idx = self.input_history.len() - 1;
+                            self.history_idx = Some(idx);
+                            self.input = self.input_history[idx].clone();
+                        }
+                        Some(idx) => {
+                            let idx = idx.saturating_sub(1);
+                            self.history_idx = Some(idx);
+                            self.input = self.input_history[idx].clone();
+                        }
+                    }
+                    self.cursor = self.input.chars().count();
+                }
+            }
+            KeyCode::Down => {
+                if let Some(idx) = self.history_idx {
+                    if idx + 1 < self.input_history.len() {
+                        let idx = idx + 1;
+                        self.history_idx = Some(idx);
+                        self.input = self.input_history[idx].clone();
+                    } else {
+                        self.history_idx = None;
+                        self.input = self.history_draft.clone();
+                    }
                     self.cursor = self.input.chars().count();
                 }
             }
@@ -1054,8 +1370,18 @@ impl App {
         }
     }
 
+    fn clamp_graph_offset(&mut self) {
+        self.graph_offset.0 = self.graph_offset.0.clamp(-400, 4000);
+        self.graph_offset.1 = self.graph_offset.1.clamp(-100, 1000);
+    }
+
     fn handle_graph_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let is_group = self
+            .graph_selected
+            .as_deref()
+            .map(|s| s.starts_with("group:"))
+            .unwrap_or(false);
         match code {
             KeyCode::Esc | KeyCode::Char('q') => self.view = View::Chat,
             KeyCode::Char('c') if ctrl => self.should_quit = true,
@@ -1069,33 +1395,57 @@ impl App {
                 let cid = self.new_chat_inner("New chat");
                 if let Some(c) = self.chats.iter().find(|c| c.id == cid) {
                     self.graph_selected = Some(c.agent_id.clone());
+                    self.inspector_scroll = 0;
                 }
                 self.reg_cache = None;
             }
-            KeyCode::Char('p') => self.graph_action(GraphAction::Pause),
-            KeyCode::Char('s') => self.graph_action(GraphAction::Stop),
-            KeyCode::Char('w') => self.graph_action(GraphAction::Wake),
-            KeyCode::Char('a') => self.graph_action(GraphAction::Archive),
+            KeyCode::Char('p' | 'P') if !is_group => self.graph_action(GraphAction::Pause),
+            KeyCode::Char('s' | 'S') => {
+                if is_group {
+                    self.graph_action(GraphAction::GroupStop)
+                } else {
+                    self.graph_action(GraphAction::Stop)
+                }
+            }
+            KeyCode::Char('w' | 'W') if !is_group => self.graph_action(GraphAction::Wake),
+            KeyCode::Char('a' | 'A') => {
+                if is_group {
+                    self.graph_action(GraphAction::GroupArchive)
+                } else {
+                    self.graph_action(GraphAction::Archive)
+                }
+            }
+            KeyCode::Char('r' | 'R') if is_group => self.graph_action(GraphAction::GroupRun),
             KeyCode::Tab => self.cycle_graph_selection(1),
             KeyCode::BackTab => self.cycle_graph_selection(-1),
             _ => {}
         }
+        self.clamp_graph_offset();
     }
 
     fn cycle_graph_selection(&mut self, dir: i32) {
         let reg = self.graph_registry();
-        let mut ids: Vec<String> = reg.agents.values().map(|a| a.id.clone()).collect();
-        ids.sort();
+        let nodes = graph_layout(&reg);
+        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         if ids.is_empty() {
             return;
         }
-        let cur = self
+        let next = match self
             .graph_selected
             .as_ref()
             .and_then(|s| ids.iter().position(|i| i == s))
-            .unwrap_or(0);
-        let next = (cur as i32 + dir).rem_euclid(ids.len() as i32) as usize;
+        {
+            None => {
+                if dir >= 0 {
+                    0
+                } else {
+                    ids.len() - 1
+                }
+            }
+            Some(cur) => (cur as i32 + dir).rem_euclid(ids.len() as i32) as usize,
+        };
         self.graph_selected = Some(ids[next].clone());
+        self.inspector_scroll = 0;
     }
 
     fn handle_mouse(&mut self, me: crossterm::event::MouseEvent) {
@@ -1103,10 +1453,40 @@ impl App {
         // Provider modal intercepts all mouse.
         if self.provider_open {
             if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+                for (provider_id, r) in self.modal_configured_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.activate_configured_provider(&provider_id);
+                        return;
+                    }
+                }
+                for (idx, r) in self.modal_field_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.modal.field = idx;
+                        return;
+                    }
+                }
+                for (idx, r) in self.modal_model_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        let now = std::time::Instant::now();
+                        let double = matches!(
+                            self.last_model_click,
+                            Some((prev, t)) if prev == idx && now.duration_since(t) <= Duration::from_millis(800)
+                        );
+                        self.modal.discovered_idx = idx;
+                        self.last_model_click = Some((idx, now));
+                        if double {
+                            let m = self.modal.discovered.get(idx).cloned().unwrap_or_default();
+                            self.finish_provider_setup(m);
+                        }
+                        return;
+                    }
+                }
                 for (idx, r) in self.modal_preset_rects.clone() {
                     if rect_contains(r, x, y) {
                         self.modal.seq += 1;
-                        self.modal.discover_failed = false;
+                        if idx != self.modal.preset_idx {
+                            self.modal_clear_for_preset();
+                        }
                         self.modal.preset_idx = idx;
                         self.modal.stage = ModalStage::Fields;
                         self.modal.msg = format!(
@@ -1120,6 +1500,7 @@ impl App {
                     if rect_contains(r, x, y) {
                         match label.as_str() {
                             "discover" => self.start_discovery(),
+                            "signin" => self.start_oauth_signin(),
                             "save" => {
                                 let m = if self.modal.discovered.is_empty() {
                                     let p = self.modal.preset();
@@ -1178,25 +1559,38 @@ impl App {
                 if let Some(r) = self.collapse_rect {
                     if rect_contains(r, x, y) {
                         self.sidebar_collapsed = !self.sidebar_collapsed;
+                        self.save_chats();
+                        return;
+                    }
+                }
+                for (r, id) in self.pin_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.toggle_pin(&id);
+                        return;
+                    }
+                }
+                for (r, dir) in self.tab_scroll_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        if dir < 0 {
+                            self.tab_offset = self.tab_offset.saturating_sub(1);
+                        } else {
+                            self.tab_offset += 1;
+                        }
                         return;
                     }
                 }
                 for (r, id) in self.tab_rects.clone() {
                     if rect_contains(r, x, y) {
-                        self.active_id = id.clone();
-                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
-                            c.unread = false;
-                        }
+                        self.activate_chat(&id);
                         return;
                     }
                 }
-                for (r, id) in self.sidebar_rects.clone() {
-                    if rect_contains(r, x, y) {
-                        self.active_id = id.clone();
-                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
-                            c.unread = false;
+                if !self.sidebar_collapsed {
+                    for (r, id) in self.sidebar_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            self.activate_chat(&id);
+                            return;
                         }
-                        return;
                     }
                 }
             }
@@ -1208,6 +1602,7 @@ impl App {
         let (x, y) = (me.column, me.row);
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.graph_last_mouse = Some((x, y));
                 for (r, action) in self.button_rects.clone() {
                     if rect_contains(r, x, y) {
                         self.graph_action(action);
@@ -1217,10 +1612,10 @@ impl App {
                 for (r, id) in self.node_rects.clone() {
                     if rect_contains(r, x, y) {
                         self.graph_selected = Some(id);
+                        self.inspector_scroll = 0;
                         return;
                     }
                 }
-                self.graph_last_mouse = Some((x, y));
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((lx, ly)) = self.graph_last_mouse {
@@ -1228,12 +1623,35 @@ impl App {
                     self.graph_offset.1 += y as i32 - ly as i32;
                 }
                 self.graph_last_mouse = Some((x, y));
+                self.clamp_graph_offset();
             }
             MouseEventKind::Up(_) => {
                 self.graph_last_mouse = None;
             }
-            MouseEventKind::ScrollDown => self.graph_offset.1 -= 2,
-            MouseEventKind::ScrollUp => self.graph_offset.1 += 2,
+            MouseEventKind::ScrollDown => {
+                if let Some(r) = self.inspector_rect {
+                    if rect_contains(r, x, y) {
+                        self.inspector_scroll = self.inspector_scroll.saturating_add(2);
+                    } else {
+                        self.graph_offset.1 -= 2;
+                    }
+                } else {
+                    self.graph_offset.1 -= 2;
+                }
+                self.clamp_graph_offset();
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(r) = self.inspector_rect {
+                    if rect_contains(r, x, y) {
+                        self.inspector_scroll = self.inspector_scroll.saturating_sub(2);
+                    } else {
+                        self.graph_offset.1 += 2;
+                    }
+                } else {
+                    self.graph_offset.1 += 2;
+                }
+                self.clamp_graph_offset();
+            }
             _ => {}
         }
     }
@@ -1262,12 +1680,16 @@ impl App {
         match self.modal.stage {
             ModalStage::Presets => match code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.modal.preset_idx = self.modal.preset_idx.saturating_sub(1);
+                    if self.modal.preset_idx > 0 {
+                        self.modal.preset_idx -= 1;
+                        self.modal_clear_for_preset();
+                    }
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     let max = presets().len().saturating_sub(1);
                     if self.modal.preset_idx < max {
                         self.modal.preset_idx += 1;
+                        self.modal_clear_for_preset();
                     }
                 }
                 KeyCode::Enter => {
@@ -1357,6 +1779,7 @@ impl App {
             },
             ModalStage::Working => {
                 if code == KeyCode::Esc {
+                    self.modal.seq += 1;
                     self.modal.stage = ModalStage::Fields;
                     self.modal.msg =
                         "Discovery cancelled (result may still arrive; Esc again goes back)".into();
@@ -1405,7 +1828,10 @@ impl App {
                 .constraints([Constraint::Length(30), Constraint::Min(0)])
                 .split(rows[1])
         };
-        if !self.sidebar_collapsed {
+        if self.sidebar_collapsed {
+            self.sidebar_rects.clear();
+            self.new_chat_rect = None;
+        } else {
             self.draw_sidebar(f, main_chunks[0], tick);
         }
         self.draw_messages(f, main_chunks[1]);
@@ -1415,9 +1841,11 @@ impl App {
             .title(" Message  (Enter=send · /compact · G=graph · F1=help) ");
         let inner = input_block.inner(rows[2]);
         f.render_widget(input_block, rows[2]);
-        let text = format!("› {}", self.input);
+        let avail = inner.width.saturating_sub(2) as usize;
+        let (visible, cur_off) = input_viewport(&self.input, self.cursor, avail);
+        let text = format!("› {visible}");
         f.render_widget(Paragraph::new(text), inner);
-        let cx = inner.x + 2 + (self.cursor as u16).min(inner.width.saturating_sub(3));
+        let cx = inner.x + 2 + (cur_off as u16).min(inner.width.saturating_sub(3));
         if inner.width > 2 && inner.height > 0 {
             f.set_cursor_position((cx, inner.y));
         }
@@ -1426,6 +1854,8 @@ impl App {
 
     fn draw_tabs(&mut self, f: &mut Frame, area: Rect, tick: u64) {
         self.tab_rects.clear();
+        self.pin_rects.clear();
+        self.tab_scroll_rects.clear();
         let spin = SPINNER[(tick / 2 % 10) as usize];
         let collapse_label = if self.sidebar_collapsed {
             " » "
@@ -1443,11 +1873,10 @@ impl App {
             collapse_label.to_string(),
             Style::default().fg(Color::Yellow),
         )];
-        let mut x = area.x + 3;
         let order = sorted_chat_indices(&self.chats);
+        let mut entries: Vec<(String, u16, String, usize)> = Vec::new();
         for &idx in &order {
             let c = &self.chats[idx];
-            let active = c.id == self.active_id;
             let mut label = String::new();
             if c.pinned {
                 label.push('📌');
@@ -1456,22 +1885,74 @@ impl App {
                 label.push_str(spin);
                 label.push(' ');
             }
-            if c.unread && !active {
+            if c.unread && c.id != self.active_id {
                 label.push_str("● ");
             }
             label.push_str(&crate::config::truncate(&c.title, 18));
             label.push_str("  ");
             let w = (label.chars().count() as u16) + 2;
-            if x + w > area.x + area.width.saturating_sub(1) {
+            entries.push((label, w, c.id.clone(), idx));
+        }
+        let widths: Vec<u16> = entries.iter().map(|e| e.1).collect();
+        let active_pos = entries
+            .iter()
+            .position(|e| e.2 == self.active_id)
+            .unwrap_or(0);
+        let avail = area.width.saturating_sub(5);
+        let total_w: u32 = widths.iter().map(|w| *w as u32).sum();
+        let mut avail_eff = avail;
+        if self.tab_offset > 0 {
+            avail_eff = avail_eff.saturating_sub(3);
+        }
+        if total_w > avail as u32 {
+            avail_eff = avail_eff.saturating_sub(3);
+        }
+        let offset = if entries.is_empty() {
+            0
+        } else {
+            tab_offset_for(active_pos, self.tab_offset, &widths, avail_eff)
+        };
+        self.tab_offset = offset;
+        let mut x = area.x + 3;
+        let limit = area.x + area.width.saturating_sub(4);
+        if offset > 0 {
+            let rect = Rect {
+                x,
+                y: area.y,
+                width: 3,
+                height: area.height,
+            };
+            self.tab_scroll_rects.push((rect, -1));
+            spans.push(Span::styled(
+                " ‹ ".to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+            x += 3;
+        }
+        let mut last_visible: Option<usize> = None;
+        for (pos, e) in entries.iter().enumerate().skip(offset) {
+            let (label, w, id, idx) = e;
+            let c = &self.chats[*idx];
+            let active = c.id == self.active_id;
+            if x + *w > limit {
                 break;
             }
             let rect = Rect {
                 x,
                 y: area.y,
-                width: w,
+                width: *w,
                 height: area.height,
             };
-            self.tab_rects.push((rect, c.id.clone()));
+            self.tab_rects.push((rect, id.clone()));
+            self.pin_rects.push((
+                Rect {
+                    x: x + 1,
+                    y: area.y,
+                    width: 2,
+                    height: area.height,
+                },
+                id.clone(),
+            ));
             let style = if active {
                 Style::default()
                     .fg(Color::Black)
@@ -1483,7 +1964,22 @@ impl App {
                 Style::default().fg(Color::Gray)
             };
             spans.push(Span::styled(format!(" {label}"), style));
-            x += w;
+            x += *w;
+            last_visible = Some(pos);
+        }
+        let has_right = last_visible.map(|p| p + 1 < entries.len()).unwrap_or(false);
+        if has_right && x + 3 <= area.x + area.width {
+            let rect = Rect {
+                x,
+                y: area.y,
+                width: 3,
+                height: area.height,
+            };
+            self.tab_scroll_rects.push((rect, 1));
+            spans.push(Span::styled(
+                " › ".to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
         }
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1521,7 +2017,14 @@ impl App {
         );
         let mut lines: Vec<Line> = vec![Line::from("")];
         let order = sorted_chat_indices(&self.chats);
-        for &idx in &order {
+        let capacity = inner.height.saturating_sub(2) as usize;
+        let active_pos = order
+            .iter()
+            .position(|&i| self.chats[i].id == self.active_id)
+            .unwrap_or(0);
+        self.sidebar_offset =
+            scroll_offset_for(active_pos, self.sidebar_offset, capacity, order.len());
+        for &idx in order.iter().skip(self.sidebar_offset) {
             let c = &self.chats[idx];
             let active = c.id == self.active_id;
             let mut s = String::new();
@@ -1548,6 +2051,15 @@ impl App {
                 height: 1,
             };
             self.sidebar_rects.push((rect, c.id.clone()));
+            self.pin_rects.push((
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: 2,
+                    height: 1,
+                },
+                c.id.clone(),
+            ));
             let style = if active {
                 Style::default().fg(Color::Black).bg(Color::Cyan)
             } else if c.unread {
@@ -1632,6 +2144,9 @@ impl App {
     }
 
     fn draw_status(&mut self, f: &mut Frame, area: Rect, tick: u64) {
+        if tick.saturating_sub(self.status_set_tick) > 80 {
+            self.status.clear();
+        }
         let chat = self.active();
         let spin = SPINNER[(tick / 2 % 10) as usize];
         let limit = self.config.context_limit_tokens.max(1);
@@ -1661,7 +2176,7 @@ impl App {
             String::new()
         };
         let text = if !self.status.is_empty() {
-            self.status.clone()
+            format!("{running}{} · {prov}/{model}", self.status)
         } else {
             format!("{running}{prov}/{model} · ctx {bar} {pct}% (compact at {wm}%) · G graph · /provider · /compact · Ctrl-C interrupt/quit")
         };
@@ -1688,12 +2203,14 @@ Ctrl-C           hard-interrupt running chat (idle: quit)
 Alt+C / /compact compact context now (out-of-band agent)
 G (empty input)  agent graph · Ctrl-G anywhere in chat
 /provider        provider setup modal (paste key, auto-discover models)
+/profile <name>  apply a named config profile (provider/model/watermark)
 /model <name>    switch model · /pin · /clear · /new · /quit
 F1 or ?          this help
 
 Graph: drag mouse / HJKL / arrows pan · wheel scrolls
        click node · Tab cycles · 0 resets pan
-       P pause · S stop · W wake · A archive
+       P pause · S stop · W wake · A archive (group nodes: S stop group ·
+       A archive group · R resume group) · wheel over inspector scrolls it
 
 Reason rule: every execution tool call needs a non-empty
 `reason` (or \"nan\"/\"none\" for trivial actions). Notebook
@@ -1725,6 +2242,9 @@ Press any key / click to close.";
         f.render_widget(block, area);
         self.modal_preset_rects.clear();
         self.modal_button_rects.clear();
+        self.modal_configured_rects.clear();
+        self.modal_field_rects.clear();
+        self.modal_model_rects.clear();
         let mut lines: Vec<Line> = Vec::new();
         match self.modal.stage {
             ModalStage::Presets => {
@@ -1732,8 +2252,55 @@ Press any key / click to close.";
                     "↑↓ select · Enter choose · click a row. No config-file editing — ever.",
                 ));
                 lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Configured providers (click to activate):",
+                    Style::default().add_modifier(Modifier::BOLD),
+                )));
+                if self.config.providers.is_empty() {
+                    lines.push(Line::from("  (none configured)"));
+                } else {
+                    for p in self.config.providers.clone() {
+                        let y = inner.y + lines.len() as u16;
+                        if y >= inner.y + inner.height {
+                            break;
+                        }
+                        self.modal_configured_rects.push((
+                            p.id.clone(),
+                            Rect {
+                                x: inner.x,
+                                y,
+                                width: inner.width,
+                                height: 1,
+                            },
+                        ));
+                        let is_active = p.id == self.config.active_provider;
+                        let marker = if is_active { "*" } else { " " };
+                        let style = if is_active {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{marker} {} — {}{}",
+                                p.id,
+                                p.model,
+                                if is_active { "  * active" } else { "" }
+                            ),
+                            style,
+                        )));
+                    }
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Presets:",
+                    Style::default().add_modifier(Modifier::BOLD),
+                )));
                 for (i, p) in presets().iter().enumerate() {
-                    let y = inner.y + 2 + i as u16;
+                    let y = inner.y + lines.len() as u16;
                     if y >= inner.y + inner.height {
                         break;
                     }
@@ -1797,6 +2364,18 @@ Press any key / click to close.";
                     ),
                 ];
                 for (i, (label, val, hint)) in fields.iter().enumerate() {
+                    let y = inner.y + lines.len() as u16;
+                    if y < inner.y + inner.height {
+                        self.modal_field_rects.push((
+                            i,
+                            Rect {
+                                x: inner.x,
+                                y,
+                                width: inner.width,
+                                height: 1,
+                            },
+                        ));
+                    }
                     let active = i == self.modal.field;
                     let marker = if active { "▶" } else { " " };
                     let style = if active {
@@ -1823,33 +2402,48 @@ Press any key / click to close.";
                 lines.push(Line::from(
                     "Enter: auto-discover models & save · Esc: back · Tab: next field",
                 ));
-                // buttons
-                let by = inner.y + inner.height.saturating_sub(2);
-                if by > inner.y {
-                    let discover_rect = Rect {
-                        x: inner.x + 1,
-                        y: inner.y + (lines.len() as u16) + 1,
-                        width: 24,
+                // buttons: primary (discover / save-with-default) + optional browser sign-in
+                let btn_y = inner.y + (lines.len() as u16) + 1;
+                if btn_y < inner.y + inner.height {
+                    let (primary_label, primary_id) = if self.modal.discover_failed {
+                        ("[Save with default model]", "save")
+                    } else {
+                        ("[Discover models & save]", "discover")
+                    };
+                    let primary_w = primary_label.chars().count() as u16 + 1;
+                    let primary_rect = Rect {
+                        x: inner.x,
+                        y: btn_y,
+                        width: primary_w,
                         height: 1,
                     };
-                    let cancel_rect = Rect {
-                        x: discover_rect.x + 26,
-                        y: discover_rect.y,
-                        width: 12,
-                        height: 1,
-                    };
-                    if discover_rect.y < inner.y + inner.height {
-                        self.modal_button_rects
-                            .push((discover_rect, "discover".into()));
-                        self.modal_button_rects.push((cancel_rect, "cancel".into()));
-                        lines.push(Line::from(""));
-                        lines.push(Line::from(Span::styled(
-                            "[Discover models & save]",
+                    self.modal_button_rects
+                        .push((primary_rect, primary_id.into()));
+                    let mut btn_spans: Vec<Span> = vec![Span::styled(
+                        primary_label.to_string(),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )];
+                    if p.oauth.is_some() {
+                        let signin_label = "[Sign in with browser]";
+                        let signin_w = signin_label.chars().count() as u16 + 1;
+                        let signin_rect = Rect {
+                            x: inner.x + primary_w + 1,
+                            y: btn_y,
+                            width: signin_w,
+                            height: 1,
+                        };
+                        self.modal_button_rects.push((signin_rect, "signin".into()));
+                        btn_spans.push(Span::styled(
+                            format!(" {signin_label}"),
                             Style::default()
-                                .fg(Color::Green)
+                                .fg(Color::Cyan)
                                 .add_modifier(Modifier::BOLD),
-                        )));
+                        ));
                     }
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(btn_spans));
                 }
             }
             ModalStage::Models => {
@@ -1859,14 +2453,21 @@ Press any key / click to close.";
                 )));
                 lines.push(Line::from(""));
                 let start = self.modal.discovered_idx.saturating_sub(6);
-                for (i, m) in self
-                    .modal
-                    .discovered
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(14)
-                {
+                let end = (start + 14).min(self.modal.discovered.len());
+                for i in start..end {
+                    let m = self.modal.discovered[i].clone();
+                    let y = inner.y + lines.len() as u16;
+                    if y < inner.y + inner.height {
+                        self.modal_model_rects.push((
+                            i,
+                            Rect {
+                                x: inner.x,
+                                y,
+                                width: inner.width,
+                                height: 1,
+                            },
+                        ));
+                    }
                     let sel = i == self.modal.discovered_idx;
                     let marker = if sel { "▶" } else { " " };
                     let style = if sel {
@@ -1883,11 +2484,50 @@ Press any key / click to close.";
                 lines.push(Line::from(
                     "Esc: edit fields instead · Enter: save & activate",
                 ));
+                let btn_y = inner.y + (lines.len() as u16) + 1;
+                if btn_y < inner.y + inner.height {
+                    let label = "[Save selected model]";
+                    self.modal_button_rects.push((
+                        Rect {
+                            x: inner.x,
+                            y: btn_y,
+                            width: label.chars().count() as u16 + 1,
+                            height: 1,
+                        },
+                        "save".into(),
+                    ));
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        label.to_string(),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
             }
             ModalStage::Working => {
                 lines.push(Line::from(format!("{spin} {}", self.modal.msg)));
                 lines.push(Line::from("Esc cancels back to fields."));
             }
+        }
+        // Cancel is always rendered (both/all stages).
+        lines.push(Line::from(""));
+        let cancel_y = inner.y + lines.len() as u16;
+        if cancel_y < inner.y + inner.height {
+            let label = "[Cancel]";
+            self.modal_button_rects.push((
+                Rect {
+                    x: inner.x,
+                    y: cancel_y,
+                    width: label.chars().count() as u16 + 1,
+                    height: 1,
+                },
+                "cancel".into(),
+            ));
+            lines.push(Line::from(Span::styled(
+                label.to_string(),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )));
         }
         if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
             lines.push(Line::from(""));
@@ -1900,6 +2540,7 @@ Press any key / click to close.";
     }
 
     fn draw_graph(&mut self, f: &mut Frame, tick: u64) {
+        self.clamp_graph_offset();
         let area = f.area();
         let chunks = Layout::default()
             .direction(Direction::Horizontal)
@@ -1908,7 +2549,14 @@ Press any key / click to close.";
         self.node_rects.clear();
         self.button_rects.clear();
         let reg = self.graph_registry();
-        let positions = graph_positions(&reg);
+        let layout = graph_layout(&reg);
+        if self.graph_selected.is_none() {
+            if let Some(first) = layout.first() {
+                self.graph_selected = Some(first.id.clone());
+            }
+        }
+        let positions: HashMap<String, (i32, i32)> =
+            layout.iter().map(|n| (n.id.clone(), (n.x, n.y))).collect();
         // header inside graph pane
         let gblock = Block::default()
             .borders(Borders::ALL)
@@ -1916,16 +2564,14 @@ Press any key / click to close.";
         let ginner = gblock.inner(chunks[0]);
         f.render_widget(gblock, chunks[0]);
         let spin = SPINNER[(tick / 2 % 10) as usize];
-        // edges first (parent -> child verticals)
+        // edges first (parent -> node verticals; group virtual nodes included)
         let buf = f.buffer_mut();
-        for (id, &(gx, gy)) in &positions {
-            let Some(a) = reg.agents.get(id) else {
-                continue;
-            };
-            let Some(pid) = &a.parent else { continue };
+        for node in &layout {
+            let Some(pid) = &node.parent else { continue };
             let Some(&(px, py)) = positions.get(pid) else {
                 continue;
             };
+            let (gx, gy) = (node.x, node.y);
             let (x1, y1) = (px + 10, py + 3);
             let (x2, y2) = (gx + 10, gy);
             let sx = cl_chunks_x(ginner, x1, self.graph_offset.0);
@@ -1954,21 +2600,15 @@ Press any key / click to close.";
             if ty > ginner.y && ty < ginner.y + ginner.height && tx < ginner.x + ginner.width {
                 buf[(tx, ty)].set_char('▼');
             }
-            let _ = spin;
         }
         // nodes
-        let mut sorted: Vec<(&String, &(i32, i32))> = positions.iter().collect();
-        sorted.sort_by_key(|(_, (x, _))| *x);
-        for (id, &(gx, gy)) in sorted {
-            let Some(a) = reg.agents.get(id) else {
-                continue;
-            };
+        for node in &layout {
             let Some(sx) =
-                cl_chunks_x(ginner, gx + 10, self.graph_offset.0).map(|v| v.saturating_sub(10))
+                cl_chunks_x(ginner, node.x + 10, self.graph_offset.0).map(|v| v.saturating_sub(10))
             else {
                 continue;
             };
-            let Some(sy) = cl_chunks_y(ginner, gy, self.graph_offset.1) else {
+            let Some(sy) = cl_chunks_y(ginner, node.y, self.graph_offset.1) else {
                 continue;
             };
             if sx + 20 > ginner.x + ginner.width || sy + 3 > ginner.y + ginner.height {
@@ -1980,8 +2620,45 @@ Press any key / click to close.";
                 width: 20,
                 height: 3,
             };
-            self.node_rects.push((rect, id.clone()));
-            let selected = self.graph_selected.as_deref() == Some(id.as_str());
+            self.node_rects.push((rect, node.id.clone()));
+            let selected = self.graph_selected.as_deref() == Some(node.id.as_str());
+            if node.kind == GraphNodeKind::Group {
+                let gid = node.id.strip_prefix("group:").unwrap_or(&node.id);
+                let g = reg.groups.get(gid);
+                let state_label = g.map(|g| g.state.label()).unwrap_or("?");
+                let border_style = if selected {
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Magenta)
+                };
+                let title = format!("GROUP {}", truncate(state_label, 12));
+                let body = match g {
+                    Some(g) => format!(
+                        "{}\n{} peers{}",
+                        g.id,
+                        g.peers.len(),
+                        match &g.monitor {
+                            Some(_) => format!(" + mon"),
+                            None => String::new(),
+                        }
+                    ),
+                    None => format!("{gid}\n?"),
+                };
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Double)
+                    .border_style(border_style)
+                    .title(title);
+                let inner = block.inner(rect);
+                f.render_widget(block, rect);
+                f.render_widget(Paragraph::new(body), inner);
+                continue;
+            }
+            let Some(a) = reg.agents.get(&node.id) else {
+                continue;
+            };
             let color = match a.status {
                 crate::agent::AgentStatus::Running => Color::Green,
                 crate::agent::AgentStatus::SleepingMonitor => Color::Blue,
@@ -1997,7 +2674,11 @@ Press any key / click to close.";
             } else {
                 Style::default().fg(color)
             };
-            let title = format!("{} L{}", truncate(&a.title, 12), a.level);
+            let title = if a.status == crate::agent::AgentStatus::Running {
+                format!("{spin} {} L{}", truncate(&a.title, 9), a.level)
+            } else {
+                format!("{} L{}", truncate(&a.title, 12), a.level)
+            };
             let body = format!(
                 "{}\n{}",
                 a.status.label(),
@@ -2014,9 +2695,8 @@ Press any key / click to close.";
             let inner = block.inner(rect);
             f.render_widget(block, rect);
             f.render_widget(Paragraph::new(body), inner);
-            let _ = spin;
         }
-        if positions.is_empty() {
+        if layout.is_empty() {
             f.render_widget(
                 Paragraph::new("No agents yet — send a message in a chat first."),
                 ginner,
@@ -2029,107 +2709,217 @@ Press any key / click to close.";
         let block = Block::default().borders(Borders::ALL).title(" Inspector ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let selected = self
-            .graph_selected
-            .clone()
-            .and_then(|id| reg.agents.get(&id).cloned());
-        let Some(a) = selected else {
+        self.inspector_rect = Some(inner);
+        let Some(sel_id) = self.graph_selected.clone() else {
             f.render_widget(Paragraph::new("Click (or Tab to) an agent node.\n\nP pause · S stop · W wake · A archive\nButtons below act on the selected agent."), inner);
-            if self.graph_selected.is_none() {
-                if let Some(first) = reg.agents.values().next() {
-                    // don't auto-set during draw (borrow); leave empty until user acts
-                    let _ = first;
-                }
-            }
             return;
         };
         let mut lines: Vec<Line> = Vec::new();
-        lines.push(Line::from(format!("{} ({})", a.id, a.title)));
-        lines.push(Line::from(format!(
-            "level {} · parent {} · group {}",
-            a.level,
-            a.parent.as_deref().unwrap_or("-"),
-            a.job_group.as_deref().unwrap_or("-")
-        )));
-        lines.push(Line::from(format!("status: {}", a.status.label())));
-        lines.push(Line::from(format!("monitor: {}", a.is_monitor)));
-        lines.push(Line::from(format!("cwd: {}", a.cwd)));
-        if let Some(w) = &a.worktree {
-            lines.push(Line::from(format!("worktree: {w}")));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "task:",
-            Style::default().add_modifier(Modifier::BOLD),
-        )));
-        for l in a.task.lines() {
-            lines.push(Line::from(format!("  {l}")));
-        }
-        if let Some(note) = &a.wake_note {
+        let mut labels: Vec<(GraphAction, &'static str)> = Vec::new();
+        if let Some(gid) = sel_id.strip_prefix("group:") {
+            let Some(g) = reg.groups.get(gid).cloned() else {
+                f.render_widget(Paragraph::new("Selected group no longer exists."), inner);
+                return;
+            };
+            lines.push(Line::from(format!("group {} ({})", g.id, g.state.label())));
+            lines.push(Line::from(format!("parent agent: {}", g.parent_agent)));
+            lines.push(Line::from(format!("state: {}", g.state.label())));
+            lines.push(Line::from(format!(
+                "monitor: {}",
+                g.monitor.as_deref().unwrap_or("-")
+            )));
+            lines.push(Line::from(format!(
+                "peers: {}",
+                if g.peers.is_empty() {
+                    "-".to_string()
+                } else {
+                    g.peers.join(", ")
+                }
+            )));
+            lines.push(Line::from(format!(
+                "disjoint: {}",
+                if g.disjoint_paths.is_empty() {
+                    "-".to_string()
+                } else {
+                    g.disjoint_paths.join(", ")
+                }
+            )));
+            lines.push(Line::from(format!(
+                "worktree isolated: {}",
+                g.worktree_isolated
+            )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                note.clone(),
-                Style::default().fg(Color::Yellow),
+                "task:",
+                Style::default().add_modifier(Modifier::BOLD),
             )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "live notebook tail:",
-            Style::default().add_modifier(Modifier::BOLD),
-        )));
-        if let Some(nb) = Notebook::load_existing(&a.id, &notebook_root()) {
-            let tail = nb.last_cells_text(10);
-            for l in tail.lines().take(28) {
+            for l in g.task.lines() {
+                lines.push(Line::from(format!("  {l}")));
+            }
+            labels = vec![
+                (GraphAction::GroupStop, "[Stop group]"),
+                (GraphAction::GroupArchive, "[Archive group]"),
+                (GraphAction::GroupRun, "[Resume]"),
+            ];
+        } else {
+            let Some(a) = reg.agents.get(&sel_id).cloned() else {
+                f.render_widget(Paragraph::new("Click (or Tab to) an agent node.\n\nP pause · S stop · W wake · A archive\nButtons below act on the selected agent."), inner);
+                return;
+            };
+            lines.push(Line::from(format!("{} ({})", a.id, a.title)));
+            lines.push(Line::from(format!(
+                "level {} · parent {} · group {}",
+                a.level,
+                a.parent.as_deref().unwrap_or("-"),
+                a.job_group.as_deref().unwrap_or("-")
+            )));
+            lines.push(Line::from(format!("status: {}", a.status.label())));
+            lines.push(Line::from(format!("monitor: {}", a.is_monitor)));
+            lines.push(Line::from(format!("cwd: {}", a.cwd)));
+            if let Some(w) = &a.worktree {
+                lines.push(Line::from(format!("worktree: {w}")));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "task:",
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            for l in a.task.lines() {
+                lines.push(Line::from(format!("  {l}")));
+            }
+            if let Some(note) = &a.wake_note {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    note.clone(),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "live notebook tail:",
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+            let agent_changed = self
+                .inspector_cache
+                .as_ref()
+                .map(|c| c.0 != a.id)
+                .unwrap_or(false);
+            if agent_changed {
+                self.inspector_scroll = 0;
+            }
+            if inspector_cache_stale(&self.inspector_cache, &a.id, self.tick) {
+                let mut text = String::new();
+                if let Some(nb) = Notebook::load_existing(&a.id, &notebook_root()) {
+                    text = nb.last_cells_text(12);
+                }
+                self.inspector_cache = Some((a.id.clone(), self.tick, text));
+            }
+            let cached = self
+                .inspector_cache
+                .as_ref()
+                .map(|c| c.2.clone())
+                .unwrap_or_default();
+            for l in cached.lines().take(28) {
                 lines.push(Line::from(format!("  {}", crate::config::truncate(l, 90))));
             }
+            if let Some(buf) = self.live_buffers.get(&a.id).cloned() {
+                if !buf.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "live stream (Wake):",
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                    for l in buf.lines().take(28) {
+                        lines.push(Line::from(format!("  {}", crate::config::truncate(l, 90))));
+                    }
+                }
+            }
+            labels = vec![
+                (GraphAction::Pause, "[Pause P]"),
+                (GraphAction::Stop, "[Stop S]"),
+                (GraphAction::Wake, "[Wake W]"),
+                (GraphAction::Archive, "[Archive A]"),
+            ];
         }
         // buttons (mouse clickable) at bottom rows of inner area
-        let btn_y = inner.y + inner.height.saturating_sub(2);
-        let labels = [
-            (GraphAction::Pause, "[Pause P]"),
-            (GraphAction::Stop, "[Stop S]"),
-            (GraphAction::Wake, "[Wake W]"),
-            (GraphAction::Archive, "[Archive A]"),
-        ];
-        let mut bx = inner.x + 1;
-        let mut spans: Vec<Span> = Vec::new();
-        for (action, label) in labels {
-            let w = label.chars().count() as u16 + 1;
-            if bx + w <= inner.x + inner.width {
-                self.button_rects.push((
-                    Rect {
-                        x: bx,
-                        y: btn_y,
-                        width: w,
-                        height: 1,
-                    },
-                    action,
-                ));
+        let two_row = inner.width < 42;
+        let rows: u16 = if two_row { 2 } else { 1 };
+        let btn_top = inner.y + inner.height.saturating_sub(rows);
+        let mut button_lines: Vec<(u16, Line)> = Vec::new();
+        if two_row {
+            for (row_idx, chunk) in labels.chunks(2).enumerate() {
+                let ry = btn_top + row_idx as u16;
+                let mut bx = inner.x;
+                let mut spans: Vec<Span> = Vec::new();
+                for (action, label) in chunk {
+                    let w = label.chars().count() as u16 + 1;
+                    if bx + w <= inner.x + inner.width {
+                        self.button_rects.push((
+                            Rect {
+                                x: bx,
+                                y: ry,
+                                width: w,
+                                height: 1,
+                            },
+                            *action,
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        format!("{label} "),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    bx += w;
+                }
+                button_lines.push((ry, Line::from(spans)));
             }
-            spans.push(Span::styled(
-                format!("{label} "),
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            bx += w;
+        } else {
+            let mut bx = inner.x;
+            let mut spans: Vec<Span> = Vec::new();
+            for (action, label) in &labels {
+                let w = label.chars().count() as u16 + 1;
+                if bx + w <= inner.x + inner.width {
+                    self.button_rects.push((
+                        Rect {
+                            x: bx,
+                            y: btn_top,
+                            width: w,
+                            height: 1,
+                        },
+                        *action,
+                    ));
+                }
+                spans.push(Span::styled(
+                    format!("{label} "),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                bx += w;
+            }
+            button_lines.push((btn_top, Line::from(spans)));
         }
         let text_area = Rect {
-            height: inner.height.saturating_sub(2),
+            height: inner.height.saturating_sub(rows),
             ..inner
         };
-        f.render_widget(Paragraph::new(lines), text_area);
-        if inner.height >= 2 {
-            f.render_widget(
-                Paragraph::new(Line::from(spans)),
-                Rect {
-                    y: btn_y,
-                    height: 1,
-                    ..inner
-                },
-            );
+        f.render_widget(
+            Paragraph::new(lines).scroll((self.inspector_scroll, 0)),
+            text_area,
+        );
+        for (ry, line) in button_lines {
+            if ry >= inner.y && ry < inner.y + inner.height {
+                f.render_widget(
+                    Paragraph::new(line),
+                    Rect {
+                        y: ry,
+                        height: 1,
+                        ..inner
+                    },
+                );
+            }
         }
-        let _ = Alignment::Left;
     }
 }
 
@@ -2150,6 +2940,179 @@ pub fn graph_positions(reg: &Registry) -> HashMap<String, (i32, i32)> {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphNodeKind {
+    Agent,
+    Group,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphNode {
+    pub id: String,
+    pub kind: GraphNodeKind,
+    pub level: u32,
+    pub x: i32,
+    pub y: i32,
+    pub parent: Option<String>,
+}
+
+/// Layout including virtual job-group nodes (`group:<gid>` at
+/// parent_level+1, x centered over monitor+peers). Pure — unit-tested.
+pub fn graph_layout(reg: &Registry) -> Vec<GraphNode> {
+    let mut agents: Vec<&crate::agent::AgentState> = reg.agents.values().collect();
+    agents.sort_by(|a, b| {
+        a.level
+            .cmp(&b.level)
+            .then_with(|| a.parent.cmp(&b.parent))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut level_counts: HashMap<u32, i32> = HashMap::new();
+    for a in &agents {
+        *level_counts.entry(a.level).or_insert(0) += 1;
+    }
+    let mut level_seen: HashMap<u32, i32> = HashMap::new();
+    let mut nodes: Vec<GraphNode> = Vec::new();
+    let mut agent_x: HashMap<String, i32> = HashMap::new();
+    let mut agent_level: HashMap<String, u32> = HashMap::new();
+    for a in agents {
+        let n = level_counts[&a.level];
+        let idx = level_seen.entry(a.level).or_insert(0);
+        let x = (*idx - n / 2) * 24;
+        *idx += 1;
+        let y = a.level as i32 * 7;
+        agent_x.insert(a.id.clone(), x);
+        agent_level.insert(a.id.clone(), a.level);
+        nodes.push(GraphNode {
+            id: a.id.clone(),
+            kind: GraphNodeKind::Agent,
+            level: a.level,
+            x,
+            y,
+            parent: a.parent.clone(),
+        });
+    }
+    let mut groups: Vec<&crate::agent::JobGroup> = reg.groups.values().collect();
+    groups.sort_by(|a, b| a.id.cmp(&b.id));
+    for g in groups {
+        let parent_level = agent_level.get(&g.parent_agent).copied().unwrap_or(0);
+        let level = parent_level + 1;
+        let mut members: Vec<String> = Vec::new();
+        if let Some(m) = &g.monitor {
+            members.push(m.clone());
+        }
+        members.extend(g.peers.iter().cloned());
+        let xs: Vec<i32> = members
+            .iter()
+            .filter_map(|id| agent_x.get(id).copied())
+            .collect();
+        let x = if xs.is_empty() {
+            0
+        } else {
+            xs.iter().sum::<i32>() / xs.len() as i32
+        };
+        nodes.push(GraphNode {
+            id: format!("group:{}", g.id),
+            kind: GraphNodeKind::Group,
+            level,
+            x,
+            y: level as i32 * 7,
+            parent: Some(g.parent_agent.clone()),
+        });
+    }
+    nodes.sort_by(|a, b| {
+        a.level
+            .cmp(&b.level)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    nodes
+}
+
+fn cap_tail(s: &mut String, max_chars: usize) {
+    let count = s.chars().count();
+    if count > max_chars {
+        let skip = count - max_chars;
+        let byte_idx = s
+            .char_indices()
+            .nth(skip)
+            .map(|(i, _)| i)
+            .unwrap_or(s.len());
+        s.drain(..byte_idx);
+    }
+}
+
+fn input_viewport(input: &str, cursor: usize, width: usize) -> (String, usize) {
+    let chars: Vec<char> = input.chars().collect();
+    let cursor = cursor.min(chars.len());
+    if width == 0 {
+        return (String::new(), 0);
+    }
+    if chars.len() <= width {
+        return (input.to_string(), cursor);
+    }
+    let mut start = cursor.saturating_sub(width.saturating_sub(1));
+    if start + width > chars.len() {
+        start = chars.len() - width;
+    }
+    if cursor < start {
+        start = cursor;
+    }
+    let slice: String = chars[start..start + width].iter().collect();
+    (slice, cursor - start)
+}
+
+fn scroll_offset_for(active_pos: usize, offset: usize, capacity: usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    if capacity == 0 {
+        return active_pos.min(count - 1);
+    }
+    let mut off = offset.min(count - 1);
+    let active = active_pos.min(count - 1);
+    if active < off {
+        off = active;
+    }
+    if active >= off + capacity {
+        off = active + 1 - capacity;
+    }
+    off.min(count.saturating_sub(capacity))
+}
+
+fn tab_offset_for(active_pos: usize, offset: usize, widths: &[u16], avail: u16) -> usize {
+    if widths.is_empty() {
+        return 0;
+    }
+    let mut off = offset.min(widths.len() - 1);
+    let active = active_pos.min(widths.len() - 1);
+    if active < off {
+        off = active;
+    }
+    while off < active {
+        let sum: u32 = widths[off..=active].iter().map(|w| *w as u32).sum();
+        if sum <= avail as u32 {
+            break;
+        }
+        off += 1;
+    }
+    off
+}
+
+fn inspector_cache_stale(cache: &Option<(String, u64, String)>, agent_id: &str, tick: u64) -> bool {
+    match cache {
+        None => true,
+        Some((id, t, _)) => id != agent_id || tick.saturating_sub(*t) >= 10,
+    }
+}
+
+fn sorted_chat_id(chats: &[ChatSession], n: usize) -> Option<String> {
+    if n == 0 {
+        return None;
+    }
+    let order = sorted_chat_indices(chats);
+    order.get(n - 1).map(|&i| chats[i].id.clone())
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -2264,5 +3227,105 @@ mod tests {
         let chats = vec![mk("a", false), mk("b", true), mk("c", false)];
         let order = sorted_chat_indices(&chats);
         assert_eq!(order[0], 1);
+    }
+    #[test]
+    fn alt_mapping_uses_sorted_order() {
+        let mk = |id: &str, pinned: bool| ChatSession {
+            id: id.into(),
+            title: id.into(),
+            pinned,
+            unread: false,
+            running: false,
+            messages: vec![],
+            history: vec![],
+            agent_id: "a".into(),
+            provider_id: String::new(),
+            model: String::new(),
+            streaming: String::new(),
+            last_usage: 0,
+        };
+        let chats = vec![mk("a", false), mk("b", true), mk("c", false)];
+        assert_eq!(sorted_chat_id(&chats, 1).as_deref(), Some("b"));
+        assert_eq!(sorted_chat_id(&chats, 2).as_deref(), Some("a"));
+        assert_eq!(sorted_chat_id(&chats, 3).as_deref(), Some("c"));
+        assert_eq!(sorted_chat_id(&chats, 4), None);
+        assert_eq!(sorted_chat_id(&chats, 0), None);
+    }
+    #[test]
+    fn tab_offset_math() {
+        let widths = vec![10u16, 10, 10, 10];
+        assert_eq!(tab_offset_for(3, 0, &widths, 25), 2);
+        assert_eq!(tab_offset_for(0, 3, &widths, 25), 0);
+        assert_eq!(tab_offset_for(1, 0, &widths, 25), 0);
+        assert_eq!(tab_offset_for(0, 0, &[], 25), 0);
+    }
+    #[test]
+    fn scroll_offset_math() {
+        assert_eq!(scroll_offset_for(5, 0, 3, 10), 3);
+        assert_eq!(scroll_offset_for(0, 5, 3, 10), 0);
+        assert_eq!(scroll_offset_for(9, 0, 3, 10), 7);
+        assert_eq!(scroll_offset_for(1, 0, 3, 2), 0);
+        assert_eq!(scroll_offset_for(0, 0, 3, 0), 0);
+    }
+    #[test]
+    fn input_viewport_scrolled() {
+        let (s, cur) = input_viewport("0123456789ABCDEF", 15, 5);
+        assert_eq!(s, "BCDEF");
+        assert_eq!(cur, 4);
+        let (s, cur) = input_viewport("0123456789ABCDEF", 0, 5);
+        assert_eq!(s, "01234");
+        assert_eq!(cur, 0);
+        let (s, cur) = input_viewport("abc", 2, 10);
+        assert_eq!(s, "abc");
+        assert_eq!(cur, 2);
+    }
+    #[test]
+    fn inspector_cache_key_logic() {
+        assert!(inspector_cache_stale(&None, "a", 0));
+        let cache = Some(("a".to_string(), 10u64, "x".to_string()));
+        assert!(!inspector_cache_stale(&cache, "a", 19));
+        assert!(inspector_cache_stale(&cache, "a", 20));
+        assert!(inspector_cache_stale(&cache, "b", 11));
+    }
+    #[test]
+    fn cap_tail_keeps_tail() {
+        let mut s = "abcdefghij".to_string();
+        cap_tail(&mut s, 4);
+        assert_eq!(s, "ghij");
+        cap_tail(&mut s, 10);
+        assert_eq!(s, "ghij");
+    }
+    #[test]
+    fn graph_layout_has_group_node() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("agent0-test-home-{}", std::process::id()));
+            std::env::set_var("AGENT0_HOME", &dir);
+        });
+        let mut reg = Registry::default();
+        let cwd = std::path::PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (gid, monitor, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let layout = graph_layout(&reg);
+        let gnode = layout
+            .iter()
+            .find(|n| n.id == format!("group:{gid}"))
+            .expect("group node");
+        assert_eq!(gnode.kind, GraphNodeKind::Group);
+        assert_eq!(gnode.level, 1);
+        assert_eq!(gnode.parent.as_deref(), Some(main.as_str()));
+        let mut member_ids = peers.clone();
+        if let Some(m) = &monitor {
+            member_ids.push(m.clone());
+        }
+        let xs: Vec<i32> = member_ids
+            .iter()
+            .map(|id| layout.iter().find(|n| n.id == *id).unwrap().x)
+            .collect();
+        let (min_x, max_x) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+        assert!(gnode.x >= min_x && gnode.x <= max_x);
+        assert_eq!(layout.first().unwrap().id, main);
     }
 }

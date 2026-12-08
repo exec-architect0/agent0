@@ -61,7 +61,26 @@ pub fn deterministic_handoff(history: &[ChatMessage], notebook: &Notebook) -> Ha
         }
     }
 
-    let last = notebook.cells.last();
+    // G2: last *job* = last real tool cell. Skip meta/inspection tools and
+    // note/compaction cells (they are not work in progress); fall back to
+    // the literal last cell when nothing else exists.
+    const SKIP_TOOLS: &[&str] = &[
+        "notebook_read_slice",
+        "notebook_search",
+        "notebook_grep",
+        "raw_log_read",
+        "raw_log_search",
+        "notebook_delete_reason",
+        "notebook_edit_note",
+        "user_input",
+        "request_compaction",
+    ];
+    let last = notebook
+        .cells
+        .iter()
+        .rev()
+        .find(|c| c.kind == "tool" && !SKIP_TOOLS.contains(&c.tool.as_str()))
+        .or_else(|| notebook.cells.last());
     let (current_state, last_job) = match last {
         Some(c) => {
             let state = format!(
@@ -138,7 +157,7 @@ Be precise and terse. Do not invent work that is not in the notebook. Note any r
 ## Git / environment snapshot\n{}\n\n## Conversation history\n{}\n\n## Canonical notebook (compacted view; commands + reasons preserved)\n{}",
         git_snapshot,
         hist.join("\n"),
-        notebook.compacted_view(),
+        notebook.compacted_view_budgeted(40_000),
     )
 }
 
@@ -226,22 +245,32 @@ pub fn apply_llm_sections(mut fallback: HandoffSummary, text: &str) -> HandoffSu
             Sec::Other => {}
         }
     }
+    // G10: only claim compaction-agent provenance when a section actually
+    // parsed; otherwise keep the fallback's ("deterministic") attribution.
+    let mut any_parsed = false;
     if !obj.trim().is_empty() {
         fallback.objective_evolution = obj;
+        any_parsed = true;
     }
     if !state.trim().is_empty() {
         fallback.current_state = state;
+        any_parsed = true;
     }
     if !last.trim().is_empty() {
         fallback.last_job_in_progress = last;
+        any_parsed = true;
     }
     if !files.is_empty() {
         fallback.key_files = files;
+        any_parsed = true;
     }
     if !next.is_empty() {
         fallback.next_steps = next;
+        any_parsed = true;
     }
-    fallback.produced_by = "compaction-agent".to_string();
+    if any_parsed {
+        fallback.produced_by = "compaction-agent".to_string();
+    }
     fallback
 }
 
@@ -258,7 +287,7 @@ pub fn boot_messages(
         ChatMessage::user(&format!(
             "[Context was compacted at the soft watermark. The notebook below is hidden-by-default canonical state — use read_slice/search_notebook/raw_log_search on demand for exact details.]\n\n{}\n\n## Compacted notebook\n{}\n\n## Deterministic Git/Env snapshot\n{}",
             handoff.render(),
-            notebook.compacted_view(),
+            notebook.compacted_view_budgeted(60_000),
             git_snapshot,
         )),
         ChatMessage::assistant("Understood — continuing from the handoff. I will re-verify modified files first, then resume the exact last job."),
@@ -301,6 +330,27 @@ mod tests {
         assert_eq!(h.next_steps, vec!["do thing"]);
         assert_eq!(h.produced_by, "compaction-agent");
         let _ = fb;
+    }
+    #[test]
+    fn handoff_skips_meta_and_note_cells() {
+        let mut nb = tmp_nb("handoffskip");
+        nb.append_tool("shell", Some("build".into()), "cargo build", "ok");
+        nb.append_tool("notebook_search", None, "meta only", "hit");
+        nb.append_note(
+            "compaction",
+            None,
+            "soft-watermark/manual compaction",
+            "render",
+        );
+        let h = deterministic_handoff(&[], &nb);
+        assert!(
+            h.last_job_in_progress.contains("cargo build"),
+            "{}",
+            h.last_job_in_progress
+        );
+        // G10: no sections parsed -> provenance stays deterministic
+        let h2 = apply_llm_sections(h.clone(), "freeform prose with no sections");
+        assert_eq!(h2.produced_by, "deterministic");
     }
     #[test]
     fn boot_messages_structure() {

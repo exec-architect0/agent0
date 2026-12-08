@@ -81,6 +81,10 @@ pub struct AgentState {
     pub last_activity_unix: u64,
     /// Set when woken after parent completed (agent must re-verify files).
     pub wake_note: Option<String>,
+    /// G7: set via Alt+C / request_compaction tool; the runner consumes it
+    /// at the next step boundary (stabilize + compact, overriding G1 gate).
+    #[serde(default)]
+    pub compact_requested: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +161,7 @@ impl Registry {
                 created_unix: now_unix(),
                 last_activity_unix: now_unix(),
                 wake_note: None,
+                compact_requested: false,
             },
         );
         let _ = self.save();
@@ -179,8 +184,44 @@ impl Registry {
         let group_id = self.next_id("group");
         let level = parent_level + 1;
 
+        // Preflight (11a): allocate ids, then create ALL worktrees BEFORE
+        // inserting any agent. On failure remove the worktrees created so
+        // far and return Err — delegate surfaces it; NO silent fallback to
+        // shared-cwd writers.
         let monitor_id = if peer_tasks.len() >= 2 {
-            let mid = self.next_id("agent");
+            Some(self.next_id("agent"))
+        } else {
+            None
+        };
+        let peer_ids: Vec<String> = peer_tasks.iter().map(|_| self.next_id("agent")).collect();
+        let want_worktrees = worktree_isolated && peer_tasks.len() > 1;
+        let mut worktree_by_peer: HashMap<String, String> = HashMap::new();
+        if want_worktrees {
+            let mut created: Vec<String> = Vec::new();
+            for pid in &peer_ids {
+                match ensure_worktree(cwd, pid) {
+                    Ok(dest) => {
+                        created.push(dest.clone());
+                        worktree_by_peer.insert(pid.clone(), dest);
+                    }
+                    Err(e) => {
+                        for d in &created {
+                            let _ = std::process::Command::new("git")
+                                .args(["worktree", "remove", "--force", d])
+                                .current_dir(cwd)
+                                .output();
+                        }
+                        return Err(e.context(format!(
+                            "worktree preflight failed for peer {pid}; group {group_id} not created"
+                        )));
+                    }
+                }
+            }
+        }
+        // Actual isolation reflects what was really provisioned.
+        let actual_worktree_isolated = want_worktrees && !worktree_by_peer.is_empty();
+
+        if let Some(mid) = &monitor_id {
             self.agents.insert(mid.clone(), AgentState {
                 id: mid.clone(),
                 level,
@@ -191,26 +232,20 @@ impl Registry {
                 status: AgentStatus::SleepingMonitor,
                 cwd: cwd.display().to_string(),
                 worktree: None,
-                notebook_dir: notebook_root().join(&mid).display().to_string(),
+                notebook_dir: notebook_root().join(mid).display().to_string(),
                 is_monitor: true,
                 paused_mid_run: false,
                 created_unix: now_unix(),
                 last_activity_unix: now_unix(),
                 wake_note: None,
+                compact_requested: false,
             });
-            Some(mid)
-        } else {
-            None
-        };
+        }
 
         let mut peers = Vec::new();
         for (i, pt) in peer_tasks.iter().enumerate() {
-            let pid = self.next_id("agent");
-            let worktree = if worktree_isolated && peer_tasks.len() > 1 {
-                ensure_worktree(cwd, &pid).ok()
-            } else {
-                None
-            };
+            let pid = &peer_ids[i];
+            let worktree = worktree_by_peer.get(pid).cloned();
             let agent_cwd = worktree
                 .clone()
                 .map(PathBuf::from)
@@ -227,15 +262,16 @@ impl Registry {
                     status: AgentStatus::Running,
                     cwd: agent_cwd.display().to_string(),
                     worktree,
-                    notebook_dir: notebook_root().join(&pid).display().to_string(),
+                    notebook_dir: notebook_root().join(pid).display().to_string(),
                     is_monitor: false,
                     paused_mid_run: false,
                     created_unix: now_unix(),
                     last_activity_unix: now_unix(),
                     wake_note: None,
+                    compact_requested: false,
                 },
             );
-            peers.push(pid);
+            peers.push(pid.clone());
         }
 
         self.groups.insert(
@@ -248,7 +284,7 @@ impl Registry {
                 peers: peers.clone(),
                 task: task.to_string(),
                 disjoint_paths: disjoint_paths.to_vec(),
-                worktree_isolated,
+                worktree_isolated: actual_worktree_isolated,
                 created_unix: now_unix(),
             },
         );
@@ -355,16 +391,73 @@ impl Registry {
     }
 
     pub fn set_group_state(&mut self, gid: &str, state: JobGroupState) -> Result<String> {
+        // 11b transitions: ARCHIVED from any; COMPLETED/STOPPED only from
+        // RUNNING; RUNNING only from STOPPED. Anything else is an error.
         let label = {
             let g = self
                 .groups
                 .get_mut(gid)
                 .ok_or_else(|| anyhow!("no group {gid}"))?;
+            let valid = match state {
+                JobGroupState::Archived => true,
+                JobGroupState::Completed | JobGroupState::Stopped => {
+                    g.state == JobGroupState::Running
+                }
+                JobGroupState::Running => g.state == JobGroupState::Stopped,
+            };
+            if !valid {
+                anyhow::bail!(
+                    "invalid group transition {:?} -> {:?} for {gid}",
+                    g.state,
+                    state
+                );
+            }
             g.state = state;
             format!("{:?}", g.state)
         };
         self.save()?;
         Ok(format!("group {gid} -> {label}"))
+    }
+
+    /// G7: flag an agent for compaction at its next step boundary
+    /// (Alt+C / request_compaction). Pub for TUI's caged task / tools.
+    pub fn request_compaction(&mut self, id: &str) -> Result<String> {
+        let a = self
+            .agents
+            .get_mut(id)
+            .ok_or_else(|| anyhow!("no agent {id}"))?;
+        a.compact_requested = true;
+        a.last_activity_unix = now_unix();
+        self.save()?;
+        Ok(format!("agent {id} flagged for compaction at next step"))
+    }
+
+    /// Alias/read helper: set the compaction flag, returning success.
+    pub fn set_compact_requested(&mut self, id: &str) -> bool {
+        match self.agents.get_mut(id) {
+            Some(a) => {
+                a.compact_requested = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Read-and-clear the compaction flag (runner step-top check, G7).
+    pub fn consume_compact_requested(&mut self, id: &str) -> bool {
+        match self.agents.get_mut(id) {
+            Some(a) if a.compact_requested => {
+                a.compact_requested = false;
+                let _ = self.save();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Method form of the free `recompute_group_state` below.
+    pub fn recompute_group_state(&mut self, gid: &str) {
+        recompute_group_state(self, gid)
     }
 
     /// Stall watchdog: running agents idle beyond threshold wake their monitor.
@@ -386,6 +479,73 @@ impl Registry {
     }
 }
 
+/// 11b: central group-state derivation from peer statuses. ARCHIVED is
+/// sticky. 0 peers -> Completed (delegate validates non-empty, so rare);
+/// all peers Completed -> Completed; all terminal with any Stopped ->
+/// Stopped; all terminal otherwise -> Completed; else Running.
+/// Caller persists (save) — spawn paths already save after recompute.
+pub fn recompute_group_state(reg: &mut Registry, gid: &str) {
+    let Some(g) = reg.groups.get(gid) else {
+        return;
+    };
+    if g.state == JobGroupState::Archived {
+        return;
+    }
+    let peers = g.peers.clone();
+    let next = if peers.is_empty() {
+        JobGroupState::Completed
+    } else {
+        let mut all_completed = true;
+        let mut all_terminal = true;
+        let mut any_stopped = false;
+        for p in &peers {
+            match reg.agents.get(p).map(|a| a.status) {
+                Some(AgentStatus::Completed) => {}
+                Some(AgentStatus::Stopped) => {
+                    all_completed = false;
+                    any_stopped = true;
+                }
+                Some(AgentStatus::Archived) => {
+                    all_completed = false;
+                }
+                _ => {
+                    all_completed = false;
+                    all_terminal = false;
+                }
+            }
+        }
+        if all_completed {
+            JobGroupState::Completed
+        } else if all_terminal && any_stopped {
+            JobGroupState::Stopped
+        } else if all_terminal {
+            JobGroupState::Completed
+        } else {
+            JobGroupState::Running
+        }
+    };
+    if let Some(g) = reg.groups.get_mut(gid) {
+        g.state = next;
+    }
+}
+
+/// 11i: startup zombie sweep — sub-agents left RUNNING by a dead process
+/// are Paused (mid-run, possibly). Returns the count reconciled.
+pub fn reconcile_zombies(reg: &mut Registry) -> usize {
+    let mut n = 0;
+    for a in reg.agents.values_mut() {
+        if a.level >= 1 && a.status == AgentStatus::Running {
+            a.status = AgentStatus::Paused;
+            a.paused_mid_run = true;
+            n += 1;
+        }
+    }
+    if n > 0 {
+        let _ = reg.save();
+    }
+    n
+}
+
 pub fn registry_path() -> PathBuf {
     crate::config::state_dir().join("registry.json")
 }
@@ -398,6 +558,40 @@ pub fn board_path() -> PathBuf {
 
 // ---------------- Git worktree isolation ----------------
 
+/// Pure argv builder for `git worktree add` (11a): branch `wt/<agent_id>`
+/// is created with `-b` at HEAD, or reused (no `-b`) when it already exists.
+pub fn worktree_add_args(agent_id: &str, dest: &Path, create_branch: bool) -> Vec<String> {
+    let branch = format!("wt/{agent_id}");
+    if create_branch {
+        vec![
+            "worktree".to_string(),
+            "add".to_string(),
+            "-b".to_string(),
+            branch,
+            dest.display().to_string(),
+            "HEAD".to_string(),
+        ]
+    } else {
+        vec![
+            "worktree".to_string(),
+            "add".to_string(),
+            dest.display().to_string(),
+            branch,
+        ]
+    }
+}
+
+fn git_branch_exists(repo: &Path, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .current_dir(repo)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn ensure_worktree(repo: &Path, agent_id: &str) -> Result<String> {
     let wt_root = crate::config::state_dir().join("worktrees");
     std::fs::create_dir_all(&wt_root)?;
@@ -405,8 +599,13 @@ pub fn ensure_worktree(repo: &Path, agent_id: &str) -> Result<String> {
     if dest.exists() {
         return Ok(dest.display().to_string());
     }
+    // 11a: `git worktree add -b wt/<agent_id> <dest> HEAD`; if the branch
+    // already exists (retry), add without -b to reuse it.
+    let branch = format!("wt/{agent_id}");
+    let create_branch = !git_branch_exists(repo, &branch);
+    let args = worktree_add_args(agent_id, &dest, create_branch);
     let out = std::process::Command::new("git")
-        .args(["worktree", "add", &dest.display().to_string(), "HEAD"])
+        .args(&args)
         .current_dir(repo)
         .output()?;
     if !out.status.success() {
@@ -416,6 +615,46 @@ pub fn ensure_worktree(repo: &Path, agent_id: &str) -> Result<String> {
         ));
     }
     Ok(dest.display().to_string())
+}
+
+/// 11a: commit a peer's worktree onto its `wt/<agent_id>` branch and merge
+/// it into the parent work tree (`--no-ff`). Clean tree -> Ok("no changes").
+/// Merge conflict -> Err(combined git output) for the caller to report.
+pub fn merge_agent_worktree(parent_cwd: &Path, agent_id: &str, worktree: &Path) -> Result<String> {
+    let git = |dir: &Path, args: &[&str]| -> std::io::Result<std::process::Output> {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+    };
+    let _ = git(worktree, &["add", "-A"])?;
+    let status = git(worktree, &["status", "--porcelain"])?;
+    if String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+        return Ok("no changes".to_string());
+    }
+    let commit_msg = format!("agent0: {agent_id} work");
+    let commit = git(worktree, &["commit", "-m", &commit_msg])?;
+    if !commit.status.success() {
+        return Err(anyhow!(
+            "worktree commit failed for {agent_id}: {}{}",
+            String::from_utf8_lossy(&commit.stdout),
+            String::from_utf8_lossy(&commit.stderr)
+        ));
+    }
+    let branch = format!("wt/{agent_id}");
+    let merge_msg = format!("agent0: merge {agent_id}");
+    let merged = git(parent_cwd, &["merge", "--no-ff", "-m", &merge_msg, &branch])?;
+    let mut combined = String::from_utf8_lossy(&merged.stdout).to_string();
+    combined.push_str(&String::from_utf8_lossy(&merged.stderr));
+    if !merged.status.success() {
+        return Err(anyhow!(combined.trim().to_string()));
+    }
+    let trimmed = combined.trim();
+    Ok(if trimmed.is_empty() {
+        format!("merged {branch} into {}", parent_cwd.display())
+    } else {
+        trimmed.to_string()
+    })
 }
 
 pub fn git_snapshot(cwd: &Path) -> String {
@@ -475,6 +714,9 @@ pub struct BoardMessage {
     pub created_unix: u64,
     /// Set when routing had to go via monitor/parent (cross-group attempt).
     pub routed_via: Option<String>,
+    /// 11h: the originally-intended recipient when rerouted cross-group.
+    #[serde(default)]
+    pub original_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -521,17 +763,34 @@ impl MessageBoard {
     /// queued to the sender's group monitor (or parent) with `routed_via` set.
     /// Returns the effective recipient id.
     pub fn send(&mut self, from: &str, to: &str, body: &str, reg: &Registry) -> Result<String> {
+        // 11h: unknown target is a hard error BEFORE any reroute (callers
+        // resolve lead/parent aliases first; direct callers pass real ids).
+        if !reg.agents.contains_key(to) {
+            return Err(anyhow!("unknown agent {to}"));
+        }
         let effective_to;
         let mut routed_via: Option<String> = None;
         if self.can_message(from, to, reg) {
             effective_to = to.to_string();
         } else {
-            let via = reg.monitor_of(from)
-                .or_else(|| reg.agents.get(from).and_then(|a| a.parent.clone()))
-                .ok_or_else(|| anyhow!("no route from {from} to {to}: not parent/child or same-group peer, and no monitor/parent to route via"))?;
+            // 11h monitor self-trap: a monitor routing cross-group goes via
+            // its parent, never via itself.
+            let from_is_monitor = reg.agents.get(from).map(|a| a.is_monitor).unwrap_or(false);
+            let via = if from_is_monitor {
+                reg.agents.get(from).and_then(|a| a.parent.clone())
+            } else {
+                reg.monitor_of(from)
+                    .or_else(|| reg.agents.get(from).and_then(|a| a.parent.clone()))
+            }
+            .ok_or_else(|| anyhow!("no route from {from} to {to}: not parent/child or same-group peer, and no monitor/parent to route via"))?;
             routed_via = Some(via.clone());
             effective_to = via;
         }
+        let original_to = if routed_via.is_some() {
+            Some(to.to_string())
+        } else {
+            None
+        };
         let gid = reg
             .agents
             .get(from)
@@ -550,6 +809,7 @@ impl MessageBoard {
             delivered: false,
             created_unix: now_unix(),
             routed_via,
+            original_to,
         };
         let label = match &msg.routed_via {
             Some(via) => format!(
@@ -585,9 +845,13 @@ impl MessageBoard {
                 Some(v) => format!(" (via {v})"),
                 None => String::new(),
             };
+            let intended = match &m.original_to {
+                Some(t) => format!(" (intended for {t})"),
+                None => String::new(),
+            };
             lines.push(format!(
-                "[board from {} to {}] {}{}",
-                m.from, m.to, via, m.body
+                "[board from {} to {}] {}{}{}",
+                m.from, m.to, via, intended, m.body
             ));
         }
         if !lines.is_empty() {
@@ -624,12 +888,46 @@ impl Runner {
         history.iter().map(|m| m.estimate_tokens() + 4).sum()
     }
 
+    /// G5: at the watermark, give the model one tool-less call to state
+    /// exactly where things stand, so the compaction handoff is grounded.
+    pub async fn stabilize(&self, history: &mut Vec<ChatMessage>) {
+        history.push(ChatMessage::user(
+            "[stabilize] Context watermark reached: finish the current sub-step, summarize exact state (files changed, last command result, next action) in one short message, then stop.",
+        ));
+        let reply = tokio::select! {
+            _ = wait_interrupt(self.interrupt.clone()) => None,
+            r = complete(&self.provider, history, &[], None) => match r {
+                Ok(reply) => Some(reply),
+                Err(_) => None,
+            },
+        };
+        if let Some(reply) = reply {
+            history.push(ChatMessage::assistant(&reply.text));
+        }
+    }
+
     pub async fn run_turn(
         &self,
         history: &mut Vec<ChatMessage>,
         user_input: &str,
         tx: Option<mpsc::Sender<String>>,
     ) -> Result<RunOutcome> {
+        // Hooks: UserPromptSubmit may block the turn outright.
+        {
+            let payload = serde_json::json!({
+                "prompt": user_input,
+                "user_input": user_input,
+                "agent_id": self.agent_id,
+                "cwd": self.cwd.display().to_string(),
+            });
+            let outcome = crate::hooks::run_event("UserPromptSubmit", &payload).await;
+            if outcome.blocked {
+                return Err(anyhow!(
+                    "UserPromptSubmit hook blocked turn: {}",
+                    outcome.output
+                ));
+            }
+        }
         history.push(ChatMessage::user(user_input));
         // notebook note for the turn itself (causal trace)
         {
@@ -639,15 +937,22 @@ impl Runner {
         let cfg = self.config.clone();
         let mut compacted_any = false;
         let mut last_provider_usage: usize = 0;
+        // G1: set on compact; cleared after any provider reply. Watermark
+        // auto-compact only fires while clear (kills the re-compaction loop
+        // where the boot notebook alone instantly re-triggers).
+        let mut compacted_since_provider_call = false;
 
         for _step in 0..self.max_steps {
+            let mut delivered_this_step = false;
             if *self.interrupt.borrow() {
                 return Err(anyhow!("interrupted by user"));
             }
             // Lifecycle control: Pause/Stop/Archive from the graph (or a tool)
-            // actually stops this runner at the next step boundary.
+            // actually stops this runner at the next step boundary. 11b: own
+            // group STOPPED/ARCHIVED also stops the runner here.
+            let mut compact_flagged = false;
             {
-                let reg = self.registry.lock().await;
+                let mut reg = self.registry.lock().await;
                 if let Some(a) = reg.agents.get(&self.agent_id) {
                     match a.status {
                         AgentStatus::Paused => {
@@ -661,14 +966,55 @@ impl Runner {
                         }
                         _ => {}
                     }
+                    if let Some(gid) = a.job_group.clone() {
+                        if let Some(g) = reg.groups.get(&gid) {
+                            match g.state {
+                                JobGroupState::Stopped => {
+                                    return Err(anyhow!(
+                                        "agent {} group {gid} is STOPPED",
+                                        self.agent_id
+                                    ))
+                                }
+                                JobGroupState::Archived => {
+                                    return Err(anyhow!(
+                                        "agent {} group {gid} is ARCHIVED",
+                                        self.agent_id
+                                    ))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
+                // G7: Alt+C / request_compaction flag — read+clear here.
+                compact_flagged = reg.consume_compact_requested(&self.agent_id);
+            }
+            if compact_flagged {
+                // Manual request overrides the G1 gate: stabilize + compact
+                // regardless, then mark so watermark does not re-fire.
+                self.stabilize(history).await;
+                let (_handoff, mut new_hist) = self.compact(history).await?;
+                compacted_any = true;
+                compacted_since_provider_call = true;
+                let action = new_hist.pop().unwrap_or_else(|| ChatMessage::assistant(""));
+                *history = new_hist;
+                history.push(action);
+                last_provider_usage = 0;
             }
             // Soft-watermark compaction check (provider-reported usage wins).
+            // G1 gate + G5 stabilize first (once per provider-call gap).
             let usage = self.estimate_usage(history).max(last_provider_usage);
-            let limit = cfg.context_limit_tokens.max(1000);
-            if usage as f64 > limit as f64 * cfg.watermark {
+            let limit = cfg
+                .model_context_limits
+                .get(&self.provider.model)
+                .copied()
+                .unwrap_or(cfg.context_limit_tokens)
+                .max(1000);
+            if !compacted_since_provider_call && usage as f64 > limit as f64 * cfg.watermark {
+                self.stabilize(history).await;
                 let (handoff, mut new_hist) = self.compact(history).await?;
                 compacted_any = true;
+                compacted_since_provider_call = true;
                 let action = new_hist.pop().unwrap_or_else(|| ChatMessage::assistant(""));
                 *history = new_hist;
                 history.push(action);
@@ -686,6 +1032,8 @@ impl Runner {
                 }
             };
 
+            // G1: a provider reply arrived — the gap is closed.
+            compacted_since_provider_call = false;
             if let Some(u) = reply.usage_tokens {
                 last_provider_usage = u;
             }
@@ -694,6 +1042,19 @@ impl Runner {
             history.push(assistant_msg);
 
             if reply.tool_calls.is_empty() {
+                // 11g delivery miss: board mail queued during a text-only
+                // turn would never ride a tool result. Deliver it as a user
+                // msg and take one more provider call (guarded so the same
+                // step cannot loop; drain marks it delivered).
+                let delivered = {
+                    let mut board = self.board.lock().await;
+                    board.deliver_pending(&self.agent_id)
+                };
+                if !delivered.is_empty() && !delivered_this_step {
+                    delivered_this_step = true;
+                    history.push(ChatMessage::user(&format!("[board] {delivered}")));
+                    continue;
+                }
                 let usage_now = self.estimate_usage(history).max(last_provider_usage);
                 return Ok(RunOutcome {
                     text: reply.text,
@@ -731,25 +1092,13 @@ impl Runner {
                 if !delivered.is_empty() {
                     tool_text.push_str(&format!("\n\n{delivered}"));
                 }
+                // G2 defer: never compact mid-batch (would orphan the tool
+                // results still to come and break strict providers). Record
+                // the flag; compact once ALL results below are pushed.
                 if outcome.compaction_requested {
                     batch_compacted = true;
-                    let (handoff, mut new_hist) = self.compact(history).await?;
-                    compacted_any = true;
-                    let action = new_hist.pop().unwrap_or_else(|| ChatMessage::assistant(""));
-                    *history = new_hist;
-                    history.push(action);
-                    last_provider_usage = 0;
-                    tool_text.push_str(&format!("\n\n[compaction complete]\n{}", handoff.render()));
                 }
-                // After compaction, history is the boot sequence: pushing this
-                // tool_result would orphan it (no matching tool_use for strict
-                // providers). Output is preserved in notebook/raw log.
-                if !batch_compacted {
-                    history.push(ChatMessage::tool_result(&call.id, &tool_text));
-                }
-                if batch_compacted {
-                    break;
-                }
+                history.push(ChatMessage::tool_result(&call.id, &tool_text));
                 // Touch activity for watchdog, then run the stall watchdog.
                 // Lock order is ALWAYS registry -> board (audit deadlock fix).
                 // Only SleepingMonitor transitions fire (natural dedup), and the
@@ -799,6 +1148,18 @@ impl Runner {
                     .await;
                 }
             }
+            // G2: batch finished and every tool_result is in history —
+            // now it is safe to compact and swap in the boot sequence
+            // (pop-ack trick as before).
+            if batch_compacted {
+                let (_handoff, mut new_hist) = self.compact(history).await?;
+                compacted_any = true;
+                compacted_since_provider_call = true;
+                let action = new_hist.pop().unwrap_or_else(|| ChatMessage::assistant(""));
+                *history = new_hist;
+                history.push(action);
+                last_provider_usage = 0;
+            }
             let _ = usage;
         }
         Ok(RunOutcome {
@@ -817,6 +1178,15 @@ impl Runner {
         &self,
         history: &[ChatMessage],
     ) -> Result<(HandoffSummary, Vec<ChatMessage>)> {
+        // Hooks: PreCompact is advisory here — failure/block ignored.
+        {
+            let payload = serde_json::json!({
+                "agent_id": self.agent_id,
+                "cwd": self.cwd.display().to_string(),
+                "history_len": history.len(),
+            });
+            let _ = crate::hooks::run_event("PreCompact", &payload).await;
+        }
         let snapshot = git_snapshot(&self.cwd);
         let (prompt, fallback) = {
             let nb = self.notebook.lock().await;
@@ -859,7 +1229,7 @@ impl Runner {
     }
 }
 
-async fn wait_interrupt(mut rx: watch::Receiver<bool>) {
+pub(crate) async fn wait_interrupt(mut rx: watch::Receiver<bool>) {
     loop {
         if *rx.borrow() {
             return;
@@ -867,6 +1237,123 @@ async fn wait_interrupt(mut rx: watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// One watchdog scan (11f): stalled peers wake their sleeping monitor,
+/// and monitors with pending `CONFLICT:` board mail are woken too.
+/// Wakes are deduped by monitor id; only SleepingMonitor transitions fire.
+#[allow(clippy::too_many_arguments)]
+pub async fn watchdog_scan(
+    registry: Arc<Mutex<Registry>>,
+    board: Arc<Mutex<MessageBoard>>,
+    provider: ProviderConfig,
+    config: Config,
+    interrupt: watch::Receiver<bool>,
+    system_prompt: String,
+) {
+    let mut wakes: Vec<(String, String, bool)> = Vec::new(); // (peer, monitor, is_stall)
+    let mut seen_monitors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let reg = registry.lock().await;
+        for sid in reg.stalled_agents(config.stall_watchdog_secs) {
+            if let Some(mid) = reg.monitor_of(&sid) {
+                let asleep = reg
+                    .agents
+                    .get(&mid)
+                    .map(|m| m.status == AgentStatus::SleepingMonitor)
+                    .unwrap_or(false);
+                if asleep && seen_monitors.insert(mid.clone()) {
+                    wakes.push((sid, mid, true));
+                }
+            }
+        }
+        // Conflict dedup: pending CONFLICT: mail for a sleeping monitor.
+        {
+            let b = board.lock().await;
+            for m in &b.messages {
+                if m.delivered || !m.body.starts_with("CONFLICT:") {
+                    continue;
+                }
+                let asleep = reg
+                    .agents
+                    .get(&m.to)
+                    .map(|a| a.is_monitor && a.status == AgentStatus::SleepingMonitor)
+                    .unwrap_or(false);
+                if asleep && seen_monitors.insert(m.to.clone()) {
+                    wakes.push((m.from.clone(), m.to.clone(), false));
+                }
+            }
+        }
+        if !wakes.is_empty() {
+            // Stall notes ride the board (reg -> board lock order held).
+            let stalled_notes: Vec<(String, String)> = wakes
+                .iter()
+                .filter(|(_, _, is_stall)| *is_stall)
+                .map(|(sid, mid, _)| (sid.clone(), mid.clone()))
+                .collect();
+            let mut b = board.lock().await;
+            for (sid, mid) in &stalled_notes {
+                // Only queue stall notes for genuine stall wakes (conflict
+                // wakes already carry their CONFLICT: mail in the prompt).
+                let note = format!(
+                    "WATCHDOG: agent {sid} has stalled; lead woken to check boundaries/conflicts."
+                );
+                if !b
+                    .messages
+                    .iter()
+                    .any(|m| !m.delivered && m.to == *mid && m.body == note)
+                {
+                    let _ = b.send(sid, mid, &note, &reg);
+                }
+            }
+        }
+    }
+    for (sid, mid, _is_stall) in &wakes {
+        let _ = wake_monitor_runner(
+            registry.clone(),
+            board.clone(),
+            provider.clone(),
+            config.clone(),
+            interrupt.clone(),
+            system_prompt.clone(),
+            mid,
+            &format!("watchdog: peer {sid} stalled or CONFLICT pending (check board)"),
+        )
+        .await;
+    }
+}
+
+/// 11f: periodic watchdog. Interval = clamp(stall_watchdog_secs/4, 5, 60)s.
+/// TUI/main spawn this once at startup.
+#[allow(clippy::too_many_arguments)]
+pub async fn watchdog_loop(
+    registry: Arc<Mutex<Registry>>,
+    board: Arc<Mutex<MessageBoard>>,
+    provider: ProviderConfig,
+    config: Config,
+    interrupt: watch::Receiver<bool>,
+    system_prompt: String,
+) {
+    let secs = (config.stall_watchdog_secs / 4).clamp(5, 60);
+    let interval = std::time::Duration::from_secs(secs);
+    loop {
+        if *interrupt.borrow() {
+            return;
+        }
+        tokio::time::sleep(interval).await;
+        if *interrupt.borrow() {
+            return;
+        }
+        watchdog_scan(
+            registry.clone(),
+            board.clone(),
+            provider.clone(),
+            config.clone(),
+            interrupt.clone(),
+            system_prompt.clone(),
+        )
+        .await;
     }
 }
 
@@ -966,6 +1453,37 @@ pub fn spawn_subagent(
     system_prompt: String,
     agent_id: String,
 ) -> Result<String> {
+    spawn_subagent_streaming(
+        parent_id,
+        task,
+        cwd,
+        provider,
+        config,
+        registry,
+        board,
+        interrupt,
+        system_prompt,
+        agent_id,
+        None,
+    )
+}
+
+/// Streaming spawn (TUI): when `delta_tx` is Some, provider text deltas are
+/// forwarded as `(agent_id, text)` on that unbounded channel.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_subagent_streaming(
+    parent_id: &str,
+    task: &str,
+    cwd: PathBuf,
+    provider: ProviderConfig,
+    config: Config,
+    registry: Arc<Mutex<Registry>>,
+    board: Arc<Mutex<MessageBoard>>,
+    interrupt: watch::Receiver<bool>,
+    system_prompt: String,
+    agent_id: String,
+    delta_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
+) -> Result<String> {
     let nb = Notebook::open(&agent_id, &notebook_root())?;
     let runner = Arc::new(Runner {
         agent_id: agent_id.clone(),
@@ -989,7 +1507,26 @@ pub fn spawn_subagent(
         ];
         // remove the boot user (run_turn adds its own) — keep system only then run task
         history.pop();
-        match runner.run_turn(&mut history, task, None).await {
+        // Streaming: bounded per-turn channel -> forwarder -> (agent_id,text).
+        let (turn_tx, forwarder) = match &delta_tx {
+            Some(dt) => {
+                let (tx, mut rx) = mpsc::channel::<String>(64);
+                let dt = dt.clone();
+                let aid = pid.clone();
+                let handle = tokio::spawn(async move {
+                    while let Some(text) = rx.recv().await {
+                        let _ = dt.send((aid.clone(), text));
+                    }
+                });
+                (Some(tx), Some(handle))
+            }
+            None => (None, None),
+        };
+        let run_result = runner.run_turn(&mut history, task, turn_tx).await;
+        if let Some(h) = forwarder {
+            let _ = h.await;
+        }
+        match run_result {
             Ok(out) => {
                 let is_monitor = {
                     let reg = registry.lock().await;
@@ -1025,6 +1562,68 @@ pub fn spawn_subagent(
                         .await;
                     }
                 } else {
+                    // 11a: merge worktree branch back BEFORE group completion
+                    // accounting, so conflicts surface while peers still run.
+                    let (wt_path, parent_cwd_of_peer) = {
+                        let reg = registry.lock().await;
+                        let wt = reg
+                            .agents
+                            .get(&pid)
+                            .and_then(|a| a.worktree.clone())
+                            .map(PathBuf::from);
+                        let pcwd = reg
+                            .agents
+                            .get(&pid)
+                            .and_then(|a| a.parent.clone())
+                            .and_then(|par| reg.agents.get(&par).map(|a| a.cwd.clone()))
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| runner.cwd.clone());
+                        (wt, pcwd)
+                    };
+                    if let Some(wt) = wt_path {
+                        let pid2 = pid.clone();
+                        let merge_res = tokio::task::spawn_blocking(move || {
+                            merge_agent_worktree(&parent_cwd_of_peer, &pid2, &wt)
+                        })
+                        .await;
+                        match merge_res {
+                            Ok(Ok(msg)) => {
+                                let mut nb = runner.notebook.lock().await;
+                                nb.append_note(
+                                    "worktree_merge",
+                                    None,
+                                    &format!("merge {pid} worktree"),
+                                    &msg,
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                let mut nb = runner.notebook.lock().await;
+                                nb.append_note(
+                                    "worktree_merge",
+                                    None,
+                                    &format!("merge {pid} worktree CONFLICT"),
+                                    &format!("{e:#}"),
+                                );
+                                drop(nb);
+                                let reg = registry.lock().await;
+                                let recipient = reg.monitor_of(&pid).or_else(|| {
+                                    reg.agents.get(&pid).and_then(|a| a.parent.clone())
+                                });
+                                if let Some(rec) = recipient {
+                                    let mut b = board.lock().await;
+                                    let _ = b.send(
+                                        &pid,
+                                        &rec,
+                                        &format!("merge conflict for {pid}: {e:#}"),
+                                        &reg,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[subagent {pid}] merge task failed: {e}");
+                            }
+                        }
+                    }
                     let mut reg = registry.lock().await;
                     let still_running = reg
                         .agents
@@ -1034,27 +1633,17 @@ pub fn spawn_subagent(
                     if still_running {
                         let _ = reg.complete_agent(&pid);
                     }
-                    // Group completion: all peers done -> group COMPLETED + wake monitor runner.
+                    // Group state via central recompute (11b).
                     let gid = reg.agents.get(&pid).and_then(|a| a.job_group.clone());
                     let mut monitor_to_wake: Option<String> = None;
                     if let Some(gid) = gid {
-                        let all_done = reg
-                            .groups
-                            .get(&gid)
-                            .map(|g| {
-                                g.peers.iter().all(|p| {
-                                    reg.agents
-                                        .get(p)
-                                        .map(|a| a.status == AgentStatus::Completed)
-                                        .unwrap_or(true)
-                                })
-                            })
-                            .unwrap_or(false);
-                        if all_done {
+                        let before = reg.groups.get(&gid).map(|g| g.state);
+                        recompute_group_state(&mut reg, &gid);
+                        let after = reg.groups.get(&gid).map(|g| g.state);
+                        if after == Some(JobGroupState::Completed)
+                            && before != Some(JobGroupState::Completed)
+                        {
                             monitor_to_wake = reg.groups.get(&gid).and_then(|g| g.monitor.clone());
-                            if let Some(g) = reg.groups.get_mut(&gid) {
-                                g.state = JobGroupState::Completed;
-                            }
                             let _ = reg.save();
                             if let Some(mid) = &monitor_to_wake {
                                 let mut board = board.lock().await;
@@ -1081,37 +1670,23 @@ pub fn spawn_subagent(
             }
             Err(e) => {
                 let mut reg = registry.lock().await;
+                let is_monitor = reg.agents.get(&pid).map(|a| a.is_monitor).unwrap_or(false);
                 if let Some(a) = reg.agents.get_mut(&pid) {
-                    // Preserve PAUSED/ARCHIVED control states, not failures.
-                    if !matches!(a.status, AgentStatus::Paused | AgentStatus::Archived) {
+                    if is_monitor {
+                        // 11e: a failed Monitor run sleeps again (preserve
+                        // Paused/Stopped/Archived user states).
+                        if a.status == AgentStatus::Running {
+                            a.status = AgentStatus::SleepingMonitor;
+                        }
+                    } else if !matches!(a.status, AgentStatus::Paused | AgentStatus::Archived) {
+                        // Preserve PAUSED/ARCHIVED control states, not failures.
                         a.status = AgentStatus::Stopped;
                     }
                 }
-                // If every peer is terminal and at least one failed -> group STOPPED.
+                // Peer group state via central recompute (11b/11e).
                 let gid = reg.agents.get(&pid).and_then(|a| a.job_group.clone());
                 if let Some(gid) = gid {
-                    let (all_terminal, any_stopped) = reg
-                        .groups
-                        .get(&gid)
-                        .map(|g| {
-                            let mut term = true;
-                            let mut stopped = false;
-                            for p in &g.peers {
-                                match reg.agents.get(p).map(|a| a.status) {
-                                    Some(AgentStatus::Completed) => {}
-                                    Some(AgentStatus::Archived) => {}
-                                    Some(AgentStatus::Stopped) => stopped = true,
-                                    _ => term = false,
-                                }
-                            }
-                            (term, stopped)
-                        })
-                        .unwrap_or((false, false));
-                    if all_terminal && any_stopped {
-                        if let Some(g) = reg.groups.get_mut(&gid) {
-                            g.state = JobGroupState::Stopped;
-                        }
-                    }
+                    recompute_group_state(&mut reg, &gid);
                 }
                 let _ = reg.save();
                 eprintln!("[subagent {pid}] stopped: {e:#}");
@@ -1236,6 +1811,72 @@ mod tests {
         assert_eq!(g.state, JobGroupState::Running);
         // levels: peers one below main
         assert_eq!(reg.agents.get(&peers[0]).unwrap().level, 1);
+    }
+    #[test]
+    fn group_transition_validation() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (gid, _m, _p) = reg
+            .create_job_group(&main, "t", &["a".into()], &[], false, &cwd)
+            .unwrap();
+        // RUNNING -> RUNNING invalid; RUNNING -> COMPLETED ok; then stuck.
+        assert!(reg.set_group_state(&gid, JobGroupState::Running).is_err());
+        assert!(reg.set_group_state(&gid, JobGroupState::Completed).is_ok());
+        assert!(reg.set_group_state(&gid, JobGroupState::Running).is_err());
+        assert!(reg.set_group_state(&gid, JobGroupState::Stopped).is_err());
+        // ARCHIVED from any.
+        assert!(reg.set_group_state(&gid, JobGroupState::Archived).is_ok());
+        // recompute keeps ARCHIVED sticky.
+        recompute_group_state(&mut reg, &gid);
+        assert_eq!(reg.groups.get(&gid).unwrap().state, JobGroupState::Archived);
+        // RUNNING only from STOPPED.
+        let (gid2, _m2, _p2) = reg
+            .create_job_group(&main, "t2", &["a".into()], &[], false, &cwd)
+            .unwrap();
+        assert!(reg.set_group_state(&gid2, JobGroupState::Stopped).is_ok());
+        assert!(reg.set_group_state(&gid2, JobGroupState::Running).is_ok());
+    }
+    #[test]
+    fn worktree_branch_arg_builder() {
+        let dest = PathBuf::from("/tmp/wt/agent-7");
+        let create = worktree_add_args("agent-7", &dest, true);
+        assert_eq!(
+            create,
+            vec![
+                "worktree",
+                "add",
+                "-b",
+                "wt/agent-7",
+                "/tmp/wt/agent-7",
+                "HEAD"
+            ]
+        );
+        let reuse = worktree_add_args("agent-7", &dest, false);
+        assert_eq!(
+            reuse,
+            vec!["worktree", "add", "/tmp/wt/agent-7", "wt/agent-7"]
+        );
+    }
+    #[test]
+    fn reconcile_zombies_pauses_running_peers() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (_g, _m, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let n = reconcile_zombies(&mut reg);
+        assert_eq!(n, 2);
+        assert_eq!(
+            reg.agents.get(&peers[0]).unwrap().status,
+            AgentStatus::Paused
+        );
+        assert!(reg.agents.get(&peers[0]).unwrap().paused_mid_run);
+        // L0 main untouched
+        assert_eq!(reg.agents.get(&main).unwrap().status, AgentStatus::Running);
     }
     #[test]
     fn wake_note_paused_vs_after_parent() {

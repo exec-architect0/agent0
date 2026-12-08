@@ -46,6 +46,36 @@ pub struct Notebook {
 
 const PREVIEW_MAX: usize = 2000;
 
+/// Max exec_id in raw_log.jsonl; corrupt lines salvage `"exec_id": <digits>`
+/// by substring search (G4 — a truncated final line must not reset ids).
+pub fn scan_raw_max(path: &Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut max = 0u64;
+    for line in text.lines() {
+        if let Ok(e) = serde_json::from_str::<RawEntry>(line) {
+            max = max.max(e.exec_id);
+            continue;
+        }
+        if let Some(pos) = line.find("\"exec_id\"") {
+            let rest = &line[pos + "\"exec_id\"".len()..];
+            let digits: String = rest
+                .trim_start()
+                .trim_start_matches(':')
+                .trim_start()
+                .trim_start_matches('"')
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                max = max.max(n);
+            }
+        }
+    }
+    max
+}
+
 impl Notebook {
     pub fn open(agent_id: &str, base_dir: &Path) -> Result<Self> {
         let dir = base_dir.join(agent_id);
@@ -71,20 +101,12 @@ impl Notebook {
         } else {
             (Vec::new(), 1)
         };
-        // Never reuse exec_ids that exist in the preserved raw log (e.g. after
-        // notebook.json corruption recovery reset cells to empty).
-        let next_exec_id = {
-            let mut next = next_exec_id;
-            let raw_path = dir.join("raw_log.jsonl");
-            if let Ok(text) = std::fs::read_to_string(&raw_path) {
-                for line in text.lines() {
-                    if let Ok(e) = serde_json::from_str::<RawEntry>(line) {
-                        next = next.max(e.exec_id + 1);
-                    }
-                }
-            }
-            next
-        };
+        // G4: never reuse exec_ids — max(stored, max cell exec+1, raw_max+1)
+        // where raw_max salvages `"exec_id":` digits from corrupt raw lines.
+        let cell_max = cells.iter().map(|c| c.exec_id).max().unwrap_or(0);
+        let next_exec_id = next_exec_id
+            .max(cell_max.saturating_add(1).max(1))
+            .max(scan_raw_max(&dir.join("raw_log.jsonl")).saturating_add(1));
         // raw log file must exist (append-only)
         let raw_path = dir.join("raw_log.jsonl");
         if !raw_path.exists() {
@@ -110,10 +132,15 @@ impl Notebook {
         let cells: Vec<Cell> =
             serde_json::from_value(v.get("cells").cloned().unwrap_or(serde_json::json!([])))
                 .ok()?;
-        let next = v
+        let stored_next = v
             .get("next_exec_id")
             .and_then(|x| x.as_u64())
             .unwrap_or(cells.len() as u64 + 1);
+        // G4: same max logic as open(), including raw-log salvage scan.
+        let cell_max = cells.iter().map(|c| c.exec_id).max().unwrap_or(0);
+        let next = stored_next
+            .max(cell_max.saturating_add(1).max(1))
+            .max(scan_raw_max(&dir.join("raw_log.jsonl")).saturating_add(1));
         Some(Self {
             agent_id: agent_id.to_string(),
             cells,
@@ -147,6 +174,14 @@ impl Notebook {
     pub fn reserve(&mut self) -> u64 {
         let id = self.next_exec_id;
         self.next_exec_id += 1;
+        // G4: persist the bump immediately — a crash between reserve and
+        // record must not let a reopened notebook reissue this exec_id.
+        if let Err(e) = self.save() {
+            eprintln!(
+                "[notebook] WARNING: reserve persist failed for {}: {e:#}",
+                self.agent_id
+            );
+        }
         id
     }
 
@@ -219,6 +254,12 @@ impl Notebook {
                     if let Err(e) = writeln!(f, "{line}") {
                         eprintln!(
                             "[notebook] WARNING: raw log append failed (exec {}): {e}",
+                            entry.exec_id
+                        );
+                    } else if let Err(e) = f.sync_data() {
+                        // G9: fsync so the immutable log survives a crash.
+                        eprintln!(
+                            "[notebook] WARNING: raw log fsync failed (exec {}): {e}",
                             entry.exec_id
                         );
                     }
@@ -378,37 +419,202 @@ impl Notebook {
         Ok(out)
     }
 
+    /// Path a cell refers to (for stale detection): read_file summary may be
+    /// `path#L<start>-L<end>`; grep summary is `grep <pat> @ <path>`.
+    fn cell_path(c: &Cell) -> Option<String> {
+        match c.tool.as_str() {
+            "read_file" | "write_file" | "edit_file" => {
+                let p = c.command_summary.split("#L").next().unwrap_or("").trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            }
+            "grep" => {
+                let rest = c.command_summary.strip_prefix("grep ")?;
+                let p = rest.rsplit(" @ ").next().unwrap_or("").trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn output_fingerprint(output: &str) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in output.bytes().take(512) {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{}:{hash:x}", output.len())
+    }
+
+    /// For each cell: exec_id of the first LATER write/edit of the same path
+    /// (G6 stale detection — earlier read/grep output is superseded).
+    fn superseded_by(&self) -> Vec<Option<u64>> {
+        let mut out = Vec::with_capacity(self.cells.len());
+        for (i, c) in self.cells.iter().enumerate() {
+            let sup = if matches!(c.tool.as_str(), "read_file" | "grep") {
+                let path = Self::cell_path(c);
+                path.as_ref().and_then(|p| {
+                    self.cells[i + 1..]
+                        .iter()
+                        .find(|later| {
+                            matches!(later.tool.as_str(), "write_file" | "edit_file")
+                                && Self::cell_path(later).as_ref() == Some(p)
+                        })
+                        .map(|later| later.exec_id)
+                })
+            } else {
+                None
+            };
+            out.push(sup);
+        }
+        out
+    }
+
+    fn render_cell_full(c: &Cell, is_dup_scan: bool, superseded_by: Option<u64>) -> String {
+        let reason = c.reason.as_deref().unwrap_or("");
+        if let Some(n) = superseded_by {
+            return format!(
+                "[exec {}] {} cmd={} reason={:?}\n  [superseded by exec {n} write; see raw_log]",
+                c.exec_id, c.tool, c.command_summary, reason
+            );
+        }
+        if is_dup_scan {
+            format!("[exec {}] {} cmd={} reason={:?} — duplicate scan output elided (see read_raw_log exec {}); {} footnotes={}", c.exec_id, c.tool, c.command_summary, reason, c.exec_id, c.output_preview.chars().take(80).collect::<String>(), c.footnotes.len())
+        } else {
+            let foot = if c.footnotes.is_empty() {
+                String::new()
+            } else {
+                format!(" footnotes={:?}", c.footnotes)
+            };
+            format!(
+                "[exec {}] {} cmd={} reason={:?}\n  {}\n{}",
+                c.exec_id,
+                c.tool,
+                c.command_summary,
+                reason,
+                truncate(&c.output_preview, 600),
+                foot
+            )
+        }
+    }
+
+    fn render_cell_summary(c: &Cell) -> String {
+        let reason = c.reason.as_deref().unwrap_or("");
+        let snippet: String = c
+            .output_preview
+            .chars()
+            .take(120)
+            .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+            .collect();
+        let line = format!(
+            "[exec {}] {} cmd={} reason={:?} — {}",
+            c.exec_id, c.tool, c.command_summary, reason, snippet
+        );
+        line.chars().take(220).collect()
+    }
+
     /// Render cells for model context. Duplicate bulky scan outputs are replaced
     /// with concise change notes (command retained). Raw log stays untouched.
     pub fn compacted_view(&self) -> String {
+        let superseded = self.superseded_by();
         let mut seen: HashSet<String> = HashSet::new();
         let mut lines = Vec::new();
-        for c in &self.cells {
-            let dup_key = format!("{}|{}", c.tool, c.command_summary);
+        for (idx, c) in self.cells.iter().enumerate() {
+            // G6: dup key includes an output fingerprint so a *changed*
+            // output is never elided as a duplicate of the earlier one.
+            let dup_key = format!(
+                "{}|{}|{}",
+                c.tool,
+                c.command_summary,
+                Self::output_fingerprint(&c.output_preview)
+            );
             let is_dup_scan = matches!(c.tool.as_str(), "grep" | "glob" | "shell" | "read_file")
                 && seen.contains(&dup_key);
             seen.insert(dup_key);
-            let reason = c.reason.as_deref().unwrap_or("");
-            if is_dup_scan {
-                lines.push(format!("[exec {}] {} cmd={} reason={:?} — duplicate scan output elided (see read_raw_log exec {}); {} footnotes={}", c.exec_id, c.tool, c.command_summary, reason, c.exec_id, c.output_preview.chars().take(80).collect::<String>(), c.footnotes.len()));
-            } else {
-                let foot = if c.footnotes.is_empty() {
-                    String::new()
-                } else {
-                    format!(" footnotes={:?}", c.footnotes)
-                };
-                lines.push(format!(
-                    "[exec {}] {} cmd={} reason={:?}\n  {}\n{}",
-                    c.exec_id,
-                    c.tool,
-                    c.command_summary,
-                    reason,
-                    truncate(&c.output_preview, 600),
-                    foot
-                ));
-            }
+            lines.push(Self::render_cell_full(c, is_dup_scan, superseded[idx]));
         }
         lines.join("\n")
+    }
+
+    /// Budgeted view (G1): most-recent cells rendered full, older cells as
+    /// one-line summaries (oldest omitted past the budget), total bounded by
+    /// `max_chars` with an elision marker. Prevents the re-compaction loop
+    /// where the boot notebook alone re-triggers the watermark.
+    pub fn compacted_view_budgeted(&self, max_chars: usize) -> String {
+        if max_chars == 0 || self.cells.is_empty() {
+            return String::new();
+        }
+        let superseded = self.superseded_by();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut full: Vec<String> = Vec::with_capacity(self.cells.len());
+        let mut summaries: Vec<String> = Vec::with_capacity(self.cells.len());
+        for (idx, c) in self.cells.iter().enumerate() {
+            let dup_key = format!(
+                "{}|{}|{}",
+                c.tool,
+                c.command_summary,
+                Self::output_fingerprint(&c.output_preview)
+            );
+            let is_dup_scan = matches!(c.tool.as_str(), "grep" | "glob" | "shell" | "read_file")
+                && seen.contains(&dup_key);
+            seen.insert(dup_key);
+            full.push(Self::render_cell_full(c, is_dup_scan, superseded[idx]));
+            summaries.push(Self::render_cell_summary(c));
+        }
+        let joined_full = full.join("\n");
+        if joined_full.chars().count() <= max_chars {
+            return joined_full;
+        }
+        // Reserve room for the elision marker line.
+        let reserve = 220usize.min(max_chars.saturating_sub(1));
+        let mut remaining = max_chars.saturating_sub(reserve);
+        let n = full.len();
+        let mut full_start = n;
+        for i in (0..n).rev() {
+            let cost = full[i].chars().count() + 1;
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            full_start = i;
+        }
+        if full_start == n {
+            // Even the newest cell alone exceeds the budget: hard-truncate.
+            return joined_full.chars().take(max_chars).collect();
+        }
+        let mut summary_start = full_start;
+        for i in (0..full_start).rev() {
+            let cost = summaries[i].chars().count() + 1;
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            summary_start = i;
+        }
+        let omitted = summary_start;
+        let summarized = full_start - summary_start;
+        let mut lines: Vec<String> = Vec::new();
+        if omitted > 0 || summarized > 0 {
+            lines.push(format!(
+                "[… {} older cell(s) omitted; {} shown as one-line summaries above; full detail via read_slice/search/raw_log …]",
+                omitted, summarized
+            ));
+        }
+        lines.extend(summaries[summary_start..full_start].iter().cloned());
+        lines.extend(full[full_start..].iter().cloned());
+        let out = lines.join("\n");
+        if out.chars().count() <= max_chars {
+            out
+        } else {
+            out.chars().take(max_chars).collect()
+        }
     }
 
     pub fn render_slice(cells: &[Cell]) -> String {
@@ -497,10 +703,75 @@ mod tests {
     fn compacted_view_elides_duplicate_scans_keeps_commands() {
         let (mut nb, _d) = tmp_nb("compactdup");
         nb.append_tool("grep", Some("r".into()), "grep foo", "hits1");
-        nb.append_tool("grep", Some("r".into()), "grep foo", "hits1-again-long");
+        nb.append_tool("grep", Some("r".into()), "grep foo", "hits1");
         let view = nb.compacted_view();
         assert!(view.contains("duplicate scan output elided"));
         assert!(view.matches("grep foo").count() >= 2);
+    }
+    #[test]
+    fn budgeted_view_bounds_and_keeps_recent_full() {
+        let (mut nb, _d) = tmp_nb("budgeted");
+        for i in 0..40 {
+            nb.append_tool(
+                "shell",
+                Some("r".into()),
+                &format!("cmd {i}"),
+                &"x".repeat(400),
+            );
+        }
+        let view = nb.compacted_view_budgeted(3_000);
+        assert!(
+            view.chars().count() <= 3_000,
+            "len {}",
+            view.chars().count()
+        );
+        assert!(
+            view.contains("omitted"),
+            "elision marker missing: {view:.200}"
+        );
+        // most recent cell is full (400-char output present)
+        assert!(view.contains(&"x".repeat(400)));
+        assert!(view.contains("exec 40"));
+    }
+    #[test]
+    fn stale_read_superseded_by_later_write() {
+        let (mut nb, _d) = tmp_nb("stale");
+        let read_id = nb.append_tool("read_file", Some("r".into()), "src/a.rs", "old content");
+        let write_id = nb.append_tool("write_file", Some("r".into()), "src/a.rs", "wrote src/a.rs");
+        let view = nb.compacted_view();
+        assert!(view.contains(&format!(
+            "[superseded by exec {write_id} write; see raw_log]"
+        )));
+        // the stale cell's own output is replaced, write cell stays visible
+        assert!(!view.contains("old content"));
+        assert_eq!(read_id + 1, write_id);
+    }
+    #[test]
+    fn exec_id_raw_salvage_after_corruption() {
+        let dir = std::env::temp_dir().join(format!("agent0-nb-salvage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a1")).unwrap();
+        std::fs::write(dir.join("a1/notebook.json"), "{corrupt json!!").unwrap();
+        std::fs::write(
+            dir.join("a1/raw_log.jsonl"),
+            "{\"exec_id\":41,\"raw_unstripped_output\":\"ok\"}\n{\"exec_id\": 99, \"raw_unstripped_output\": \"trunc",
+        )
+        .unwrap();
+        let mut nb = Notebook::open("a1", &dir).unwrap();
+        assert_eq!(nb.reserve(), 100);
+        // load_existing: stored next=1 but raw max=41 -> 42
+        std::fs::write(
+            dir.join("a1/notebook.json"),
+            "{\"agent_id\":\"a1\",\"cells\":[],\"next_exec_id\":1}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a1/raw_log.jsonl"),
+            "{\"exec_id\":41,\"raw_unstripped_output\":\"ok\"}\n",
+        )
+        .unwrap();
+        let nb2 = Notebook::load_existing("a1", &dir).unwrap();
+        assert_eq!(nb2.next_exec_id, 42);
     }
     #[test]
     fn search_and_grep_notebook() {

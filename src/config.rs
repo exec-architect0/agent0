@@ -41,6 +41,10 @@ pub struct Preset {
     pub key_env: &'static str,
     pub default_model: &'static str,
     pub key_hint: &'static str,
+    /// OAuth loopback sign-in: (auth_url_template, token_url). The template
+    /// may contain `{redirect}`, `{state}`, `{challenge}`, `{client_id}`
+    /// placeholders; missing PKCE params are appended by the caller.
+    pub oauth: Option<(&'static str, &'static str)>,
 }
 
 pub fn presets() -> Vec<Preset> {
@@ -53,6 +57,10 @@ pub fn presets() -> Vec<Preset> {
             key_env: "OPENROUTER_API_KEY",
             default_model: "openai/gpt-4o-mini",
             key_hint: "sk-or-…",
+            oauth: Some((
+                "https://openrouter.ai/auth?callback_url={redirect}",
+                "https://openrouter.ai/api/v1/auth/keys",
+            )),
         },
         Preset {
             id: "anthropic",
@@ -62,6 +70,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "ANTHROPIC_API_KEY",
             default_model: "claude-sonnet-4-5",
             key_hint: "sk-ant-…",
+            oauth: None,
         },
         Preset {
             id: "openai",
@@ -71,6 +80,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "OPENAI_API_KEY",
             default_model: "gpt-4o-mini",
             key_hint: "sk-…",
+            oauth: None,
         },
         Preset {
             id: "google",
@@ -80,6 +90,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "GEMINI_API_KEY",
             default_model: "gemini-2.0-flash",
             key_hint: "AIza…",
+            oauth: None,
         },
         Preset {
             id: "deepseek",
@@ -89,6 +100,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "DEEPSEEK_API_KEY",
             default_model: "deepseek-chat",
             key_hint: "sk-…",
+            oauth: None,
         },
         Preset {
             id: "groq",
@@ -98,6 +110,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "GROQ_API_KEY",
             default_model: "llama-3.3-70b-versatile",
             key_hint: "gsk_…",
+            oauth: None,
         },
         Preset {
             id: "xai",
@@ -107,6 +120,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "XAI_API_KEY",
             default_model: "grok-4",
             key_hint: "xai-…",
+            oauth: None,
         },
         Preset {
             id: "mistral",
@@ -116,6 +130,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "MISTRAL_API_KEY",
             default_model: "mistral-large-latest",
             key_hint: "…",
+            oauth: None,
         },
         Preset {
             id: "together",
@@ -125,6 +140,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "TOGETHER_API_KEY",
             default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
             key_hint: "…",
+            oauth: None,
         },
         Preset {
             id: "ollama",
@@ -134,6 +150,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "OLLAMA_API_KEY",
             default_model: "llama3.1",
             key_hint: "(none needed)",
+            oauth: None,
         },
         Preset {
             id: "vllm",
@@ -143,6 +160,7 @@ pub fn presets() -> Vec<Preset> {
             key_env: "VLLM_API_KEY",
             default_model: "meta-llama/Llama-3.1-8B-Instruct",
             key_hint: "(none needed)",
+            oauth: None,
         },
         Preset {
             id: "lmstudio",
@@ -152,13 +170,22 @@ pub fn presets() -> Vec<Preset> {
             key_env: "LMSTUDIO_API_KEY",
             default_model: "local-model",
             key_hint: "(none needed)",
+            oauth: None,
         },
     ]
 }
 
-pub fn preset_by_id(id: &str) -> Option<Preset> {
+pub fn canonical_preset_id(id: &str) -> String {
     // Accept the ubiquitous `gemini` alias for the google preset.
-    let wanted = if id == "gemini" { "google" } else { id };
+    if id == "gemini" {
+        "google".to_string()
+    } else {
+        id.to_string()
+    }
+}
+
+pub fn preset_by_id(id: &str) -> Option<Preset> {
+    let wanted = canonical_preset_id(id);
     presets().into_iter().find(|p| p.id == wanted)
 }
 
@@ -200,11 +227,23 @@ pub struct McpServerConfig {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub oauth: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_client_id")]
+    pub client_id: String,
+    #[serde(default)]
+    pub scope: String,
 }
 fn default_transport() -> String {
     "stdio".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_client_id() -> String {
+    "agent0".to_string()
 }
 impl Default for McpServerConfig {
     fn default() -> Self {
@@ -217,8 +256,37 @@ impl Default for McpServerConfig {
             env: HashMap::new(),
             oauth: false,
             enabled: true,
+            headers: HashMap::new(),
+            client_id: default_client_id(),
+            scope: String::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PermissionsConfig {
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    #[serde(default)]
+    pub confirm_tools: Vec<String>,
+    #[serde(default)]
+    pub shell_deny: Vec<String>,
+    #[serde(default)]
+    pub allow_write_outside_workspace: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Profile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub watermark: Option<f64>,
+    #[serde(default)]
+    pub system_append: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +308,12 @@ pub struct Config {
     /// Seconds without activity before Monitor watchdog wakes lead.
     #[serde(default = "default_stall_secs")]
     pub stall_watchdog_secs: u64,
+    #[serde(default)]
+    pub permissions: PermissionsConfig,
+    #[serde(default)]
+    pub profiles: HashMap<String, Profile>,
+    #[serde(default)]
+    pub model_context_limits: HashMap<String, usize>,
 }
 fn default_watermark() -> f64 {
     0.78
@@ -261,7 +335,18 @@ impl Default for Config {
             context_limit_tokens: default_context_limit(),
             mcp_servers: vec![],
             stall_watchdog_secs: default_stall_secs(),
+            permissions: PermissionsConfig::default(),
+            profiles: HashMap::new(),
+            model_context_limits: HashMap::new(),
         }
+    }
+}
+
+pub fn clamp_watermark(v: f64) -> f64 {
+    if v.is_nan() {
+        default_watermark()
+    } else {
+        v.clamp(0.50, 0.95)
     }
 }
 
@@ -287,10 +372,41 @@ pub fn state_dir() -> PathBuf {
 impl Config {
     pub fn load() -> Config {
         let p = config_path();
-        match std::fs::read_to_string(&p) {
+        let mut cfg = match std::fs::read_to_string(&p) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
             Err(_) => Config::default(),
+        };
+        cfg.watermark = clamp_watermark(cfg.watermark);
+        cfg
+    }
+
+    pub fn apply_profile(&mut self, name: &str) -> std::result::Result<(), anyhow::Error> {
+        let profile = self
+            .profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown profile '{name}'"))?;
+        let provider = self
+            .providers
+            .iter()
+            .find(|p| p.id == profile.provider || p.id == canonical_preset_id(&profile.provider))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "profile '{name}' provider '{}' is not configured",
+                    profile.provider
+                )
+            })?;
+        self.active_provider = provider.id.clone();
+        if !profile.model.is_empty() {
+            self.active_model = profile.model.clone();
+        } else {
+            self.active_model = provider.model.clone();
         }
+        if let Some(w) = profile.watermark {
+            self.watermark = clamp_watermark(w);
+        }
+        Ok(())
     }
     pub fn save(&self) -> Result<()> {
         let p = config_path();
@@ -303,7 +419,9 @@ impl Config {
             }
         }
         let tmp = p.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let body = serde_json::to_string_pretty(self)?;
+        let mut clamped = self.clone();
+        clamped.watermark = clamp_watermark(clamped.watermark);
+        let body = serde_json::to_string_pretty(&clamped)?;
         std::fs::write(&tmp, &body).with_context(|| format!("write {}", tmp.display()))?;
         #[cfg(unix)]
         {
@@ -402,6 +520,21 @@ pub fn parse_models_body(body: &serde_json::Value) -> Vec<String> {
     out
 }
 
+fn apply_discovery_headers(
+    mut req: reqwest::RequestBuilder,
+    prov: &ProviderConfig,
+) -> reqwest::RequestBuilder {
+    for (k, v) in &prov.headers {
+        req = req.header(k, v);
+    }
+    if prov.id == "openrouter" {
+        req = req
+            .header("HTTP-Referer", "https://github.com/exec-architect0/agent0")
+            .header("X-Title", "agent0");
+    }
+    req
+}
+
 pub async fn discover_models(prov: &ProviderConfig) -> Result<Vec<String>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -427,14 +560,10 @@ pub async fn discover_models(prov: &ProviderConfig) -> Result<Vec<String>> {
             if !prov.api_key.is_empty() {
                 r = r.bearer_auth(&prov.api_key);
             }
-            if prov.id == "openrouter" {
-                r = r
-                    .header("HTTP-Referer", "https://github.com/exec-architect0/agent0")
-                    .header("X-Title", "agent0");
-            }
             (u, r)
         }
     };
+    let req = apply_discovery_headers(req, prov);
     let resp = req.send().await.with_context(|| format!("GET {url}"))?;
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
@@ -532,5 +661,51 @@ mod tests {
         c.upsert_provider(p);
         assert_eq!(c.active_provider, "deepseek");
         assert_eq!(c.active().unwrap().model, "deepseek-chat");
+    }
+    #[test]
+    fn mcp_enabled_defaults_true_and_client_id() {
+        let v: McpServerConfig = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
+        assert!(v.enabled);
+        assert_eq!(v.client_id, "agent0");
+        assert!(v.headers.is_empty());
+        let v2: McpServerConfig = serde_json::from_str(r#"{"name":"x","enabled":false}"#).unwrap();
+        assert!(!v2.enabled);
+    }
+    #[test]
+    fn canonical_and_profile_apply() {
+        assert_eq!(canonical_preset_id("gemini"), "google");
+        assert_eq!(canonical_preset_id("openai"), "openai");
+        let mut c = Config::default();
+        let p = preset_by_id("deepseek").unwrap().to_provider(
+            "sk-t".into(),
+            String::new(),
+            String::new(),
+        );
+        c.upsert_provider(p);
+        c.profiles.insert(
+            "home".into(),
+            Profile {
+                name: "home".into(),
+                provider: "deepseek".into(),
+                model: "deepseek-reasoner".into(),
+                watermark: Some(1.5),
+                system_append: String::new(),
+            },
+        );
+        c.apply_profile("home").unwrap();
+        assert_eq!(c.active_provider, "deepseek");
+        assert_eq!(c.active_model, "deepseek-reasoner");
+        assert_eq!(c.watermark, 0.95);
+        assert!(c.apply_profile("nope").is_err());
+        c.profiles.insert(
+            "bad".into(),
+            Profile {
+                provider: "missing".into(),
+                ..Default::default()
+            },
+        );
+        assert!(c.apply_profile("bad").is_err());
+        assert_eq!(clamp_watermark(0.1), 0.50);
+        assert_eq!(clamp_watermark(f64::NAN), default_watermark());
     }
 }
