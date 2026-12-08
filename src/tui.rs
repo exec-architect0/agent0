@@ -2447,9 +2447,14 @@ Press any key / click to close.";
                 }
             }
             ModalStage::Models => {
+                let effective_base = if self.modal.base_url.trim().is_empty() {
+                    self.modal.preset().base_url.to_string()
+                } else {
+                    self.modal.base_url.trim().trim_end_matches('/').to_string()
+                };
                 lines.push(Line::from(format!(
                     "Models from {} — ↑↓ + Enter to activate:",
-                    self.modal.preset().base_url
+                    effective_base
                 )));
                 lines.push(Line::from(""));
                 let start = self.modal.discovered_idx.saturating_sub(6);
