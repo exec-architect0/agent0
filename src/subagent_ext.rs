@@ -512,6 +512,7 @@ async fn run_sdk(runner: &Runner, prompt: &str) -> Result<String, String> {
     .await?;
 
     // Read until the id=2 result, skipping notifications.
+    #[allow(unused_mut)]
     let mut result_value: Option<Value>;
     loop {
         let mut line = String::new();
@@ -625,6 +626,7 @@ async fn run_acp(runner: &Runner, prompt: &str) -> Result<String, String> {
 
     // Collect agent_message_chunk texts until the id=3 result.
     let mut collected = String::new();
+    #[allow(unused_mut)]
     let mut result_value: Option<Value>;
     loop {
         let mut line = String::new();

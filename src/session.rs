@@ -490,7 +490,7 @@ impl SessionLog {
     }
 
     /// Publish all in-memory events as `session.v4.jsonl` via a temp file
-    /// + hard-link rename, but only if that file does not already exist;
+    /// and hard-link rename, but only if that file does not already exist;
     /// an existing committed generation is returned untouched (never overwritten).
     pub fn publish_successor(&self) -> Result<PathBuf> {
         std::fs::create_dir_all(&self.dir)?;
