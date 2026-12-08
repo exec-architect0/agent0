@@ -888,6 +888,23 @@ pub struct RunOutcome {
 }
 
 impl Runner {
+    /// Mirror one event into the durable session log (dsh session seam).
+    /// Open-append per event: correct seq continuity across instances
+    /// without changing Runner's shape; failures warn, never fail the turn.
+    fn mirror(&self, event: crate::session::SessionEvent) {
+        match crate::session::SessionLog::open(&self.agent_id, &notebook_root()) {
+            Ok(mut log) => {
+                log.append(event);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[session] WARNING: mirror open failed for {}: {e:#}",
+                    self.agent_id
+                )
+            }
+        }
+    }
+
     pub fn estimate_usage(&self, history: &[ChatMessage]) -> usize {
         history.iter().map(|m| m.estimate_tokens() + 4).sum()
     }
@@ -930,6 +947,10 @@ impl Runner {
             }
         }
         history.push(ChatMessage::user(user_input));
+        self.mirror(crate::session::SessionEvent::TurnStart);
+        self.mirror(crate::session::SessionEvent::UserMessage {
+            text: user_input.to_string(),
+        });
         // notebook note for the turn itself (causal trace)
         {
             let mut nb = self.notebook.lock().await;
@@ -1026,10 +1047,25 @@ impl Runner {
             let tools = crate::tools::tool_definitions();
             let reply = tokio::select! {
                 _ = wait_interrupt(self.interrupt.clone()) => {
+                    self.mirror(crate::session::SessionEvent::TurnEnd {
+                        reason: "interrupted".to_string(),
+                    });
                     return Err(anyhow!("interrupted by user"));
                 }
                 r = complete(&self.provider, history, &tools, tx.clone()) => {
-                    r.context("provider call")?
+                    match r {
+                        Ok(reply) => reply,
+                        Err(e) => {
+                            self.mirror(crate::session::SessionEvent::AssistantAttempt {
+                                text: String::new(),
+                                error: format!("{e:#}"),
+                            });
+                            self.mirror(crate::session::SessionEvent::TurnEnd {
+                                reason: "error".to_string(),
+                            });
+                            return Err(e).context("provider call");
+                        }
+                    }
                 }
             };
 
@@ -1039,6 +1075,11 @@ impl Runner {
             if let Some(u) = reply.usage_tokens {
                 last_provider_usage = u;
             }
+            self.mirror(crate::session::SessionEvent::AssistantMessage {
+                text: reply.text.clone(),
+                tool_calls: reply.tool_calls.clone(),
+                stream: None,
+            });
             let mut assistant_msg = ChatMessage::assistant(&reply.text);
             assistant_msg.tool_calls = reply.tool_calls.clone();
             history.push(assistant_msg);
@@ -1054,9 +1095,15 @@ impl Runner {
                 };
                 if !delivered.is_empty() && !delivered_this_step {
                     delivered_this_step = true;
+                    self.mirror(crate::session::SessionEvent::UserMessage {
+                        text: format!("[board] {delivered}"),
+                    });
                     history.push(ChatMessage::user(&format!("[board] {delivered}")));
                     continue;
                 }
+                self.mirror(crate::session::SessionEvent::TurnEnd {
+                    reason: "completed".to_string(),
+                });
                 let usage_now = self.estimate_usage(history).max(last_provider_usage);
                 return Ok(RunOutcome {
                     text: reply.text,
@@ -1084,6 +1131,11 @@ impl Runner {
                         }
                     }
                 }
+                self.mirror(crate::session::SessionEvent::ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                });
                 let outcome = crate::tools::dispatch(self, call).await;
                 let mut tool_text = outcome.text.clone();
                 // Run-then-deliver: queued board messages ride the next tool result.
@@ -1111,6 +1163,10 @@ impl Runner {
                 if outcome.compaction_requested {
                     batch_compacted = true;
                 }
+                self.mirror(crate::session::SessionEvent::ToolResult {
+                    id: call.id.clone(),
+                    output: tool_text.clone(),
+                });
                 history.push(ChatMessage::tool_result(&call.id, &tool_text));
                 // Touch activity for watchdog, then run the stall watchdog.
                 // Lock order is ALWAYS registry -> board (audit deadlock fix).
@@ -1225,6 +1281,14 @@ impl Runner {
             Some(text) => crate::compaction::apply_llm_sections(fallback, &text),
             None => fallback,
         };
+        self.mirror(crate::session::SessionEvent::LogOnly {
+            kind: "compaction/summary".to_string(),
+            payload: serde_json::json!({
+                "text": crate::config::truncate(&handoff.render(), 8000),
+                "produced_by": handoff.produced_by,
+            }),
+            ignorable: false,
+        });
         let messages = {
             let nb = self.notebook.lock().await;
             boot_messages(&self.system_prompt, &nb, &handoff, &snapshot)
