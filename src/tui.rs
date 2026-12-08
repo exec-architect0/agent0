@@ -3326,8 +3326,9 @@ mod tests {
             .iter()
             .map(|id| layout.iter().find(|n| n.id == *id).unwrap().x)
             .collect();
-        let (min_x, max_x) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
-        assert!(gnode.x >= min_x && gnode.x <= max_x);
+        let (min_x, _max_x) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
+        // Group node sits left of the leftmost member (no same-row overlap).
+        assert!(gnode.x < min_x && gnode.x >= min_x - 48);
         assert_eq!(layout.first().unwrap().id, main);
     }
 }
