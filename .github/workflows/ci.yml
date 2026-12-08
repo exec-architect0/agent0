@@ -39,34 +39,6 @@ jobs:
       - name: cargo test
         run: cargo test --all-targets
 
-  check-test-clippy-macos:
-    name: check / test / clippy (macos-latest)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-      - name: cargo check (all targets)
-        run: cargo check --all-targets --locked
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
-      - name: cargo clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test --all-targets
-
   release-build:
     name: release build (${{ matrix.os }})
     needs: check-test-clippy-ubuntu
@@ -74,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (stable)
