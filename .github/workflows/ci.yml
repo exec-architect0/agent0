@@ -11,13 +11,37 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-test-clippy:
-    name: check / test / clippy (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  check-test-clippy-ubuntu:
+    name: check / test / clippy (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: cargo check (all targets)
+        run: cargo check --all-targets --locked
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --all-targets
+
+  check-test-clippy-macos:
+    name: check / test / clippy (macos-latest)
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust (stable)
@@ -45,7 +69,7 @@ jobs:
 
   release-build:
     name: release build (${{ matrix.os }})
-    needs: check-test-clippy
+    needs: check-test-clippy-ubuntu
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
