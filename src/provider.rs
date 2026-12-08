@@ -112,6 +112,59 @@ fn apply_extra_headers(
     req
 }
 
+/// Apply reasoning/thinking controls to an outbound request body.
+///
+/// Protocol inferred from body shape: `contents` => Gemini (uses
+/// `generationConfig`, intentionally untouched), `max_tokens` => Anthropic
+/// extended thinking, otherwise OpenAI-compatible `reasoning_effort`.
+/// `reasoning: Some(false)` explicitly disables.
+pub fn apply_reasoning_controls(body: &mut Value, effort: Option<&str>, reasoning: Option<bool>) {
+    if !body.is_object() {
+        return;
+    }
+    let enabled = reasoning.unwrap_or(effort.is_some());
+    let level = effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("medium")
+        .to_ascii_lowercase();
+
+    if body.get("contents").is_some() {
+        return;
+    }
+    if body.get("max_tokens").is_some() {
+        if !enabled {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("thinking");
+            }
+            return;
+        }
+        let budget = match level.as_str() {
+            "low" | "minimal" => 1024,
+            "high" => 8192,
+            "xhigh" | "max" | "ultra" => 16_384,
+            _ => 4096,
+        };
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "thinking".to_string(),
+                json!({"type":"enabled","budget_tokens":budget}),
+            );
+            let needed = budget + 1024;
+            let current = obj.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+            if current < needed {
+                obj.insert("max_tokens".to_string(), json!(needed));
+            }
+        }
+    } else if body.get("messages").is_some() {
+        if enabled {
+            body["reasoning_effort"] = json!(level);
+        } else if let Some(obj) = body.as_object_mut() {
+            obj.remove("reasoning_effort");
+        }
+    }
+}
+
 /// Unified completion. If `tx` is Some, providers stream text deltas
 /// (OpenAI-compatible SSE, Anthropic SSE, Gemini `alt=sse`).
 pub async fn complete(
@@ -967,5 +1020,25 @@ mod tests {
         assert_eq!(r.tool_calls.len(), 1);
         assert_eq!(r.tool_calls[0].arguments["command"], "ls");
         assert_eq!(r.tool_calls[0].arguments["reason"], "check");
+    }
+    #[test]
+    fn reasoning_controls_openai_and_anthropic() {
+        let mut openai = json!({"model":"gpt-4o","messages":[]});
+        apply_reasoning_controls(&mut openai, Some("high"), None);
+        assert_eq!(openai["reasoning_effort"], "high");
+        apply_reasoning_controls(&mut openai, None, Some(false));
+        assert!(openai.get("reasoning_effort").is_none());
+
+        let mut anthropic = json!({"model":"claude-sonnet-4-5","max_tokens":16384,"messages":[]});
+        apply_reasoning_controls(&mut anthropic, Some("low"), Some(true));
+        assert_eq!(anthropic["thinking"]["type"], "enabled");
+        assert_eq!(anthropic["thinking"]["budget_tokens"], 1024);
+        assert_eq!(anthropic["max_tokens"], 16384);
+        apply_reasoning_controls(&mut anthropic, None, Some(false));
+        assert!(anthropic.get("thinking").is_none());
+
+        let mut small = json!({"max_tokens":100,"messages":[]});
+        apply_reasoning_controls(&mut small, Some("high"), None);
+        assert_eq!(small["max_tokens"], 9216);
     }
 }

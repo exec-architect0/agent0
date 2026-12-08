@@ -1,17 +1,21 @@
-//! Interactive TUI (ratatui + crossterm, mouse capture):
-//! - Multi-chat sidebar (collapsible) + tab bar: +New Chat, pinning,
-//!   running spinner, unread dot.
-//! - /compact (+ Alt+C) manual compaction; soft-watermark auto-compaction in runner.
-//! - Dead-simple Provider Setup Modal: pick preset, paste key, (optional
-//!   base URL/model override), auto-discover models, pick, done. No file editing.
-//! - Agent Graph (`G`): full-screen topology, mouse drag pan + HJKL/arrows,
-//!   click node -> live inspector (status/task/streaming notebook tail)
-//!   with Pause/Stop/Wake/Archive buttons + keybinds.
+//! Interactive TUI (ratatui + crossterm, mouse capture).
+//!
+//! "Quiet Ember" design language: whitespace before borders, one ember accent
+//! for active/interactive things, status colors only for status, content that
+//! wraps, and status/keys in one place. Chat line layout:
+//! tabs (1) / main (min 0) / input (2) / status (1).
+//!
+//! Features: multi-chat sidebar (collapsible, pinned/recents, inline rename,
+//! context menu), `/` autocomplete, Ctrl+P command palette, searchable model
+//! picker with pricing, per-chat interrupt channels, `/compact` (+ Alt+C),
+//! dead-simple provider setup modal (paste key, discover, pick), and a
+//! per-chat agent graph with a node popup (log / notebook / actions).
 
-use crate::agent::{notebook_root, JobGroupState, Registry, Runner};
-use crate::config::{discover_models, presets, Config, Preset};
-use crate::notebook::Notebook;
-use crate::provider::ChatMessage;
+use crate::agent::{notebook_root, AgentStatus, JobGroupState, Registry, Runner};
+use crate::commands::{self, CommandEntry, CommandKind, PickerKind};
+use crate::config::{discover_models_info, presets, Config, ModelInfo, Preset, PriceKind};
+use crate::theme::{self, Palette};
+use crate::ui_graph::{self, EdgeKind, GraphRole, LaidOutNode, SubtreeEntry};
 use anyhow::Result;
 use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -22,7 +26,7 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
@@ -33,7 +37,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Mutex};
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Slow, non-braille spinner. The event loop ticks at ~10 Hz; `/3` keeps it
+/// under 8 fps and it is only drawn while something is actually running.
+const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplayMsg {
@@ -64,6 +70,12 @@ pub struct ChatSession {
     pub streaming: String,
     #[serde(default)]
     pub last_usage: usize,
+    /// Hidden from the sidebar but preserved in chats.json.
+    #[serde(default)]
+    pub archived: bool,
+    /// Hidden from agent actions (informational lock only).
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -91,6 +103,54 @@ enum ModalStage {
     Working,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PopupTab {
+    Log,
+    Notebook,
+    Actions,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PopupAction {
+    Pin,
+    Rename,
+    Share,
+    Lock,
+    MoveToProject,
+    Archive,
+    Delete,
+}
+
+struct ChatMenu {
+    chat_id: String,
+    selected: usize,
+}
+
+struct CmdOverlay {
+    query: String,
+    selected: usize,
+    matches: Vec<usize>,
+}
+
+struct PaletteState {
+    query: String,
+    selected: usize,
+    matches: Vec<usize>,
+}
+
+struct PickerState {
+    title: String,
+    options: Vec<String>,
+    selected: usize,
+    kind: PickerAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PickerAction {
+    Effort,
+    Agents,
+}
+
 #[derive(Clone)]
 struct ProviderModal {
     preset_idx: usize,
@@ -99,8 +159,11 @@ struct ProviderModal {
     base_url: String,
     model: String,
     stage: ModalStage,
-    discovered: Vec<String>,
-    discovered_idx: usize,
+    discovered: Vec<ModelInfo>,
+    discovered_idx: usize, // selected position inside `visible`
+    filter: String,
+    visible: Vec<usize>, // indices into `discovered`
+    list_offset: usize,
     msg: String,
     discover_failed: bool,
     seq: u64,
@@ -117,14 +180,49 @@ impl ProviderModal {
             stage: ModalStage::Presets,
             discovered: vec![],
             discovered_idx: 0,
+            filter: String::new(),
+            visible: vec![],
+            list_offset: 0,
             msg: String::new(),
             discover_failed: false,
             seq: 0,
         }
     }
+
     fn preset(&self) -> Preset {
         let ps = presets();
         ps[self.preset_idx.min(ps.len() - 1)].clone()
+    }
+
+    /// Recompute the filtered/visible model list and keep the selection valid.
+    fn rebuild_visible(&mut self) {
+        let q = self.filter.trim().to_lowercase();
+        self.visible = self
+            .discovered
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                if q.is_empty() {
+                    return true;
+                }
+                m.name.to_lowercase().contains(&q)
+                    || m.id.to_lowercase().contains(&q)
+                    || m.provider.to_lowercase().contains(&q)
+                    || m.description.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if self.discovered_idx >= self.visible.len() {
+            self.discovered_idx = self.visible.len().saturating_sub(1);
+        }
+        let max_off = self.visible.len().saturating_sub(1);
+        self.list_offset = self.list_offset.min(max_off);
+    }
+
+    fn selected_model(&self) -> Option<&ModelInfo> {
+        self.visible
+            .get(self.discovered_idx)
+            .and_then(|i| self.discovered.get(*i))
     }
 }
 
@@ -150,7 +248,7 @@ enum AppEvent {
         history: Vec<ChatMessage>,
     },
     Discovered {
-        models: Result<Vec<String>>,
+        models: Result<Vec<ModelInfo>>,
         modal_snapshot: ProviderModal,
     },
     Msg(String),
@@ -172,6 +270,12 @@ enum GraphAction {
     GroupRun,
 }
 
+/// Rendered message transcript cache. Rebuild only when the chat changes.
+struct MsgCache {
+    key: (String, usize, usize, usize, usize),
+    lines: Vec<Line<'static>>,
+}
+
 pub struct App {
     config: Config,
     chats: Vec<ChatSession>,
@@ -188,8 +292,28 @@ pub struct App {
     modal: ProviderModal,
     // graph
     graph_offset: (i32, i32),
+    graph_zoom: u8,
     graph_selected: Option<String>,
     graph_last_mouse: Option<(u16, u16)>,
+    popup_open: bool,
+    popup_tab: PopupTab,
+    popup_scroll: u16,
+    popup_rect: Option<Rect>,
+    node_cache: Option<(String, u64, String)>,
+    // command UI
+    cmds: Vec<CommandEntry>,
+    cmd_overlay: Option<CmdOverlay>,
+    palette: Option<PaletteState>,
+    picker: Option<PickerState>,
+    // sidebar interaction
+    rename_chat_id: Option<String>,
+    rename_buffer: String,
+    chat_menu: Option<ChatMenu>,
+    menu_anchor: Option<Rect>,
+    // misc state
+    debug: bool,
+    pending_scratch: bool,
+    msg_cache: Option<MsgCache>,
     // shared runtime state
     registry: Arc<Mutex<Registry>>,
     board: Arc<Mutex<crate::agent::MessageBoard>>,
@@ -200,31 +324,34 @@ pub struct App {
     runtime_handle: tokio::runtime::Handle,
     // click targets recorded during draw
     tab_rects: Vec<(Rect, String)>,
+    tab_scroll_rects: Vec<(Rect, i32)>,
     sidebar_rects: Vec<(Rect, String)>,
+    sidebar_nav_rects: Vec<(Rect, &'static str)>,
     new_chat_rect: Option<Rect>,
     collapse_rect: Option<Rect>,
+    input_rect: Option<Rect>,
     node_rects: Vec<(Rect, String)>,
     button_rects: Vec<(Rect, GraphAction)>,
+    popup_tab_rects: Vec<(Rect, PopupTab)>,
+    cmd_rects: Vec<(Rect, usize)>,
+    palette_rects: Vec<(Rect, usize)>,
+    picker_rects: Vec<(Rect, usize)>,
+    menu_rects: Vec<(Rect, usize)>,
     modal_preset_rects: Vec<(usize, Rect)>,
     modal_button_rects: Vec<(Rect, String)>,
+    modal_configured_rects: Vec<(String, Rect)>,
+    modal_field_rects: Vec<(usize, Rect)>,
+    modal_model_rects: Vec<(usize, Rect)>, // visible positions
+    last_model_click: Option<(usize, std::time::Instant)>,
     should_quit: bool,
     cwd: std::path::PathBuf,
     reg_cache: Option<(Registry, u64)>,
     tab_offset: usize,
     sidebar_offset: usize,
-    pin_rects: Vec<(Rect, String)>,
-    tab_scroll_rects: Vec<(Rect, i32)>,
-    inspector_cache: Option<(String, u64, String)>,
-    live_buffers: HashMap<String, String>,
-    inspector_scroll: u16,
-    inspector_rect: Option<Rect>,
     status_set_tick: u64,
     history_idx: Option<usize>,
     history_draft: String,
-    modal_configured_rects: Vec<(String, Rect)>,
-    modal_field_rects: Vec<(usize, Rect)>,
-    modal_model_rects: Vec<(usize, Rect)>,
-    last_model_click: Option<(usize, std::time::Instant)>,
+    live_buffers: HashMap<String, String>,
 }
 
 fn chats_path() -> std::path::PathBuf {
@@ -240,6 +367,7 @@ impl App {
         let (watchdog_tx, _watchdog_rx) = watch::channel(false);
         let registry = Arc::new(Mutex::new(Registry::load()?));
         let board = Arc::new(Mutex::new(crate::agent::MessageBoard::load()));
+        let cmds = commands::all_commands(&cwd);
 
         let persisted: PersistedChats = {
             let p = chats_path();
@@ -265,8 +393,25 @@ impl App {
             provider_open: false,
             modal: ProviderModal::new(),
             graph_offset: (0, 0),
+            graph_zoom: 1,
             graph_selected: None,
             graph_last_mouse: None,
+            popup_open: false,
+            popup_tab: PopupTab::Log,
+            popup_scroll: 0,
+            popup_rect: None,
+            node_cache: None,
+            cmds,
+            cmd_overlay: None,
+            palette: None,
+            picker: None,
+            rename_chat_id: None,
+            rename_buffer: String::new(),
+            chat_menu: None,
+            menu_anchor: None,
+            debug: false,
+            pending_scratch: false,
+            msg_cache: None,
             registry,
             board,
             chat_interrupts: HashMap::new(),
@@ -275,31 +420,34 @@ impl App {
             rx,
             runtime_handle: handle,
             tab_rects: vec![],
+            tab_scroll_rects: vec![],
             sidebar_rects: vec![],
+            sidebar_nav_rects: vec![],
             new_chat_rect: None,
             collapse_rect: None,
+            input_rect: None,
             node_rects: vec![],
             button_rects: vec![],
+            popup_tab_rects: vec![],
+            cmd_rects: vec![],
+            palette_rects: vec![],
+            picker_rects: vec![],
+            menu_rects: vec![],
             modal_preset_rects: vec![],
             modal_button_rects: vec![],
+            modal_configured_rects: vec![],
+            modal_field_rects: vec![],
+            modal_model_rects: vec![],
+            last_model_click: None,
             should_quit: false,
             cwd,
             reg_cache: None,
             tab_offset: 0,
             sidebar_offset: 0,
-            pin_rects: vec![],
-            tab_scroll_rects: vec![],
-            inspector_cache: None,
-            live_buffers: HashMap::new(),
-            inspector_scroll: 0,
-            inspector_rect: None,
             status_set_tick: 0,
             history_idx: None,
             history_draft: String::new(),
-            modal_configured_rects: vec![],
-            modal_field_rects: vec![],
-            modal_model_rects: vec![],
-            last_model_click: None,
+            live_buffers: HashMap::new(),
         };
         // Restart recovery: restored chats are never "running" from a prior session.
         for c in &mut app.chats {
@@ -362,10 +510,23 @@ impl App {
         let i = self.active_idx();
         &mut self.chats[i]
     }
+    fn visible_chats(&self) -> Vec<usize> {
+        (0..self.chats.len())
+            .filter(|&i| !self.chats[i].archived)
+            .collect()
+    }
 
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_set_tick = self.tick;
+    }
+
+    fn add_system(&mut self, text: impl Into<String>) {
+        self.active_mut().messages.push(DisplayMsg {
+            role: "system".into(),
+            text: text.into(),
+        });
+        self.save_chats();
     }
 
     fn interrupt_for(&mut self, chat_id: &str) -> watch::Receiver<bool> {
@@ -388,6 +549,8 @@ impl App {
         if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
             c.unread = false;
         }
+        self.scroll = 0;
+        self.msg_cache = None;
         self.save_chats();
     }
 
@@ -400,6 +563,41 @@ impl App {
         self.save_chats();
     }
 
+    fn close_chat(&mut self, chat_id: &str) {
+        self.signal_interrupt(chat_id, true);
+        self.chat_interrupts.remove(chat_id);
+        if let Some(i) = self.chats.iter().position(|c| c.id == chat_id) {
+            self.chats.remove(i);
+        }
+        if self.chats.is_empty() {
+            self.new_chat_inner("Main chat");
+        } else if self.active_id == chat_id {
+            let next = self.chats[0].id.clone();
+            self.activate_chat(&next);
+        }
+        self.save_chats();
+    }
+
+    fn archive_chat(&mut self, chat_id: &str) {
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            c.archived = true;
+            c.pinned = false;
+            c.unread = false;
+        }
+        if self.active_id == chat_id {
+            let next = self
+                .chats
+                .iter()
+                .find(|c| !c.archived)
+                .map(|c| c.id.clone());
+            if let Some(id) = next {
+                self.activate_chat(&id);
+            }
+        }
+        self.save_chats();
+        self.set_status("chat archived — /resume restores it");
+    }
+
     fn is_viewed(&self, chat_id: &str) -> bool {
         self.view == View::Chat && chat_id == self.active_id
     }
@@ -410,6 +608,7 @@ impl App {
         self.scroll = 0;
         self.history_idx = None;
         self.history_draft.clear();
+        self.cmd_overlay = None;
     }
 
     fn save_chats(&self) {
@@ -441,16 +640,19 @@ impl App {
             pinned: false,
             unread: false,
             running: false,
-            messages: vec![DisplayMsg { role: "system".into(), text: format!("New chat. Agent {agent_id} (Level 0). Type a message, /help for commands, G for the agent graph.") }],
+            messages: vec![DisplayMsg { role: "system".into(), text: format!("New chat. Agent {agent_id} (Level 0). Type a message, /help for commands, Ctrl-G for the agent graph.") }],
             history: vec![],
             agent_id: agent_id.clone(),
             provider_id: prov.as_ref().map(|p| p.id.clone()).unwrap_or_default(),
             model: prov.as_ref().map(|p| p.model.clone()).unwrap_or_default(),
             streaming: String::new(),
             last_usage: 0,
+            archived: false,
+            locked: false,
         };
         self.chats.push(chat);
         self.active_id = id.clone();
+        self.msg_cache = None;
         // Register agent in shared registry (async task) with predetermined id.
         let registry = self.registry.clone();
         let cwd = self.cwd.clone();
@@ -498,129 +700,13 @@ impl App {
         cfg.active()
     }
 
+    /// Base system prompt plus the configured reasoning/thinking controls.
     fn system_prompt(&self) -> String {
-        crate::agent::build_system_prompt(&self.cwd)
-    }
-
-    fn submit_input(&mut self) {
-        let raw = self.input.trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        self.input_history.push(raw.clone());
-        self.history_idx = None;
-        self.history_draft.clear();
-
-        if let Some(cmd) = raw.strip_prefix('/') {
-            let cmd_name = cmd.split_whitespace().next().unwrap_or("");
-            match cmd_name {
-                "compact" | "compress" => {
-                    self.start_compaction();
-                    self.consume_input();
-                    return;
-                }
-                "new" => {
-                    self.new_chat_inner("New chat");
-                    self.consume_input();
-                    return;
-                }
-                "provider" | "providers" => {
-                    self.provider_open = true;
-                    self.modal.stage = ModalStage::Presets;
-                    self.consume_input();
-                    return;
-                }
-                "graph" => {
-                    self.view = View::Graph;
-                    self.consume_input();
-                    return;
-                }
-                "help" => {
-                    self.view = View::Help;
-                    self.consume_input();
-                    return;
-                }
-                "pin" => {
-                    let id = self.active_id.clone();
-                    self.toggle_pin(&id);
-                    self.consume_input();
-                    return;
-                }
-                "profile" => {
-                    let name = cmd.split_whitespace().nth(1).unwrap_or("").to_string();
-                    if name.is_empty() {
-                        self.set_status("usage: /profile <name>");
-                    } else {
-                        let append = self
-                            .config
-                            .profiles
-                            .get(&name)
-                            .map(|p| p.system_append.clone())
-                            .unwrap_or_default();
-                        match self.config.apply_profile(&name) {
-                            Ok(()) => {
-                                let _ = self.config.save();
-                                self.set_status(format!("profile {name} applied"));
-                                let txt = if append.is_empty() {
-                                    format!("Profile '{name}' applied.")
-                                } else {
-                                    format!("Profile '{name}' applied. System append: {append}")
-                                };
-                                self.active_mut().messages.push(DisplayMsg {
-                                    role: "system".into(),
-                                    text: txt,
-                                });
-                                self.save_chats();
-                            }
-                            Err(e) => {
-                                self.set_status(format!("profile {name}: {e:#}"));
-                            }
-                        }
-                    }
-                    self.consume_input();
-                    return;
-                }
-                "clear" => {
-                    let c = self.active_mut();
-                    c.messages.clear();
-                    c.history.clear();
-                    c.messages.push(DisplayMsg { role: "system".into(), text: "Context cleared (notebook + raw log preserved on disk; use notebook tools to revisit).".into() });
-                    self.save_chats();
-                    self.consume_input();
-                    return;
-                }
-                "model" => {
-                    let m = cmd.split_whitespace().nth(1).unwrap_or("").to_string();
-                    if !m.is_empty() {
-                        self.active_mut().model = m.clone();
-                        self.config.active_model = m.clone();
-                        let _ = self.config.save();
-                        self.set_status(format!("model -> {m}"));
-                    }
-                    self.consume_input();
-                    return;
-                }
-                "quit" | "exit" => {
-                    self.should_quit = true;
-                    self.consume_input();
-                    return;
-                }
-                _ => {
-                    if let Some(tmpl) = crate::skills::slash_command_template(&self.cwd, cmd_name) {
-                        let rest = cmd[cmd_name.len()..].trim();
-                        let prompt = crate::skills::expand_slash_template(&tmpl, rest);
-                        if self.start_turn(prompt, true) {
-                            self.consume_input();
-                        }
-                        return;
-                    }
-                    // unknown slash: fall through as a normal message
-                }
-            }
-        }
-        if self.start_turn(raw, true) {
-            self.consume_input();
-        }
+        let base = crate::agent::build_system_prompt(&self.cwd);
+        format!(
+            "{}\n\n[Reasoning effort: {}; extended thinking: {}]",
+            base, self.config.effort, self.config.reasoning
+        )
     }
 
     fn start_turn(&mut self, prompt: String, echo: bool) -> bool {
@@ -647,6 +733,7 @@ impl App {
             c.streaming.clear();
             c.unread = false;
         }
+        let scratch = !echo;
         let interrupt = self.interrupt_for(&chat.id);
         self.signal_interrupt(&chat.id, false);
         let tx = self.tx.clone();
@@ -714,6 +801,8 @@ impl App {
                 }
             }
         });
+        // Scratch turns must not pollute the main transcript's history.
+        self.pending_scratch = scratch;
         self.save_chats();
         true
     }
@@ -784,6 +873,593 @@ impl App {
             }
         });
     }
+
+    // ---------------- Commands ----------------
+
+    /// Recompute slash autocomplete from the current input line.
+    fn refresh_cmd_overlay(&mut self) {
+        if self.input.starts_with('/') && !self.input.contains(char::is_whitespace) {
+            let query: String = self.input.chars().skip(1).collect();
+            let matches = commands::filter(&self.cmds, &query);
+            self.cmd_overlay = Some(CmdOverlay {
+                query,
+                selected: 0,
+                matches,
+            });
+        } else {
+            self.cmd_overlay = None;
+        }
+    }
+
+    fn open_palette(&mut self, query: impl Into<String>) {
+        let query = query.into();
+        let matches = commands::filter(&self.cmds, &query);
+        self.palette = Some(PaletteState {
+            query,
+            selected: 0,
+            matches,
+        });
+        self.cmd_overlay = None;
+    }
+
+    fn open_models(&mut self) {
+        self.provider_open = true;
+        if !self.modal.discovered.is_empty() {
+            self.modal.stage = ModalStage::Models;
+            self.modal.rebuild_visible();
+            return;
+        }
+        let Some(prov) = self.config.active() else {
+            self.modal.stage = ModalStage::Presets;
+            self.modal.msg = "Add a provider first (/provider).".into();
+            return;
+        };
+        self.modal.preset_idx = presets().iter().position(|p| p.id == prov.id).unwrap_or(0);
+        self.modal.model = self.config.active_model.clone();
+        self.modal.base_url.clear();
+        self.modal.seq += 1;
+        self.modal.stage = ModalStage::Working;
+        self.modal.msg = format!("Discovering models from {}…", prov.base_url);
+        let snapshot = self.modal.clone();
+        let tx = self.tx.clone();
+        self.runtime_handle.spawn(async move {
+            let models = discover_models_info(&prov).await;
+            let _ = tx.send(AppEvent::Discovered {
+                models,
+                modal_snapshot: snapshot,
+            });
+        });
+    }
+
+    fn open_provider(&mut self) {
+        self.provider_open = true;
+        self.modal.stage = ModalStage::Presets;
+        self.modal.msg = "Pick a preset; paste a key. Nothing to edit by hand.".into();
+    }
+
+    /// True when accepting a command should leave an argument prompt in the input.
+    fn command_needs_arg(cmd: &CommandEntry) -> bool {
+        cmd.hint.contains('<') || matches!(cmd.kind, CommandKind::Template | CommandKind::ModelTurn)
+    }
+
+    /// Accept a command from autocomplete or the palette.
+    fn accept_command(&mut self, idx: usize, from_input: bool) {
+        let Some(cmd) = self.cmds.get(idx).cloned() else {
+            return;
+        };
+        let args = if from_input {
+            self.input
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            String::new()
+        };
+        let needs_arg = Self::command_needs_arg(&cmd);
+        self.cmd_overlay = None;
+        self.palette = None;
+        self.picker = None;
+        if needs_arg {
+            self.input = format!("/{} ", cmd.name);
+            self.cursor = theme::char_len(&self.input);
+            self.history_idx = None;
+            self.refresh_cmd_overlay();
+            return;
+        }
+        self.consume_input();
+        self.dispatch_command(cmd, &args);
+    }
+
+    fn submit_input(&mut self) {
+        let raw = self.input.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        self.input_history.push(raw.clone());
+        self.history_idx = None;
+        self.history_draft.clear();
+
+        if let Some(token) = raw.strip_prefix('/') {
+            let name = token.split_whitespace().next().unwrap_or("");
+            let Some(idx) = commands::resolve(&self.cmds, name) else {
+                self.set_status(format!("Unknown command /{name} — press / for the list"));
+                self.consume_input();
+                return;
+            };
+            let cmd = self.cmds[idx].clone();
+            let args = token
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.consume_input();
+            self.dispatch_command(cmd, &args);
+            return;
+        }
+        if self.start_turn(raw, true) {
+            self.consume_input();
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_command(&mut self, cmd: CommandEntry, args: &str) {
+        let id = cmd.id;
+        match id {
+            // Session
+            "new" => {
+                self.new_chat_inner("New chat");
+                self.set_status("new chat");
+            }
+            "clear" => {
+                let c = self.active_mut();
+                c.messages.clear();
+                c.history.clear();
+                c.streaming.clear();
+                c.running = false;
+                c.messages.push(DisplayMsg { role: "system".into(), text: "Context cleared (notebook + raw log preserved on disk; use notebook tools to revisit).".into() });
+                self.msg_cache = None;
+                self.save_chats();
+            }
+            "compact" | "compress" => self.start_compaction(),
+            "rename" => {
+                if args.trim().is_empty() {
+                    self.rename_chat_id = Some(self.active_id.clone());
+                    self.rename_buffer = self.active().title.clone();
+                    self.set_status("rename: type title · Enter saves · Esc cancels");
+                } else {
+                    let title = truncate_title(args);
+                    self.active_mut().title = title.clone();
+                    self.save_chats();
+                    self.set_status(format!("renamed to {title}"));
+                }
+            }
+            "pin" => {
+                let active = self.active_id.clone();
+                self.toggle_pin(&active);
+            }
+            "archive" => {
+                let active = self.active_id.clone();
+                self.archive_chat(&active);
+            }
+            "status" => {
+                let c = self.active();
+                let prov = if c.provider_id.is_empty() {
+                    self.config.active_provider.clone()
+                } else {
+                    c.provider_id.clone()
+                };
+                let model = if c.model.is_empty() {
+                    self.config.active_model.clone()
+                } else {
+                    c.model.clone()
+                };
+                self.add_system(format!(
+                    "chat {} · agent {} · {}@{} · {} · ctx {} tokens · pinned={} · archived={}",
+                    c.title,
+                    c.agent_id,
+                    model,
+                    if prov.is_empty() { "-" } else { &prov },
+                    if c.running { "running" } else { "idle" },
+                    c.last_usage,
+                    c.pinned,
+                    c.archived
+                ));
+            }
+            "resume" => {
+                let target = if args.trim().is_empty() {
+                    self.chats.iter().find(|c| c.archived).map(|c| c.id.clone())
+                } else {
+                    self.chats
+                        .iter()
+                        .find(|c| {
+                            c.id == args
+                                || c.id.starts_with(args)
+                                || c.title.eq_ignore_ascii_case(args.trim())
+                        })
+                        .map(|c| c.id.clone())
+                };
+                match target {
+                    Some(id) => {
+                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                            c.archived = false;
+                        }
+                        self.activate_chat(&id);
+                        self.set_status("chat resumed");
+                    }
+                    None => self.set_status("no archived chat to resume"),
+                }
+            }
+            "export" => {
+                let c = self.active();
+                let mut out = format!("# {}\n\n", c.title);
+                for m in &c.messages {
+                    out.push_str(&format!("## {}\n\n{}\n\n", m.role, m.text));
+                }
+                let path = crate::config::state_dir().join(format!("export-{}.md", c.id));
+                match std::fs::write(&path, out) {
+                    Ok(()) => self.set_status(format!("exported to {}", path.display())),
+                    Err(e) => self.set_status(format!("export failed: {e}")),
+                }
+            }
+            "rewind" => {
+                let c = self.active_mut();
+                let mut removed = 0usize;
+                while let Some(last) = c.messages.pop() {
+                    if last.role == "user" || last.role == "assistant" {
+                        removed += 1;
+                        if removed >= 2 {
+                            break;
+                        }
+                    }
+                }
+                let target = c.history.iter().rposition(|m| m.role == "user");
+                if let Some(i) = target {
+                    c.history.truncate(i);
+                }
+                c.messages.push(DisplayMsg {
+                    role: "system".into(),
+                    text: "Rewound one turn (notebook + raw log preserved).".into(),
+                });
+                self.msg_cache = None;
+                self.save_chats();
+            }
+            "history" => {
+                let c = self.active();
+                let recent: Vec<String> = c
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .rev()
+                    .take(10)
+                    .map(|m| theme::truncate_silent(&m.text, 60))
+                    .collect();
+                self.add_system(if recent.is_empty() {
+                    "No user turns yet.".to_string()
+                } else {
+                    format!("Recent turns:\n{}", recent.join("\n"))
+                });
+            }
+            "quit" | "exit" => self.should_quit = true,
+
+            // Model & provider
+            "models" | "model" if args.trim().is_empty() => self.open_models(),
+            "model" => {
+                let name = args.trim().to_string();
+                self.active_mut().model = name.clone();
+                self.config.active_model = name.clone();
+                let _ = self.config.save();
+                self.set_status(format!("model -> {name}"));
+            }
+            "provider" | "providers" | "connect" => self.open_provider(),
+            "disconnect" => {
+                self.config.active_provider.clear();
+                self.config.active_model.clear();
+                let _ = self.config.save();
+                self.add_system("Provider disconnected. Use /provider to reconnect.");
+                self.set_status("provider disconnected");
+            }
+            "effort" => {
+                let v = args.trim().to_ascii_lowercase();
+                if ["low", "medium", "high", "xhigh", "max", "auto"].contains(&v.as_str()) {
+                    self.config.effort = v.clone();
+                    let _ = self.config.save();
+                    self.set_status(format!("reasoning effort -> {v}"));
+                } else {
+                    self.picker = Some(PickerState {
+                        title: "Reasoning effort".into(),
+                        options: ["low", "medium", "high", "xhigh", "max", "auto"]
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                        selected: 0,
+                        kind: PickerAction::Effort,
+                    });
+                }
+            }
+            "reasoning" => {
+                self.config.reasoning = !self.config.reasoning;
+                let _ = self.config.save();
+                self.set_status(format!(
+                    "extended reasoning {}",
+                    if self.config.reasoning { "on" } else { "off" }
+                ));
+            }
+            "context" => {
+                let c = self.active();
+                let limit = self.config.context_limit_tokens.max(1);
+                let pct = c.last_usage * 100 / limit;
+                self.add_system(format!(
+                    "Context: ~{} tokens ({pct}% of {}). Compacts at {}%.",
+                    c.last_usage,
+                    theme::shorten_context(limit as u64),
+                    (self.config.watermark * 100.0) as usize
+                ));
+            }
+            "profile" => {
+                if args.trim().is_empty() {
+                    let names: Vec<String> = self.config.profiles.keys().cloned().collect();
+                    self.add_system(if names.is_empty() {
+                        "No profiles configured.".into()
+                    } else {
+                        format!("Profiles: {}", names.join(", "))
+                    });
+                } else {
+                    let name = args.trim();
+                    let append = self
+                        .config
+                        .profiles
+                        .get(name)
+                        .map(|p| p.system_append.clone())
+                        .unwrap_or_default();
+                    match self.config.apply_profile(name) {
+                        Ok(()) => {
+                            let _ = self.config.save();
+                            self.set_status(format!("profile {name} applied"));
+                            let txt = if append.is_empty() {
+                                format!("Profile '{name}' applied.")
+                            } else {
+                                format!("Profile '{name}' applied. System append: {append}")
+                            };
+                            self.add_system(txt);
+                        }
+                        Err(e) => self.set_status(format!("profile {name}: {e:#}")),
+                    }
+                }
+            }
+
+            // Context
+            "btw" => {
+                if args.trim().is_empty() {
+                    self.set_status("usage: /btw <question>");
+                } else {
+                    self.add_system(format!("btw: {}", args.trim()));
+                    self.start_turn(args.trim().to_string(), false);
+                }
+            }
+            "cd" => {
+                let raw = args.trim();
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+                let path = if raw.is_empty() || raw == "~" {
+                    std::path::PathBuf::from(&home)
+                } else if let Some(rest) = raw.strip_prefix("~/") {
+                    std::path::PathBuf::from(&home).join(rest)
+                } else {
+                    std::path::PathBuf::from(raw)
+                };
+                if path.is_dir() {
+                    self.cwd = path;
+                    self.cmds = commands::all_commands(&self.cwd);
+                    self.add_system(format!("Working directory: {}", self.cwd.display()));
+                    self.set_status(format!("cwd -> {}", self.cwd.display()));
+                } else {
+                    self.set_status(format!("cd: no such directory: {raw}"));
+                }
+            }
+            "debug" => {
+                self.debug = !self.debug;
+                self.set_status(format!("debug {}", if self.debug { "on" } else { "off" }));
+            }
+            "doctor" => self.add_system(
+                "Environment diagnostics: run `agent0 doctor` in a terminal for the full report; `/status` and `/context` cover the in-app slice.",
+            ),
+            "plan" | "goals" | "goal" => self.add_system(if args.trim().is_empty() {
+                "Plan mode / goal tracking is driven by the main agent; use a normal message to set a goal or ask for a plan."
+            } else {
+                args
+            }),
+            "notebook" => {
+                let aid = self.active().agent_id.clone();
+                let text = Notebook::load_existing(&aid, &notebook_root())
+                    .map(|n| n.last_cells_text(10))
+                    .unwrap_or_else(|| "No notebook yet for this chat.".into());
+                self.add_system(format!("Notebook ({aid}):\n{text}"));
+            }
+            "raw" => {
+                let aid = self.active().agent_id.clone();
+                let path = Notebook::load_existing(&aid, &notebook_root())
+                    .map(|n| n.raw_log_path())
+                    .unwrap_or_else(|| notebook_root().join(&aid).join("raw_log.jsonl"));
+                let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+                cap_tail(&mut text, 3000);
+                self.add_system(if text.trim().is_empty() {
+                    "Raw log is empty (appended by execution tools only).".into()
+                } else {
+                    format!("Raw log tail ({aid}):\n{text}")
+                });
+            }
+            "diff" => {
+                let out = std::process::Command::new("git")
+                    .args(["diff", "--stat"])
+                    .current_dir(&self.cwd)
+                    .output();
+                match out {
+                    Ok(o) => {
+                        let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                        if text.trim().is_empty() {
+                            text = String::from_utf8_lossy(&o.stderr).into_owned();
+                        }
+                        self.add_system(if text.trim().is_empty() {
+                            "No git diff in this directory.".into()
+                        } else {
+                            format!("git diff --stat:\n{text}")
+                        });
+                    }
+                    Err(e) => self.add_system(format!("git diff unavailable: {e}")),
+                }
+            }
+            "memory" => self.add_system(
+                "Memory is file-backed (AGENTS.md / SYSTEM.md / CLAUDE.md + skills). Edit those files directly or ask the agent to do it.",
+            ),
+            "skills" => {
+                let names: Vec<String> = crate::skills::discover_slash_commands(&self.cwd)
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                self.add_system(if names.is_empty() {
+                    "No slash templates found. Add .md files under .agent0/commands/.".into()
+                } else {
+                    format!("Slash templates: {}", names.join(", "))
+                });
+            }
+
+            // Agents
+            "graph" => self.view = View::Graph,
+            "agents" => {
+                let reg = self.graph_registry();
+                let mut options: Vec<String> = reg.agents.keys().cloned().collect();
+                options.sort();
+                if options.is_empty() {
+                    self.set_status("no agents yet — send a message first");
+                } else {
+                    self.picker = Some(PickerState {
+                        title: "Agents".into(),
+                        options,
+                        selected: 0,
+                        kind: PickerAction::Agents,
+                    });
+                }
+            }
+            "delegate" => {
+                self.start_turn(args.to_string(), true);
+            }
+            "wake" | "pause" | "stop" => {
+                let needle = args.trim();
+                if needle.is_empty() {
+                    self.set_status(format!("usage: /{id} <agent-id>"));
+                } else {
+                    let reg = self.graph_registry();
+                    let found = reg
+                        .agents
+                        .keys()
+                        .find(|k| k.as_str() == needle || k.starts_with(needle))
+                        .cloned();
+                    if let Some(agent_id) = found {
+                        self.graph_selected = Some(agent_id);
+                        self.graph_action(match id {
+                            "wake" => GraphAction::Wake,
+                            "pause" => GraphAction::Pause,
+                            _ => GraphAction::Stop,
+                        });
+                        self.reg_cache = None;
+                    } else {
+                        self.set_status(format!("{id}: unknown agent {needle}"));
+                    }
+                }
+            }
+            "tasks" => {
+                let reg = self.graph_registry();
+                let mut rows: Vec<String> = reg
+                    .agents
+                    .iter()
+                    .map(|(id, a)| {
+                        format!(
+                            "{} · {} · L{} · {}",
+                            id,
+                            theme::truncate_silent(&a.title, 32),
+                            a.level,
+                            a.status.label()
+                        )
+                    })
+                    .collect();
+                rows.sort();
+                self.add_system(if rows.is_empty() {
+                    "No delegated tasks yet.".into()
+                } else {
+                    format!("Agents:\n{}", rows.join("\n"))
+                });
+            }
+            "commands" => self.open_palette(""),
+
+            // Tools & skills
+            "feedback" => self.add_system(format!(
+                "Feedback noted locally: {}. Use `agent0 report` to file an issue upstream.",
+                if args.trim().is_empty() {
+                    "(empty)"
+                } else {
+                    args.trim()
+                }
+            )),
+            "mcp" => self.add_system("MCP servers are configured in opencode.json / .mcp.json; run `agent0 mcp` to list discovered tools."),
+            "lsp" => self.add_system("LSP diagnostics are requested per-file by execution tools; no pending diagnostics in the TUI."),
+            "plugin" => self.add_system("Plugins are discovered from AGENTS.md / .agent0; use the sidebar Plugins action for the list."),
+            "todo" => self.add_system("Todo state lives in the agent's canonical notebook; open /notebook or the node popup."),
+            "schedule" => self.add_system("Scheduled tasks run via the built-in scheduler; inspect them with `agent0 run` tools."),
+            "hooks" => self.add_system("Hooks are configured in .agent0/hooks; UserPromptSubmit and friends are evaluated on each turn."),
+            "reload-skills" => {
+                self.cmds = commands::all_commands(&self.cwd);
+                self.set_status(format!("skills reloaded ({} commands)", self.cmds.len()));
+            }
+
+            // Help
+            "help" | "keys" | "?" => self.view = View::Help,
+            "version" => self.add_system(format!("agent0 {}", env!("CARGO_PKG_VERSION"))),
+            _ => match cmd.kind {
+                CommandKind::Template => {
+                    if let Some(tmpl) = crate::skills::slash_command_template(&self.cwd, &cmd.name) {
+                        let prompt = crate::skills::expand_slash_template(&tmpl, args);
+                        self.start_turn(prompt, true);
+                    } else {
+                        self.set_status(format!("/{} template no longer exists", cmd.name));
+                    }
+                }
+                CommandKind::ModelTurn => {
+                    if args.trim().is_empty() {
+                        self.set_status(format!("usage: /{} <text>", cmd.name));
+                    } else {
+                        self.start_turn(args.trim().to_string(), true);
+                    }
+                }
+                CommandKind::Picker(PickerKind::Providers) => self.open_provider(),
+                CommandKind::Picker(PickerKind::Models) => self.open_models(),
+                CommandKind::Picker(PickerKind::Effort) => {
+                    self.picker = Some(PickerState {
+                        title: "Reasoning effort".into(),
+                        options: ["low", "medium", "high", "xhigh", "max", "auto"]
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                        selected: 0,
+                        kind: PickerAction::Effort,
+                    });
+                }
+                CommandKind::Picker(PickerKind::Cwd) => {
+                    if let Some(cd) = self.cmds.iter().find(|c| c.id == "cd").cloned() {
+                        self.dispatch_command(cd, args);
+                    }
+                }
+                CommandKind::Picker(PickerKind::Agents) => {
+                    if let Some(a) = self.cmds.iter().find(|c| c.id == "agents").cloned() {
+                        self.dispatch_command(a, args);
+                    }
+                }
+                CommandKind::Picker(PickerKind::Commands) => self.open_palette(args),
+                CommandKind::Inline => self.set_status(format!("/{} is not available here", cmd.name)),
+            },
+        }
+    }
+
+    // ---------------- Registry / provider helpers ----------------
 
     /// Cached registry snapshot for the graph (refresh ~2s), avoiding
     /// per-frame disk IO in draw (audit fix).
@@ -925,6 +1601,9 @@ impl App {
         self.modal.model.clear();
         self.modal.discovered.clear();
         self.modal.discovered_idx = 0;
+        self.modal.filter.clear();
+        self.modal.visible.clear();
+        self.modal.list_offset = 0;
         self.modal.discover_failed = false;
         self.last_model_click = None;
     }
@@ -1001,7 +1680,7 @@ impl App {
         let tx = self.tx.clone();
         let snapshot = self.modal.clone();
         self.runtime_handle.spawn(async move {
-            let models = discover_models(&prov).await;
+            let models = discover_models_info(&prov).await;
             let _ = tx.send(AppEvent::Discovered {
                 models,
                 modal_snapshot: snapshot,
@@ -1043,6 +1722,8 @@ impl App {
         self.save_chats();
     }
 
+    // ---------------- Events ----------------
+
     fn poll_events(&mut self) {
         if self.tick.saturating_sub(self.status_set_tick) > 80 {
             self.status.clear();
@@ -1072,12 +1753,17 @@ impl App {
                     usage,
                     compacted,
                 } => {
+                    let scratch = self.pending_scratch;
+                    self.pending_scratch = false;
                     let viewed = self.is_viewed(&chat_id);
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
                         c.streaming.clear();
-                        c.history = history;
-                        c.last_usage = usage;
+                        // Scratch (/btw) answers are shown but never enter history.
+                        if !scratch {
+                            c.history = history;
+                            c.last_usage = usage;
+                        }
                         let mut body = text.clone();
                         if compacted {
                             body.push_str("\n\n[context compacted at soft watermark — fresh agent booted from handoff + compacted notebook + git snapshot]");
@@ -1086,7 +1772,7 @@ impl App {
                             role: "assistant".into(),
                             text: body,
                         });
-                        if !viewed {
+                        if !viewed && !scratch {
                             c.unread = true;
                         }
                     }
@@ -1094,6 +1780,7 @@ impl App {
                     self.save_chats();
                 }
                 AppEvent::TurnError { chat_id, error } => {
+                    self.pending_scratch = false;
                     let viewed = self.is_viewed(&chat_id);
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
@@ -1135,16 +1822,19 @@ impl App {
                     if modal_snapshot.seq != self.modal.seq {
                         // Stale result (user edited/cancelled since): ignore.
                         self.set_status("ignored stale model-discovery result");
-                        return;
+                        continue;
                     }
                     self.modal = modal_snapshot;
                     match models {
                         Ok(list) => {
                             self.modal.discovered = list;
+                            self.modal.filter.clear();
+                            self.modal.rebuild_visible();
                             self.modal.discovered_idx = 0;
                             self.modal.stage = ModalStage::Models;
                             self.modal.msg =
-                                "Pick a model (↑↓ + Enter), or Esc to edit fields.".into();
+                                "Type to filter · ↑↓ select · Enter activate · Ctrl-A sign in"
+                                    .into();
                             self.modal.discover_failed = false;
                         }
                         Err(e) => {
@@ -1154,9 +1844,7 @@ impl App {
                         }
                     }
                 }
-                AppEvent::Msg(m) => {
-                    self.set_status(m);
-                }
+                AppEvent::Msg(m) => self.set_status(m),
             }
         }
     }
@@ -1214,10 +1902,19 @@ impl App {
     fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::Paste(text) => {
-                if self.provider_open {
+                let clean = text.replace('\n', " ");
+                if self.rename_chat_id.is_some() {
+                    self.rename_buffer
+                        .extend(clean.chars().filter(|c| !c.is_control()));
+                } else if self.provider_open {
                     self.modal_paste(&text);
+                } else if self.palette.is_some() {
+                    if let Some(p) = self.palette.as_mut() {
+                        p.query.extend(clean.chars().filter(|c| !c.is_control()));
+                    }
+                    self.refresh_palette();
                 } else if self.view == View::Chat {
-                    self.insert_input(&text.replace('\n', " "));
+                    self.insert_input(&clean);
                 }
             }
             Event::Mouse(me) => self.handle_mouse(me),
@@ -1230,9 +1927,7 @@ impl App {
                     return;
                 }
                 match self.view {
-                    View::Help => {
-                        self.view = View::Chat;
-                    }
+                    View::Help => self.view = View::Chat,
                     View::Graph => self.handle_graph_key(key.code, key.modifiers),
                     View::Chat => self.handle_chat_key(key.code, key.modifiers),
                 }
@@ -1250,63 +1945,360 @@ impl App {
             }
         }
         self.input = chars.into_iter().collect();
+        self.history_idx = None;
+        self.refresh_cmd_overlay();
+    }
+
+    fn refresh_palette(&mut self) {
+        if let Some(p) = self.palette.as_mut() {
+            let q = p.query.clone();
+            p.matches = commands::filter(&self.cmds, &q);
+            p.selected = 0;
+        }
+    }
+
+    fn handle_palette_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        if ctrl && matches!(code, KeyCode::Char('p' | 'P')) {
+            self.palette = None;
+            return;
+        }
+        match code {
+            KeyCode::Up => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.selected = p.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(p) = self.palette.as_mut() {
+                    if p.selected + 1 < p.matches.len().min(12) {
+                        p.selected += 1;
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                let idx = self
+                    .palette
+                    .as_ref()
+                    .and_then(|p| p.matches.get(p.selected).copied());
+                if let Some(i) = idx {
+                    self.accept_command(i, false);
+                } else {
+                    self.palette = None;
+                }
+            }
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Backspace => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.query.pop();
+                }
+                self.refresh_palette();
+            }
+            KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                if let Some(p) = self.palette.as_mut() {
+                    p.query.push(ch);
+                }
+                self.refresh_palette();
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_picker(&mut self) {
+        let Some(p) = self.picker.take() else {
+            return;
+        };
+        let value = p.options.get(p.selected).cloned().unwrap_or_default();
+        match p.kind {
+            PickerAction::Effort => {
+                self.config.effort = if value == "auto" {
+                    "medium".to_string()
+                } else {
+                    value
+                };
+                let _ = self.config.save();
+                self.set_status(format!("reasoning effort -> {}", self.config.effort));
+            }
+            PickerAction::Agents => {
+                self.graph_selected = Some(value);
+                self.view = View::Graph;
+                self.popup_open = false;
+                self.reg_cache = None;
+            }
+        }
+    }
+
+    fn handle_picker_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        match code {
+            KeyCode::Up => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.selected = p.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(p) = self.picker.as_mut() {
+                    if p.selected + 1 < p.options.len() {
+                        p.selected += 1;
+                    }
+                }
+            }
+            KeyCode::Enter => self.apply_picker(),
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Char('p') if ctrl => self.picker = None,
+            _ => {}
+        }
+    }
+
+    fn handle_menu_key(&mut self, code: KeyCode, _mods: KeyModifiers) {
+        let mut close = false;
+        let mut activate: Option<usize> = None;
+        if let Some(m) = self.chat_menu.as_mut() {
+            match code {
+                KeyCode::Up => m.selected = m.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    if m.selected + 1 < 7 {
+                        m.selected += 1;
+                    }
+                }
+                KeyCode::Enter => activate = Some(m.selected),
+                KeyCode::Esc => close = true,
+                _ => {}
+            }
+        }
+        if close {
+            self.chat_menu = None;
+            self.menu_anchor = None;
+            return;
+        }
+        if let Some(i) = activate {
+            let id = self.chat_menu.as_ref().map(|m| m.chat_id.clone());
+            self.chat_menu = None;
+            self.menu_anchor = None;
+            if let Some(id) = id {
+                self.apply_menu_action(&id, i);
+            }
+        }
+    }
+
+    fn apply_menu_action(&mut self, chat_id: &str, i: usize) {
+        match i {
+            0 => self.toggle_pin(chat_id),
+            1 => {
+                let title = self
+                    .chats
+                    .iter()
+                    .find(|c| c.id == chat_id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
+                self.rename_chat_id = Some(chat_id.to_string());
+                self.rename_buffer = title;
+            }
+            2 => self.set_status("Share is not available in this build"),
+            3 => {
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                    c.locked = !c.locked;
+                }
+                self.save_chats();
+                self.set_status("chat lock toggled");
+            }
+            4 => self.set_status("Move to project is not available in this build"),
+            5 => self.archive_chat(chat_id),
+            6 => self.close_chat(chat_id),
+            _ => {}
+        }
+    }
+
+    /// Pure key mapping for the graph toggle. G only works on an empty input;
+    /// Ctrl-G works anywhere; Alt-G works even while typing.
+    fn graph_toggle_key(code: KeyCode, mods: KeyModifiers, input_empty: bool) -> bool {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        if ctrl || alt {
+            return matches!(code, KeyCode::Char('g' | 'G'));
+        }
+        matches!(code, KeyCode::Char('G')) && input_empty
     }
 
     fn handle_chat_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
-        match code {
-            KeyCode::Char('c') if ctrl => {
-                if self.active().running {
-                    let id = self.active_id.clone();
-                    self.signal_interrupt(&id, true);
-                    self.set_status("hard interrupt sent");
-                } else {
-                    self.should_quit = true;
+
+        // Inline rename owns the keyboard until Enter/Esc.
+        if self.rename_chat_id.is_some() {
+            match code {
+                KeyCode::Enter => {
+                    if let Some(id) = self.rename_chat_id.take() {
+                        let title = truncate_title(&self.rename_buffer);
+                        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                            c.title = title.clone();
+                        }
+                        self.rename_buffer.clear();
+                        self.save_chats();
+                        self.set_status(format!("renamed to {title}"));
+                    }
                 }
+                KeyCode::Esc => {
+                    self.rename_chat_id = None;
+                    self.rename_buffer.clear();
+                    self.set_status("rename cancelled");
+                }
+                KeyCode::Backspace => {
+                    self.rename_buffer.pop();
+                }
+                KeyCode::Char(ch) if !ctrl && !alt && !ch.is_control() => {
+                    self.rename_buffer.push(ch);
+                }
+                _ => {}
             }
-            KeyCode::Char('n') if ctrl => {
-                self.new_chat_inner("New chat");
-            }
-            KeyCode::Char('b') if ctrl => {
-                self.sidebar_collapsed = !self.sidebar_collapsed;
-                self.save_chats();
-            }
-            KeyCode::Char('p') if ctrl => {
+            return;
+        }
+        if self.palette.is_some() {
+            self.handle_palette_key(code, mods);
+            return;
+        }
+        if self.picker.is_some() {
+            self.handle_picker_key(code, mods);
+            return;
+        }
+        if self.chat_menu.is_some() {
+            self.handle_menu_key(code, mods);
+            return;
+        }
+
+        if ctrl && code == KeyCode::Char('c') {
+            if self.active().running {
                 let id = self.active_id.clone();
-                self.toggle_pin(&id);
+                self.signal_interrupt(&id, true);
+                self.set_status("hard interrupt sent");
+            } else {
+                self.should_quit = true;
             }
-            KeyCode::Char('w') if ctrl => {
-                if self.chats.len() > 1 {
-                    let idx = self.active_idx();
-                    let closing_id = self.chats[idx].id.clone();
-                    self.signal_interrupt(&closing_id, true);
-                    self.chat_interrupts.remove(&closing_id);
-                    self.chats.remove(idx);
-                    let next_id = self.chats[idx.min(self.chats.len() - 1)].id.clone();
-                    self.activate_chat(&next_id);
-                }
+            return;
+        }
+        if ctrl && code == KeyCode::Char('n') {
+            self.new_chat_inner("New chat");
+            return;
+        }
+        if ctrl && code == KeyCode::Char('b') {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+            self.save_chats();
+            return;
+        }
+        if alt && matches!(code, KeyCode::Char('p' | 'P')) {
+            let id = self.active_id.clone();
+            self.toggle_pin(&id);
+            return;
+        }
+        if ctrl && code == KeyCode::Char('p') {
+            self.open_palette("");
+            return;
+        }
+        if ctrl && code == KeyCode::Char('w') {
+            if self.chats.len() > 1 {
+                let idx = self.active_idx();
+                let closing_id = self.chats[idx].id.clone();
+                self.close_chat(&closing_id);
             }
-            KeyCode::Char('c') if alt => self.start_compaction(),
-            KeyCode::Char('g') if ctrl => {
-                self.view = View::Graph;
-            }
-            KeyCode::Char('G') if self.input.is_empty() => {
-                self.view = View::Graph;
-            }
-            KeyCode::Char('?') if self.input.is_empty() => {
-                self.view = View::Help;
-            }
-            KeyCode::F(1) => {
-                self.view = View::Help;
-            }
-            KeyCode::Char(d) if alt && d.is_ascii_digit() => {
+            return;
+        }
+        if alt && code == KeyCode::Char('c') {
+            self.start_compaction();
+            return;
+        }
+        if Self::graph_toggle_key(code, mods, self.input.is_empty()) {
+            self.view = View::Graph;
+            self.popup_open = false;
+            return;
+        }
+        if self.input.is_empty() && (code == KeyCode::Char('?') || code == KeyCode::F(1)) {
+            self.view = View::Help;
+            return;
+        }
+        if let KeyCode::Char(d) = code {
+            if alt && d.is_ascii_digit() {
                 if let Some(n) = d.to_digit(10) {
                     if let Some(id) = sorted_chat_id(&self.chats, n as usize) {
                         self.activate_chat(&id);
+                        return;
                     }
                 }
             }
+        }
+        if code == KeyCode::Char('m') && !ctrl && !alt && self.input.is_empty() {
+            let row = self
+                .sidebar_rects
+                .iter()
+                .find(|(_, id)| id == &self.active_id)
+                .map(|(r, _)| *r);
+            self.menu_anchor = row;
+            self.chat_menu = Some(ChatMenu {
+                chat_id: self.active_id.clone(),
+                selected: 0,
+            });
+            return;
+        }
+
+        // Slash autocomplete owns navigation/acceptance while it is open.
+        enum OverlayAction {
+            None,
+            Move(i32),
+            Accept(bool), // bool = from input line
+            Close,
+            Submit,
+        }
+        let mut action = OverlayAction::None;
+        if self.cmd_overlay.is_some() {
+            action = match code {
+                KeyCode::Up => OverlayAction::Move(-1),
+                KeyCode::Down => OverlayAction::Move(1),
+                KeyCode::Tab => OverlayAction::Accept(true),
+                KeyCode::Enter => OverlayAction::Accept(true),
+                KeyCode::Esc => OverlayAction::Close,
+                _ => OverlayAction::None,
+            };
+        }
+        match action {
+            OverlayAction::Move(d) => {
+                if let Some(o) = self.cmd_overlay.as_mut() {
+                    if o.matches.is_empty() {
+                        o.selected = 0;
+                    } else {
+                        o.selected =
+                            (o.selected as i32 + d).rem_euclid(o.matches.len() as i32) as usize;
+                    }
+                }
+                return;
+            }
+            OverlayAction::Accept(from_input) => {
+                let idx = self
+                    .cmd_overlay
+                    .as_ref()
+                    .and_then(|o| o.matches.get(o.selected).copied());
+                match idx {
+                    Some(i) => self.accept_command(i, from_input),
+                    None => {
+                        self.cmd_overlay = None;
+                        if code == KeyCode::Enter {
+                            self.submit_input();
+                        }
+                    }
+                }
+                return;
+            }
+            OverlayAction::Close => {
+                self.cmd_overlay = None;
+                return;
+            }
+            OverlayAction::Submit => {
+                self.submit_input();
+                return;
+            }
+            OverlayAction::None => {}
+        }
+
+        match code {
             KeyCode::Enter => self.submit_input(),
             KeyCode::Backspace => {
                 if self.cursor > 0 {
@@ -1363,11 +2355,10 @@ impl App {
                     self.cursor = self.input.chars().count();
                 }
             }
-            KeyCode::Char(ch) if !ctrl && !alt => {
-                self.insert_input(&ch.to_string());
-            }
+            KeyCode::Char(ch) if !ctrl && !alt => self.insert_input(&ch.to_string()),
             _ => {}
         }
+        self.refresh_cmd_overlay();
     }
 
     fn clamp_graph_offset(&mut self) {
@@ -1375,49 +2366,160 @@ impl App {
         self.graph_offset.1 = self.graph_offset.1.clamp(-100, 1000);
     }
 
+    fn graph_back(&mut self) {
+        self.view = View::Chat;
+        self.popup_open = false;
+        self.chat_menu = None;
+        self.menu_anchor = None;
+    }
+
+    fn graph_fit(&mut self) {
+        let reg = self.graph_registry();
+        let root = self.active().agent_id.clone();
+        let entries = ui_graph::chat_subtree(&reg, &root);
+        let layout = ui_graph::layout_graph(&entries);
+        let (w, h) = crossterm::terminal::size().unwrap_or((100, 30));
+        self.graph_offset = (0, 0);
+        self.graph_zoom =
+            ui_graph::fit_zoom(layout.extent, (w.saturating_sub(4), h.saturating_sub(4)));
+    }
+
+    fn handle_popup_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        if code == KeyCode::Esc {
+            self.popup_open = false;
+            return;
+        }
+        if let Some(tab) = popup_tab_from_key(code) {
+            self.popup_tab = tab;
+            self.popup_scroll = 0;
+            return;
+        }
+        match code {
+            KeyCode::Left => {
+                self.popup_tab = match self.popup_tab {
+                    PopupTab::Log => PopupTab::Actions,
+                    PopupTab::Notebook => PopupTab::Log,
+                    PopupTab::Actions => PopupTab::Notebook,
+                };
+                self.popup_scroll = 0;
+            }
+            KeyCode::Right => {
+                self.popup_tab = match self.popup_tab {
+                    PopupTab::Log => PopupTab::Notebook,
+                    PopupTab::Notebook => PopupTab::Actions,
+                    PopupTab::Actions => PopupTab::Log,
+                };
+                self.popup_scroll = 0;
+            }
+            KeyCode::Char('p' | 'P') if !ctrl => self.popup_graph_action(false),
+            KeyCode::Char('w' | 'W') if !ctrl => self.popup_graph_action(false),
+            KeyCode::Char('a' | 'A') if !ctrl => self.popup_graph_action(false),
+            KeyCode::Char('s' | 'S') if !ctrl => self.popup_graph_action(true),
+            KeyCode::Char('r' | 'R') if !ctrl => self.popup_graph_action(true),
+            _ => {}
+        }
+    }
+
+    fn popup_graph_action(&mut self, group_variant: bool) {
+        let Some(id) = self.graph_selected.clone() else {
+            return;
+        };
+        let is_group = id.starts_with("group:");
+        let action = if group_variant && is_group {
+            GraphAction::GroupStop
+        } else if is_group {
+            GraphAction::GroupArchive
+        } else {
+            GraphAction::Archive
+        };
+        self.graph_action(action);
+        self.reg_cache = None;
+    }
+
     fn handle_graph_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
-        let is_group = self
-            .graph_selected
-            .as_deref()
-            .map(|s| s.starts_with("group:"))
-            .unwrap_or(false);
+        let alt = mods.contains(KeyModifiers::ALT);
+        if self.popup_open {
+            self.handle_popup_key(code, mods);
+            return;
+        }
         match code {
-            KeyCode::Esc | KeyCode::Char('q') => self.view = View::Chat,
-            KeyCode::Char('c') if ctrl => self.should_quit = true,
-            KeyCode::Char('G') => self.view = View::Chat,
+            KeyCode::Esc | KeyCode::Char('q' | 'G') => {
+                self.graph_back();
+                return;
+            }
+            KeyCode::Char('g') if alt || ctrl => {
+                self.graph_back();
+                return;
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.should_quit = true;
+                return;
+            }
             KeyCode::Left | KeyCode::Char('h') => self.graph_offset.0 += 4,
             KeyCode::Right | KeyCode::Char('l') => self.graph_offset.0 -= 4,
             KeyCode::Up | KeyCode::Char('k') => self.graph_offset.1 += 2,
             KeyCode::Down | KeyCode::Char('j') => self.graph_offset.1 -= 2,
-            KeyCode::Char('0') => self.graph_offset = (0, 0),
-            KeyCode::Char('n') => {
-                let cid = self.new_chat_inner("New chat");
-                if let Some(c) = self.chats.iter().find(|c| c.id == cid) {
-                    self.graph_selected = Some(c.agent_id.clone());
-                    self.inspector_scroll = 0;
-                }
-                self.reg_cache = None;
+            KeyCode::Char('+' | '=') => self.graph_zoom = self.graph_zoom.saturating_add(1).min(3),
+            KeyCode::Char('-' | '_') => self.graph_zoom = self.graph_zoom.saturating_sub(1).max(1),
+            KeyCode::Char('0') => {
+                self.graph_offset = (0, 0);
+                self.graph_zoom = 1;
             }
-            KeyCode::Char('p' | 'P') if !is_group => self.graph_action(GraphAction::Pause),
-            KeyCode::Char('s' | 'S') => {
-                if is_group {
-                    self.graph_action(GraphAction::GroupStop)
-                } else {
-                    self.graph_action(GraphAction::Stop)
-                }
-            }
-            KeyCode::Char('w' | 'W') if !is_group => self.graph_action(GraphAction::Wake),
-            KeyCode::Char('a' | 'A') => {
-                if is_group {
-                    self.graph_action(GraphAction::GroupArchive)
-                } else {
-                    self.graph_action(GraphAction::Archive)
-                }
-            }
-            KeyCode::Char('r' | 'R') if is_group => self.graph_action(GraphAction::GroupRun),
+            KeyCode::Char('f') => self.graph_fit(),
             KeyCode::Tab => self.cycle_graph_selection(1),
             KeyCode::BackTab => self.cycle_graph_selection(-1),
+            KeyCode::Enter => {
+                if self.graph_selected.is_some() {
+                    self.popup_open = true;
+                    self.popup_tab = PopupTab::Log;
+                    self.popup_scroll = 0;
+                }
+            }
+            KeyCode::Char('p' | 'P') => {
+                let is_group = self
+                    .graph_selected
+                    .as_deref()
+                    .map(|s| s.starts_with("group:"))
+                    .unwrap_or(false);
+                self.graph_action(if is_group {
+                    GraphAction::GroupRun
+                } else {
+                    GraphAction::Pause
+                });
+                self.reg_cache = None;
+            }
+            KeyCode::Char('s' | 'S') => {
+                let is_group = self
+                    .graph_selected
+                    .as_deref()
+                    .map(|s| s.starts_with("group:"))
+                    .unwrap_or(false);
+                self.graph_action(if is_group {
+                    GraphAction::GroupStop
+                } else {
+                    GraphAction::Stop
+                });
+                self.reg_cache = None;
+            }
+            KeyCode::Char('w' | 'W') => {
+                self.graph_action(GraphAction::Wake);
+                self.reg_cache = None;
+            }
+            KeyCode::Char('a' | 'A') => {
+                let is_group = self
+                    .graph_selected
+                    .as_deref()
+                    .map(|s| s.starts_with("group:"))
+                    .unwrap_or(false);
+                self.graph_action(if is_group {
+                    GraphAction::GroupArchive
+                } else {
+                    GraphAction::Archive
+                });
+                self.reg_cache = None;
+            }
             _ => {}
         }
         self.clamp_graph_offset();
@@ -1425,8 +2527,10 @@ impl App {
 
     fn cycle_graph_selection(&mut self, dir: i32) {
         let reg = self.graph_registry();
-        let nodes = graph_layout(&reg);
-        let ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let root = self.active().agent_id.clone();
+        let entries = ui_graph::chat_subtree(&reg, &root);
+        let layout = ui_graph::layout_graph(&entries);
+        let ids: Vec<String> = layout.nodes.iter().map(|n| n.entry.id.clone()).collect();
         if ids.is_empty() {
             return;
         }
@@ -1445,12 +2549,13 @@ impl App {
             Some(cur) => (cur as i32 + dir).rem_euclid(ids.len() as i32) as usize,
         };
         self.graph_selected = Some(ids[next].clone());
-        self.inspector_scroll = 0;
+        self.popup_scroll = 0;
     }
+
+    // ---------------- Mouse ----------------
 
     fn handle_mouse(&mut self, me: crossterm::event::MouseEvent) {
         let (x, y) = (me.column, me.row);
-        // Provider modal intercepts all mouse.
         if self.provider_open {
             if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
                 for (provider_id, r) in self.modal_configured_rects.clone() {
@@ -1470,12 +2575,18 @@ impl App {
                         let now = std::time::Instant::now();
                         let double = matches!(
                             self.last_model_click,
-                            Some((prev, t)) if prev == idx && now.duration_since(t) <= Duration::from_millis(800)
+                            Some((prev, t))
+                                if prev == idx
+                                    && now.duration_since(t) <= Duration::from_millis(800)
                         );
                         self.modal.discovered_idx = idx;
                         self.last_model_click = Some((idx, now));
                         if double {
-                            let m = self.modal.discovered.get(idx).cloned().unwrap_or_default();
+                            let m = self
+                                .modal
+                                .selected_model()
+                                .map(|m| m.id.clone())
+                                .unwrap_or_default();
                             self.finish_provider_setup(m);
                         }
                         return;
@@ -1502,20 +2613,18 @@ impl App {
                             "discover" => self.start_discovery(),
                             "signin" => self.start_oauth_signin(),
                             "save" => {
-                                let m = if self.modal.discovered.is_empty() {
-                                    let p = self.modal.preset();
-                                    if self.modal.model.trim().is_empty() {
-                                        p.default_model.to_string()
-                                    } else {
-                                        self.modal.model.trim().to_string()
-                                    }
-                                } else {
-                                    self.modal
-                                        .discovered
-                                        .get(self.modal.discovered_idx)
-                                        .cloned()
-                                        .unwrap_or_default()
-                                };
+                                let m = self
+                                    .modal
+                                    .selected_model()
+                                    .map(|m| m.id.clone())
+                                    .unwrap_or_else(|| {
+                                        let p = self.modal.preset();
+                                        if self.modal.model.trim().is_empty() {
+                                            p.default_model.to_string()
+                                        } else {
+                                            self.modal.model.trim().to_string()
+                                        }
+                                    });
                                 self.finish_provider_setup(m);
                             }
                             "cancel" if self.config.has_usable_provider() => {
@@ -1543,13 +2652,87 @@ impl App {
     fn handle_chat_mouse(&mut self, me: crossterm::event::MouseEvent) {
         let (x, y) = (me.column, me.row);
         match me.kind {
-            MouseEventKind::ScrollDown => {
-                self.scroll = self.scroll.saturating_add(2);
-            }
-            MouseEventKind::ScrollUp => {
-                self.scroll = self.scroll.saturating_sub(2);
+            MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_add(2),
+            MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_sub(2),
+            MouseEventKind::Down(MouseButton::Right) => {
+                for (r, id) in self.sidebar_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        self.menu_anchor = Some(r);
+                        self.chat_menu = Some(ChatMenu {
+                            chat_id: id,
+                            selected: 0,
+                        });
+                        return;
+                    }
+                }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.palette.is_some() {
+                    for (r, idx) in self.palette_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            self.accept_command(idx, false);
+                            return;
+                        }
+                    }
+                    self.palette = None;
+                    return;
+                }
+                if self.picker.is_some() {
+                    for (r, idx) in self.picker_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            if let Some(p) = self.picker.as_mut() {
+                                p.selected = idx;
+                            }
+                            self.apply_picker();
+                            return;
+                        }
+                    }
+                    self.picker = None;
+                    return;
+                }
+                if self.chat_menu.is_some() {
+                    for (r, idx) in self.menu_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            let id = self.chat_menu.as_ref().map(|m| m.chat_id.clone());
+                            self.chat_menu = None;
+                            self.menu_anchor = None;
+                            if let Some(id) = id {
+                                self.apply_menu_action(&id, idx);
+                            }
+                            return;
+                        }
+                    }
+                    self.chat_menu = None;
+                    self.menu_anchor = None;
+                    return;
+                }
+                if self.cmd_overlay.is_some() {
+                    for (r, idx) in self.cmd_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            self.accept_command(idx, true);
+                            return;
+                        }
+                    }
+                    self.cmd_overlay = None;
+                    return;
+                }
+                for (r, label) in self.sidebar_nav_rects.clone() {
+                    if rect_contains(r, x, y) {
+                        match label {
+                            "new" => {
+                                self.new_chat_inner("New chat");
+                            }
+                            "images" => {
+                                self.set_status("Images are generated by the agent on request")
+                            }
+                            "library" => self.set_status("Library: see /notebook and /export"),
+                            "plugins" => self.set_status("Plugins: see /mcp and /skills"),
+                            "more" => self.open_palette(""),
+                            _ => {}
+                        }
+                        return;
+                    }
+                }
                 if let Some(r) = self.new_chat_rect {
                     if rect_contains(r, x, y) {
                         self.new_chat_inner("New chat");
@@ -1560,12 +2743,6 @@ impl App {
                     if rect_contains(r, x, y) {
                         self.sidebar_collapsed = !self.sidebar_collapsed;
                         self.save_chats();
-                        return;
-                    }
-                }
-                for (r, id) in self.pin_rects.clone() {
-                    if rect_contains(r, x, y) {
-                        self.toggle_pin(&id);
                         return;
                     }
                 }
@@ -1602,22 +2779,44 @@ impl App {
         let (x, y) = (me.column, me.row);
         match me.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.graph_last_mouse = Some((x, y));
-                for (r, action) in self.button_rects.clone() {
-                    if rect_contains(r, x, y) {
-                        self.graph_action(action);
-                        return;
+                if self.popup_open {
+                    if let Some(r) = self.popup_rect {
+                        if !rect_contains(r, x, y) {
+                            self.popup_open = false;
+                            return;
+                        }
                     }
+                    for (r, tab) in self.popup_tab_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            self.popup_tab = tab;
+                            self.popup_scroll = 0;
+                            return;
+                        }
+                    }
+                    for (r, action) in self.button_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            self.graph_action(action);
+                            self.reg_cache = None;
+                            return;
+                        }
+                    }
+                    return;
                 }
+                self.graph_last_mouse = Some((x, y));
                 for (r, id) in self.node_rects.clone() {
                     if rect_contains(r, x, y) {
                         self.graph_selected = Some(id);
-                        self.inspector_scroll = 0;
+                        self.popup_open = true;
+                        self.popup_tab = PopupTab::Log;
+                        self.popup_scroll = 0;
                         return;
                     }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.popup_open {
+                    return;
+                }
                 if let Some((lx, ly)) = self.graph_last_mouse {
                     self.graph_offset.0 += x as i32 - lx as i32;
                     self.graph_offset.1 += y as i32 - ly as i32;
@@ -1625,30 +2824,26 @@ impl App {
                 self.graph_last_mouse = Some((x, y));
                 self.clamp_graph_offset();
             }
-            MouseEventKind::Up(_) => {
-                self.graph_last_mouse = None;
-            }
-            MouseEventKind::ScrollDown => {
-                if let Some(r) = self.inspector_rect {
-                    if rect_contains(r, x, y) {
-                        self.inspector_scroll = self.inspector_scroll.saturating_add(2);
+            MouseEventKind::Up(_) => self.graph_last_mouse = None,
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let up = matches!(me.kind, MouseEventKind::ScrollUp);
+                if self.popup_open
+                    && self
+                        .popup_rect
+                        .map(|r| rect_contains(r, x, y))
+                        .unwrap_or(false)
+                {
+                    if up {
+                        self.popup_scroll = self.popup_scroll.saturating_sub(2);
                     } else {
-                        self.graph_offset.1 -= 2;
+                        self.popup_scroll = self.popup_scroll.saturating_add(2);
                     }
+                    return;
+                }
+                if up {
+                    self.graph_offset.1 += 2;
                 } else {
                     self.graph_offset.1 -= 2;
-                }
-                self.clamp_graph_offset();
-            }
-            MouseEventKind::ScrollUp => {
-                if let Some(r) = self.inspector_rect {
-                    if rect_contains(r, x, y) {
-                        self.inspector_scroll = self.inspector_scroll.saturating_sub(2);
-                    } else {
-                        self.graph_offset.1 += 2;
-                    }
-                } else {
-                    self.graph_offset.1 += 2;
                 }
                 self.clamp_graph_offset();
             }
@@ -1706,12 +2901,8 @@ impl App {
                 _ => {}
             },
             ModalStage::Fields => match code {
-                KeyCode::Tab | KeyCode::Down => {
-                    self.modal.field = (self.modal.field + 1) % 3;
-                }
-                KeyCode::BackTab | KeyCode::Up => {
-                    self.modal.field = (self.modal.field + 2) % 3;
-                }
+                KeyCode::Tab | KeyCode::Down => self.modal.field = (self.modal.field + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => self.modal.field = (self.modal.field + 2) % 3,
                 KeyCode::Enter => {
                     if self.modal.discover_failed {
                         let p = self.modal.preset();
@@ -1725,9 +2916,7 @@ impl App {
                         self.start_discovery();
                     }
                 }
-                KeyCode::Esc => {
-                    self.modal.stage = ModalStage::Presets;
-                }
+                KeyCode::Esc => self.modal.stage = ModalStage::Presets,
                 KeyCode::Backspace => {
                     self.modal.discover_failed = false;
                     self.modal.seq += 1;
@@ -1759,21 +2948,42 @@ impl App {
                     self.modal.discovered_idx = self.modal.discovered_idx.saturating_sub(1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if self.modal.discovered_idx + 1 < self.modal.discovered.len() {
+                    if self.modal.discovered_idx + 1 < self.modal.visible.len() {
                         self.modal.discovered_idx += 1;
                     }
                 }
                 KeyCode::Enter => {
                     let m = self
                         .modal
-                        .discovered
-                        .get(self.modal.discovered_idx)
-                        .cloned()
-                        .unwrap_or_default();
+                        .selected_model()
+                        .map(|m| m.id.clone())
+                        .unwrap_or_else(|| {
+                            let p = self.modal.preset();
+                            if self.modal.model.trim().is_empty() {
+                                p.default_model.to_string()
+                            } else {
+                                self.modal.model.trim().to_string()
+                            }
+                        });
                     self.finish_provider_setup(m);
                 }
                 KeyCode::Esc => {
                     self.modal.stage = ModalStage::Fields;
+                }
+                KeyCode::Char('a') if ctrl => {
+                    if self.modal.preset().oauth.is_some() {
+                        self.start_oauth_signin();
+                    } else {
+                        self.set_status("this provider has no browser sign-in");
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.modal.filter.pop();
+                    self.modal.rebuild_visible();
+                }
+                KeyCode::Char(ch) if !ctrl && !ch.is_control() => {
+                    self.modal.filter.push(ch);
+                    self.modal.rebuild_visible();
                 }
                 _ => {}
             },
@@ -1791,6 +3001,7 @@ impl App {
     // ---------------- Drawing ----------------
 
     fn draw(&mut self, f: &mut Frame, tick: u64) {
+        theme::apply_base(f);
         match self.view {
             View::Graph => self.draw_graph(f, tick),
             View::Help => {
@@ -1809,338 +3020,448 @@ impl App {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(1),
                 Constraint::Min(0),
-                Constraint::Length(3),
+                Constraint::Length(2),
                 Constraint::Length(1),
             ])
             .split(area);
         self.draw_tabs(f, rows[0], tick);
-        // main: sidebar + chat
-        let main_chunks = if self.sidebar_collapsed {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(0), Constraint::Min(0)])
-                .split(rows[1])
+        let sidebar_w = if self.sidebar_collapsed {
+            1u16
         } else {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(30), Constraint::Min(0)])
-                .split(rows[1])
+            ((area.width / 5).clamp(24, 32) as u16).min(rows[1].width)
         };
+        let main = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(sidebar_w), Constraint::Min(0)])
+            .split(rows[1]);
         if self.sidebar_collapsed {
             self.sidebar_rects.clear();
+            self.sidebar_nav_rects.clear();
             self.new_chat_rect = None;
+            self.draw_sidebar_rail(f, main[0]);
         } else {
-            self.draw_sidebar(f, main_chunks[0], tick);
+            self.draw_sidebar(f, main[0], tick);
         }
-        self.draw_messages(f, main_chunks[1]);
-        // input
-        let input_block = Block::default()
-            .borders(Borders::ALL)
-            .title(" Message  (Enter=send · /compact · G=graph · F1=help) ");
-        let inner = input_block.inner(rows[2]);
-        f.render_widget(input_block, rows[2]);
-        let avail = inner.width.saturating_sub(2) as usize;
-        let (visible, cur_off) = input_viewport(&self.input, self.cursor, avail);
-        let text = format!("› {visible}");
-        f.render_widget(Paragraph::new(text), inner);
-        let cx = inner.x + 2 + (cur_off as u16).min(inner.width.saturating_sub(3));
-        if inner.width > 2 && inner.height > 0 {
-            f.set_cursor_position((cx, inner.y));
-        }
+        self.draw_messages(f, main[1]);
+        self.draw_input(f, rows[2]);
+        self.draw_rename(f);
         self.draw_status(f, rows[3], tick);
+
+        // Floating layers, last one on top.
+        self.draw_cmd_overlay(f);
+        self.draw_chat_menu(f);
+        self.draw_palette(f);
+        self.draw_picker(f);
     }
 
-    fn draw_tabs(&mut self, f: &mut Frame, area: Rect, tick: u64) {
+    fn draw_tabs(&mut self, f: &mut Frame, area: Rect, _tick: u64) {
         self.tab_rects.clear();
-        self.pin_rects.clear();
         self.tab_scroll_rects.clear();
-        let spin = SPINNER[(tick / 2 % 10) as usize];
-        let collapse_label = if self.sidebar_collapsed {
-            " » "
-        } else {
-            " « "
-        };
-        let collapse_rect = Rect {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let rail = Rect {
             x: area.x,
             y: area.y,
-            width: 3,
-            height: area.height,
+            width: 1,
+            height: 1,
         };
-        self.collapse_rect = Some(collapse_rect);
-        let mut spans: Vec<Span> = vec![Span::styled(
-            collapse_label.to_string(),
-            Style::default().fg(Color::Yellow),
-        )];
-        let order = sorted_chat_indices(&self.chats);
-        let mut entries: Vec<(String, u16, String, usize)> = Vec::new();
-        for &idx in &order {
-            let c = &self.chats[idx];
+        self.collapse_rect = Some(rail);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                if self.sidebar_collapsed { "▸" } else { "▾" },
+                theme::accent_text(),
+            )),
+            rail,
+        );
+
+        let order: Vec<usize> = sorted_chat_indices(&self.chats)
+            .into_iter()
+            .filter(|&i| !self.chats[i].archived)
+            .collect();
+        let mut entries: Vec<(String, u16, String)> = Vec::new();
+        for &i in &order {
+            let c = &self.chats[i];
             let mut label = String::new();
-            if c.pinned {
-                label.push('📌');
-            }
-            if c.running {
-                label.push_str(spin);
-                label.push(' ');
-            }
             if c.unread && c.id != self.active_id {
-                label.push_str("● ");
+                label.push_str("• ");
             }
-            label.push_str(&crate::config::truncate(&c.title, 18));
+            label.push_str(&theme::truncate_silent(&c.title, 16));
             label.push_str("  ");
-            let w = (label.chars().count() as u16) + 2;
-            entries.push((label, w, c.id.clone(), idx));
+            let w = (theme::char_len(&label) + 1) as u16;
+            entries.push((label, w, c.id.clone()));
         }
-        let widths: Vec<u16> = entries.iter().map(|e| e.1).collect();
         let active_pos = entries
             .iter()
             .position(|e| e.2 == self.active_id)
             .unwrap_or(0);
-        let avail = area.width.saturating_sub(5);
-        let total_w: u32 = widths.iter().map(|w| *w as u32).sum();
-        let mut avail_eff = avail;
+        let mut avail = area.width.saturating_sub(2);
         if self.tab_offset > 0 {
-            avail_eff = avail_eff.saturating_sub(3);
+            avail = avail.saturating_sub(2);
         }
-        if total_w > avail as u32 {
-            avail_eff = avail_eff.saturating_sub(3);
+        let total: u32 = entries.iter().map(|e| e.1 as u32).sum();
+        if total > avail as u32 {
+            avail = avail.saturating_sub(2);
         }
-        let offset = if entries.is_empty() {
-            0
-        } else {
-            tab_offset_for(active_pos, self.tab_offset, &widths, avail_eff)
-        };
-        self.tab_offset = offset;
-        let mut x = area.x + 3;
-        let limit = area.x + area.width.saturating_sub(4);
-        if offset > 0 {
-            let rect = Rect {
-                x,
-                y: area.y,
-                width: 3,
-                height: area.height,
-            };
-            self.tab_scroll_rects.push((rect, -1));
-            spans.push(Span::styled(
-                " ‹ ".to_string(),
-                Style::default().fg(Color::Yellow),
-            ));
-            x += 3;
-        }
-        let mut last_visible: Option<usize> = None;
-        for (pos, e) in entries.iter().enumerate().skip(offset) {
-            let (label, w, id, idx) = e;
-            let c = &self.chats[*idx];
-            let active = c.id == self.active_id;
-            if x + *w > limit {
-                break;
-            }
-            let rect = Rect {
-                x,
-                y: area.y,
-                width: *w,
-                height: area.height,
-            };
-            self.tab_rects.push((rect, id.clone()));
-            self.pin_rects.push((
-                Rect {
-                    x: x + 1,
-                    y: area.y,
-                    width: 2,
-                    height: area.height,
-                },
-                id.clone(),
-            ));
-            let style = if active {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else if c.unread {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            spans.push(Span::styled(format!(" {label}"), style));
-            x += *w;
-            last_visible = Some(pos);
-        }
-        let has_right = last_visible.map(|p| p + 1 < entries.len()).unwrap_or(false);
-        if has_right && x + 3 <= area.x + area.width {
-            let rect = Rect {
-                x,
-                y: area.y,
-                width: 3,
-                height: area.height,
-            };
-            self.tab_scroll_rects.push((rect, 1));
-            spans.push(Span::styled(
-                " › ".to_string(),
-                Style::default().fg(Color::Yellow),
-            ));
-        }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" agent0 chats  (click tab · Ctrl-N new · Ctrl-B sidebar · Ctrl-P pin) ");
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        f.render_widget(Paragraph::new(Line::from(spans)), inner);
-    }
-
-    fn draw_sidebar(&mut self, f: &mut Frame, area: Rect, tick: u64) {
-        self.sidebar_rects.clear();
-        let spin = SPINNER[(tick / 2 % 10) as usize];
-        let block = Block::default().borders(Borders::ALL).title(" Chats ");
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        if inner.height == 0 || inner.width == 0 {
-            return;
-        }
-        // + New Chat button
-        let btn = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width.min(16),
-            height: 1,
-        };
-        self.new_chat_rect = Some(btn);
-        f.render_widget(
-            Paragraph::new(Span::styled(
-                "[+ New Chat]",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            btn,
+        self.tab_offset = tab_offset_for(
+            active_pos,
+            self.tab_offset,
+            &entries.iter().map(|e| e.1).collect::<Vec<_>>(),
+            avail,
         );
-        let mut lines: Vec<Line> = vec![Line::from("")];
-        let order = sorted_chat_indices(&self.chats);
-        let capacity = inner.height.saturating_sub(2) as usize;
-        let active_pos = order
-            .iter()
-            .position(|&i| self.chats[i].id == self.active_id)
-            .unwrap_or(0);
-        self.sidebar_offset =
-            scroll_offset_for(active_pos, self.sidebar_offset, capacity, order.len());
-        for &idx in order.iter().skip(self.sidebar_offset) {
-            let c = &self.chats[idx];
-            let active = c.id == self.active_id;
-            let mut s = String::new();
-            if c.pinned {
-                s.push('📌');
-            }
-            if c.running {
-                s.push_str(spin);
-                s.push(' ');
-            } else if c.unread && !active {
-                s.push_str("● ");
-            } else {
-                s.push_str("  ");
-            }
-            s.push_str(&crate::config::truncate(&c.title, 20));
-            let y = inner.y + 2 + self.sidebar_rects.len() as u16;
-            if y >= inner.y + inner.height {
-                break;
-            }
+
+        let mut x = area.x + 1;
+        let limit = area.x + area.width.saturating_sub(1);
+        let mut spans: Vec<Span> = Vec::new();
+        if self.tab_offset > 0 {
             let rect = Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
+                x,
+                y: area.y,
+                width: 2,
                 height: 1,
             };
-            self.sidebar_rects.push((rect, c.id.clone()));
-            self.pin_rects.push((
+            self.tab_scroll_rects.push((rect, -1));
+            spans.push(Span::styled("‹ ", theme::accent_text()));
+            x += 2;
+        }
+        let mut last = 0usize;
+        for (pos, e) in entries.iter().enumerate().skip(self.tab_offset) {
+            if x + e.1 > limit {
+                break;
+            }
+            last = pos;
+            let rect = Rect {
+                x,
+                y: area.y,
+                width: e.1,
+                height: 1,
+            };
+            self.tab_rects.push((rect, e.2.clone()));
+            let style = if e.2 == self.active_id {
+                Style::default()
+                    .fg(Palette::accent())
+                    .add_modifier(Modifier::UNDERLINED)
+            } else {
+                theme::muted()
+            };
+            spans.push(Span::styled(format!(" {}", e.0), style));
+            x += e.1;
+        }
+        if last + 1 < entries.len() && x + 2 <= area.x + area.width {
+            let rect = Rect {
+                x,
+                y: area.y,
+                width: 2,
+                height: 1,
+            };
+            self.tab_scroll_rects.push((rect, 1));
+            spans.push(Span::styled(" ›", theme::accent_text()));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn draw_sidebar_rail(&mut self, f: &mut Frame, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        f.render_widget(
+            Paragraph::new(Span::styled("▸", theme::subtle())),
+            Rect {
+                x: area.x,
+                y: area.y,
+                width: 1,
+                height: 1,
+            },
+        );
+        let mut y = area.y + 2;
+        for (idx, c) in self.chats.iter().enumerate() {
+            if c.archived || y >= area.y + area.height {
+                continue;
+            }
+            let mark = if c.unread {
+                "•"
+            } else if c.pinned {
+                "·"
+            } else {
+                " "
+            };
+            let style = if idx == self.active_idx() {
+                theme::accent_text()
+            } else {
+                theme::subtle()
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(mark, style)),
                 Rect {
-                    x: inner.x,
+                    x: area.x,
                     y,
-                    width: 2,
+                    width: 1,
                     height: 1,
                 },
-                c.id.clone(),
-            ));
-            let style = if active {
-                Style::default().fg(Color::Black).bg(Color::Cyan)
-            } else if c.unread {
-                Style::default().fg(Color::Yellow)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-            lines.push(Line::from(Span::styled(s, style)));
+            );
+            y += 1;
         }
-        let hint = vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "Ctrl-B collapse",
-                Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(Span::styled(
-                "Ctrl-P pin active",
-                Style::default().fg(Color::DarkGray),
-            )),
-            Line::from(Span::styled(
-                "Alt+1-9 switch",
-                Style::default().fg(Color::DarkGray),
-            )),
+    }
+
+    fn draw_sidebar(&mut self, f: &mut Frame, area: Rect, _tick: u64) {
+        self.sidebar_rects.clear();
+        self.sidebar_nav_rects.clear();
+        if area.width < 4 || area.height < 8 {
+            return;
+        }
+        let nav = [
+            ("new", "＋ New chat"),
+            ("images", "◇ Images"),
+            ("library", "▤ Library"),
+            ("plugins", "⌘ Plugins"),
+            ("more", "⋯ More"),
         ];
-        lines.extend(hint);
-        f.render_widget(Paragraph::new(lines), inner);
+        for (i, (id, label)) in nav.iter().enumerate() {
+            let r = Rect {
+                x: area.x,
+                y: area.y + i as u16,
+                width: area.width,
+                height: 1,
+            };
+            self.sidebar_nav_rects.push((r, *id));
+            if *id == "new" {
+                self.new_chat_rect = Some(r);
+            }
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    theme::truncate_silent(label, area.width.saturating_sub(1) as usize),
+                    if *id == "new" {
+                        theme::accent_text()
+                    } else {
+                        theme::muted()
+                    },
+                )),
+                r,
+            );
+        }
+
+        let mut y = area.y + 6;
+        let mut drawn = 0usize;
+        let order: Vec<usize> = sorted_chat_indices(&self.chats)
+            .into_iter()
+            .filter(|&i| !self.chats[i].archived)
+            .collect();
+        let pinned: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&i| self.chats[i].pinned)
+            .collect();
+        let recent: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&i| !self.chats[i].pinned)
+            .collect();
+        for (title, group) in [("PINNED", &pinned), ("RECENTS", &recent)] {
+            if group.is_empty() || y >= area.y + area.height.saturating_sub(1) {
+                continue;
+            }
+            f.render_widget(
+                Paragraph::new(Span::styled(*title, theme::subtle())),
+                Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: 1,
+                },
+            );
+            y += 1;
+            for &i in group.iter().skip(self.sidebar_offset) {
+                if y >= area.y + area.height.saturating_sub(1) {
+                    break;
+                }
+                let c = &self.chats[i];
+                let active = c.id == self.active_id;
+                let gutter = if c.unread && !active {
+                    "•"
+                } else if c.running {
+                    "·"
+                } else {
+                    " "
+                };
+                let rail = if active { "›" } else { " " };
+                let avail = area.width.saturating_sub(4) as usize;
+                let title = theme::truncate_silent(&c.title, avail);
+                let row = format!("{gutter}{rail} {title}");
+                let style = if active {
+                    Style::default()
+                        .fg(Palette::fg())
+                        .bg(Palette::accent_soft())
+                } else {
+                    theme::body()
+                };
+                let r = Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: 1,
+                };
+                self.sidebar_rects.push((r, c.id.clone()));
+                f.render_widget(Paragraph::new(Span::styled(row, style)), r);
+                y += 1;
+                drawn += 1;
+            }
+        }
+        if drawn == 0 {
+            f.render_widget(
+                Paragraph::new(Span::styled("No chats", theme::subtle())),
+                Rect {
+                    x: area.x,
+                    y,
+                    width: area.width,
+                    height: 1,
+                },
+            );
+        }
     }
 
     fn draw_messages(&mut self, f: &mut Frame, area: Rect) {
-        let chat = self.active().clone();
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(format!(" {}  ·  {}  ", chat.title, chat.agent_id));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        let mut lines: Vec<Line> = Vec::new();
-        for m in &chat.messages {
-            let (label, color) = match m.role.as_str() {
-                "user" => ("you", Color::Green),
-                "assistant" => ("agent", Color::Cyan),
-                _ => ("system", Color::Yellow),
-            };
-            lines.push(Line::from(Span::styled(
-                format!("{label}: "),
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            )));
-            for l in m.text.lines() {
-                lines.push(Line::from(format!("  {l}")));
-            }
-            if m.text.is_empty() {
+        let chat = self.active();
+        let width = area.width as usize;
+        let key = (
+            chat.id.clone(),
+            chat.messages.len(),
+            chat.messages
+                .last()
+                .map(|m| theme::char_len(&m.text))
+                .unwrap_or(0),
+            theme::char_len(&chat.streaming),
+            width,
+        );
+        let stale = self
+            .msg_cache
+            .as_ref()
+            .map(|c| c.key != key)
+            .unwrap_or(true);
+        if stale {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            for m in &chat.messages {
+                let eyebrow = match m.role.as_str() {
+                    "user" => "you",
+                    "assistant" => "agent",
+                    _ => "system",
+                };
+                lines.push(Line::from(Span::styled(eyebrow, theme::muted())));
+                let wrapped = theme::wrap_text(&m.text, 2, width);
+                for (i, w) in wrapped.into_iter().enumerate() {
+                    if i == 0 {
+                        let prefix = if m.role == "user" { "› " } else { "  " };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                if m.role == "user" {
+                                    theme::accent_text()
+                                } else {
+                                    theme::subtle()
+                                },
+                            ),
+                            Span::styled(w, theme::body()),
+                        ]));
+                    } else {
+                        lines.push(Line::from(Span::styled(w, theme::body())));
+                    }
+                }
                 lines.push(Line::from(""));
             }
-            lines.push(Line::from(""));
-        }
-        if !chat.streaming.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "agent (streaming):",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )));
-            for l in chat.streaming.lines() {
-                lines.push(Line::from(format!("  {l}")));
+            if !chat.streaming.is_empty() {
+                let wrapped = theme::wrap_text(&chat.streaming, 2, width);
+                let mut iter = wrapped.into_iter().peekable();
+                while let Some(w) = iter.next() {
+                    if iter.peek().is_none() {
+                        lines.push(Line::from(vec![
+                            Span::styled("  ", theme::subtle()),
+                            Span::styled(w, theme::body()),
+                            Span::styled("▍", theme::accent_text()),
+                        ]));
+                    } else {
+                        lines.push(Line::from(Span::styled(w, theme::body())));
+                    }
+                }
             }
+            self.msg_cache = Some(MsgCache { key, lines });
         }
-        if chat.running && chat.streaming.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "agent is running… (Ctrl-C hard-interrupts)",
-                Style::default().fg(Color::DarkGray),
-            )));
-        }
-        let total = lines.len() as u16;
-        let visible = inner.height;
+        let total = self
+            .msg_cache
+            .as_ref()
+            .map(|c| c.lines.len() as u16)
+            .unwrap_or(0);
+        let visible = area.height;
         let max_scroll = total.saturating_sub(visible);
-        // scroll=0 means pinned to bottom (unless user scrolled up via wheel which sets >0 counting from top-ish). Wheel adjusts `scroll` as offset from bottom.
         let y = if self.scroll == 0 {
             max_scroll
         } else {
             max_scroll.saturating_sub(self.scroll)
         };
-        f.render_widget(Paragraph::new(lines).scroll((y, 0)), inner);
+        let lines = self
+            .msg_cache
+            .as_ref()
+            .map(|c| c.lines.clone())
+            .unwrap_or_default();
+        f.render_widget(Paragraph::new(lines).scroll((y, 0)), area);
+    }
+
+    fn draw_input(&mut self, f: &mut Frame, area: Rect) {
+        let block = Block::default()
+            .borders(Borders::TOP)
+            .border_style(theme::border_dim_style())
+            .style(Style::default().bg(Palette::bg()));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        self.input_rect = Some(inner);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let avail = inner.width.saturating_sub(2) as usize;
+        let (visible, cur_off) = input_viewport(&self.input, self.cursor, avail);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("› ", theme::accent_text()),
+                Span::styled(visible, theme::body()),
+            ])),
+            inner,
+        );
+        let cx = inner.x + 1 + (cur_off as u16).min(inner.width.saturating_sub(2));
+        f.buffer_mut().set_style(
+            Rect {
+                x: cx,
+                y: inner.y,
+                width: 1,
+                height: 1,
+            },
+            Style::default()
+                .fg(Palette::fg())
+                .bg(Palette::surface_alt())
+                .add_modifier(Modifier::REVERSED),
+        );
+    }
+
+    fn draw_rename(&mut self, f: &mut Frame) {
+        if self.rename_chat_id.is_none() {
+            return;
+        }
+        let area = f.area();
+        let w = area.width.saturating_sub(4).min(50);
+        let r = Rect {
+            x: area.x + 2,
+            y: area.y + 1,
+            width: w,
+            height: 1,
+        };
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("› ", theme::accent_text()),
+                Span::styled(self.rename_buffer.clone(), theme::body()),
+                Span::styled("▍", theme::accent_text()),
+            ])),
+            r,
+        );
     }
 
     fn draw_status(&mut self, f: &mut Frame, area: Rect, tick: u64) {
@@ -2148,18 +3469,6 @@ impl App {
             self.status.clear();
         }
         let chat = self.active();
-        let spin = SPINNER[(tick / 2 % 10) as usize];
-        let limit = self.config.context_limit_tokens.max(1);
-        let pct = if limit > 0 {
-            (chat.last_usage as f64 / limit as f64 * 100.0) as usize
-        } else {
-            0
-        };
-        let wm = (self.config.watermark * 100.0) as usize;
-        let bar_len = 12usize;
-        let filled = ((pct as f64 / 100.0) * bar_len as f64) as usize;
-        let bar: String =
-            "█".repeat(filled.min(bar_len)) + &"░".repeat(bar_len.saturating_sub(filled));
         let prov = if chat.provider_id.is_empty() {
             self.config.active_provider.clone()
         } else {
@@ -2170,64 +3479,86 @@ impl App {
         } else {
             chat.model.clone()
         };
-        let running = if chat.running {
-            format!("{spin} running ")
+        let spin = if chat.running {
+            format!("{} ", spinner(tick))
         } else {
             String::new()
         };
-        let text = if !self.status.is_empty() {
-            format!("{running}{} · {prov}/{model}", self.status)
+        let state = if !self.status.is_empty() {
+            self.status.clone()
+        } else if chat.running {
+            "running".to_string()
         } else {
-            format!("{running}{prov}/{model} · ctx {bar} {pct}% (compact at {wm}%) · G graph · /provider · /compact · Ctrl-C interrupt/quit")
+            "ready".to_string()
         };
-        f.render_widget(
-            Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray))),
-            area,
+        let left = format!(
+            "{}{state} · {}@{}",
+            spin,
+            if model.is_empty() { "-" } else { &model },
+            if prov.is_empty() { "-" } else { &prov }
         );
+        let limit = self.config.context_limit_tokens.max(1);
+        let pct = (chat.last_usage * 100 / limit).min(999);
+        let cells = 8usize;
+        let filled = (pct * cells / 100).min(cells);
+        let right_len = 12 + cells + 8;
+        let pad = area
+            .width
+            .saturating_sub(theme::char_len(&left) + right_len);
+        let spans = vec![
+            Span::styled(left, theme::muted()),
+            Span::raw(" ".repeat(pad as usize)),
+            Span::styled(format!("ctx {pct}% "), theme::subtle()),
+            Span::styled("━".repeat(filled), theme::accent_text()),
+            Span::styled("─".repeat(cells.saturating_sub(filled)), theme::subtle()),
+            Span::styled(" ? help", theme::subtle()),
+        ];
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn draw_help(&mut self, f: &mut Frame) {
-        let area = centered(f.area(), 70, 60);
+        let area = centered(f.area(), 74, 72);
         f.render_widget(Clear, area);
-        let text = "\
-agent0 keybinds
-──────────────
-Enter            send message
-Ctrl-N           new chat
-Ctrl-B           toggle sidebar
-Ctrl-P (in chat) pin active chat
-Ctrl-W           close active chat
-Alt+1..9         switch chat
-Tab click        switch chat · wheel scrolls
-Ctrl-C           hard-interrupt running chat (idle: quit)
-Alt+C / /compact compact context now (out-of-band agent)
-G (empty input)  agent graph · Ctrl-G anywhere in chat
-/provider        provider setup modal (paste key, auto-discover models)
-/profile <name>  apply a named config profile (provider/model/watermark)
-/model <name>    switch model · /pin · /clear · /new · /quit
-F1 or ?          this help
-
-Graph: drag mouse / HJKL / arrows pan · wheel scrolls
-       click node · Tab cycles · 0 resets pan
-       P pause · S stop · W wake · A archive (group nodes: S stop group ·
-       A archive group · R resume group) · wheel over inspector scrolls it
-
-Reason rule: every execution tool call needs a non-empty
-`reason` (or \"nan\"/\"none\" for trivial actions). Notebook
-tools (read_slice/search/raw_log) are on-demand — the
-notebook stays hidden from context until fetched.
-
-Press any key / click to close.";
-        let block = Block::default().borders(Borders::ALL).title(" Help ");
-        f.render_widget(block.clone(), area);
+        let block = theme::popup_block(" Help ");
         let inner = block.inner(area);
-        f.render_widget(Paragraph::new(text), inner);
+        f.render_widget(block, area);
+        let text = "\
+Enter              send message / run command
+/                  slash autocomplete (↑↓ · Tab/Enter · Esc)
+Ctrl-P              command palette (search grouped commands)
+Ctrl-N / Ctrl-B     new chat / toggle sidebar
+Alt-P               pin active chat
+Ctrl-W              close active chat
+Alt+1..9            switch chat
+m / right-click     chat actions (Pin, Rename, Archive, Delete)
+Ctrl-C              hard-interrupt running chat (idle: quit)
+Alt+C / /compact    compact context now
+Ctrl-G / Alt+G      agent graph (G also works on empty input)
+F1 or ?             this help
+
+Graph: drag / HJKL / arrows pan · +/- zoom · f fit · 0 reset
+       Tab cycles nodes · Enter/click opens node popup
+       popup: 1/2/3 tabs · P pause · S stop · W wake · A archive
+
+Only one ember accent marks active things. Status lives on the
+bottom line. Notebook tools are on-demand; raw log is immutable.
+Press any key / click to close.";
+        f.render_widget(
+            Paragraph::new(
+                theme::wrap_text(text, 1, inner.width as usize)
+                    .into_iter()
+                    .map(|l| Line::from(Span::styled(l, theme::body())))
+                    .collect::<Vec<_>>(),
+            ),
+            inner,
+        );
     }
 
+    // ---------------- Provider modal ----------------
+
     fn draw_provider_modal(&mut self, f: &mut Frame, tick: u64) {
-        let area = centered(f.area(), 76, 80);
+        let area = centered(f.area(), 78, 82);
         f.render_widget(Clear, area);
-        let spin = SPINNER[(tick / 2 % 10) as usize];
         let title = format!(
             " Provider Setup — {} ",
             match self.modal.stage {
@@ -2237,7 +3568,7 @@ Press any key / click to close.";
                 ModalStage::Working => "discovering…",
             }
         );
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = theme::popup_block(&title);
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.modal_preset_rects.clear();
@@ -2245,60 +3576,61 @@ Press any key / click to close.";
         self.modal_configured_rects.clear();
         self.modal_field_rects.clear();
         self.modal_model_rects.clear();
-        let mut lines: Vec<Line> = Vec::new();
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
         match self.modal.stage {
             ModalStage::Presets => {
-                lines.push(Line::from(
-                    "↑↓ select · Enter choose · click a row. No config-file editing — ever.",
-                ));
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                lines.push(Line::from(Span::styled(
+                    "↑↓ select · Enter choose · click a row. No config-file editing.",
+                    theme::subtle(),
+                )));
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     "Configured providers (click to activate):",
-                    Style::default().add_modifier(Modifier::BOLD),
+                    theme::accent_text(),
                 )));
                 if self.config.providers.is_empty() {
-                    lines.push(Line::from("  (none configured)"));
+                    lines.push(Line::from(Span::styled(
+                        "  (none configured)",
+                        theme::subtle(),
+                    )));
                 } else {
                     for p in self.config.providers.clone() {
                         let y = inner.y + lines.len() as u16;
-                        if y >= inner.y + inner.height {
-                            break;
+                        if y < inner.y + inner.height {
+                            self.modal_configured_rects.push((
+                                p.id.clone(),
+                                Rect {
+                                    x: inner.x,
+                                    y,
+                                    width: inner.width,
+                                    height: 1,
+                                },
+                            ));
                         }
-                        self.modal_configured_rects.push((
-                            p.id.clone(),
-                            Rect {
-                                x: inner.x,
-                                y,
-                                width: inner.width,
-                                height: 1,
-                            },
-                        ));
-                        let is_active = p.id == self.config.active_provider;
-                        let marker = if is_active { "*" } else { " " };
-                        let style = if is_active {
-                            Style::default()
-                                .fg(Color::Black)
-                                .bg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Color::Gray)
-                        };
+                        let active = p.id == self.config.active_provider;
+                        let txt = format!(
+                            " {} {} · {} · {}",
+                            if active { "•" } else { " " },
+                            p.id,
+                            p.model,
+                            if active { "active" } else { "" }
+                        );
                         lines.push(Line::from(Span::styled(
-                            format!(
-                                "{marker} {} — {}{}",
-                                p.id,
-                                p.model,
-                                if is_active { "  * active" } else { "" }
-                            ),
-                            style,
+                            theme::truncate_silent(&txt, inner.width as usize),
+                            if active {
+                                theme::accent_text()
+                            } else {
+                                theme::muted()
+                            },
                         )));
                     }
                 }
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "Presets:",
-                    Style::default().add_modifier(Modifier::BOLD),
-                )));
+                lines.push(Line::from(Span::styled("Presets:", theme::accent_text())));
                 for (i, p) in presets().iter().enumerate() {
                     let y = inner.y + lines.len() as u16;
                     if y >= inner.y + inner.height {
@@ -2314,56 +3646,56 @@ Press any key / click to close.";
                         },
                     ));
                     let sel = i == self.modal.preset_idx;
-                    let marker = if sel { "▶" } else { " " };
-                    let style = if sel {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    };
+                    let txt = format!(
+                        "{} {:<18} {:<34} key: {}",
+                        if sel { "›" } else { " " },
+                        p.name,
+                        p.base_url,
+                        p.key_env
+                    );
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "{marker} {:<18} {:<34} key: {} ({})",
-                            p.name, p.base_url, p.key_hint, p.key_env
-                        ),
-                        style,
+                        theme::truncate_silent(&txt, inner.width as usize),
+                        if sel {
+                            theme::selected_row()
+                        } else {
+                            theme::muted()
+                        },
                     )));
                 }
+                self.render_modal_lines(f, inner, lines, tick);
             }
             ModalStage::Fields => {
                 let p = self.modal.preset();
-                lines.push(Line::from(format!(
-                    "Provider: {}  ({})",
-                    p.name, p.base_url
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                lines.push(Line::from(Span::styled(
+                    format!("{} · {}", p.name, p.base_url),
+                    theme::accent_text(),
                 )));
-                lines.push(Line::from(
-                    "Paste your API key below. Base URL / model are optional overrides.",
-                ));
+                lines.push(Line::from(Span::styled(
+                    "Paste an API key. Base URL and model are optional overrides.",
+                    theme::muted(),
+                )));
                 lines.push(Line::from(""));
-                let fields: [(&str, String, &str); 3] = [
-                    ("API key *", mask(&self.modal.api_key), "Tab cycles fields"),
+                let fields: [(&str, String); 3] = [
+                    ("API key *", mask(&self.modal.api_key)),
                     (
-                        "Base URL (optional)",
+                        "Base URL",
                         if self.modal.base_url.is_empty() {
                             p.base_url.to_string()
                         } else {
                             self.modal.base_url.clone()
                         },
-                        "",
                     ),
                     (
-                        "Model (optional)",
+                        "Model",
                         if self.modal.model.is_empty() {
                             p.default_model.to_string()
                         } else {
                             self.modal.model.clone()
                         },
-                        "",
                     ),
                 ];
-                for (i, (label, val, hint)) in fields.iter().enumerate() {
+                for (i, (label, val)) in fields.iter().enumerate() {
                     let y = inner.y + lines.len() as u16;
                     if y < inner.y + inner.height {
                         self.modal_field_rects.push((
@@ -2377,680 +3709,1111 @@ Press any key / click to close.";
                         ));
                     }
                     let active = i == self.modal.field;
-                    let marker = if active { "▶" } else { " " };
-                    let style = if active {
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("{marker} {label:<22} "), style),
-                        Span::styled(
-                            val.clone(),
-                            if active {
-                                Style::default().add_modifier(Modifier::BOLD)
-                            } else {
-                                Style::default()
-                            },
-                        ),
-                        Span::styled(format!("  {hint}"), Style::default().fg(Color::DarkGray)),
-                    ]));
+                    let txt = format!(
+                        "{} {label:<20} {}",
+                        if active { "›" } else { " " },
+                        theme::truncate_silent(val, inner.width.saturating_sub(24) as usize)
+                    );
+                    lines.push(Line::from(Span::styled(
+                        txt,
+                        if active {
+                            theme::body()
+                        } else {
+                            theme::muted()
+                        },
+                    )));
                 }
                 lines.push(Line::from(""));
-                lines.push(Line::from(
-                    "Enter: auto-discover models & save · Esc: back · Tab: next field",
-                ));
-                // buttons: primary (discover / save-with-default) + optional browser sign-in
+                lines.push(Line::from(Span::styled(
+                    "Enter: discover & save · Tab: next field · Esc: back",
+                    theme::subtle(),
+                )));
                 let btn_y = inner.y + (lines.len() as u16) + 1;
                 if btn_y < inner.y + inner.height {
-                    let (primary_label, primary_id) = if self.modal.discover_failed {
+                    let (label, id) = if self.modal.discover_failed {
                         ("[Save with default model]", "save")
                     } else {
                         ("[Discover models & save]", "discover")
                     };
-                    let primary_w = primary_label.chars().count() as u16 + 1;
-                    let primary_rect = Rect {
-                        x: inner.x,
-                        y: btn_y,
-                        width: primary_w,
-                        height: 1,
-                    };
-                    self.modal_button_rects
-                        .push((primary_rect, primary_id.into()));
-                    let mut btn_spans: Vec<Span> = vec![Span::styled(
-                        primary_label.to_string(),
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    )];
-                    if p.oauth.is_some() {
-                        let signin_label = "[Sign in with browser]";
-                        let signin_w = signin_label.chars().count() as u16 + 1;
-                        let signin_rect = Rect {
-                            x: inner.x + primary_w + 1,
-                            y: btn_y,
-                            width: signin_w,
-                            height: 1,
-                        };
-                        self.modal_button_rects.push((signin_rect, "signin".into()));
-                        btn_spans.push(Span::styled(
-                            format!(" {signin_label}"),
-                            Style::default()
-                                .fg(Color::Cyan)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(btn_spans));
-                }
-            }
-            ModalStage::Models => {
-                let effective_base = if self.modal.base_url.trim().is_empty() {
-                    self.modal.preset().base_url.to_string()
-                } else {
-                    self.modal.base_url.trim().trim_end_matches('/').to_string()
-                };
-                lines.push(Line::from(format!(
-                    "Models from {} — ↑↓ + Enter to activate:",
-                    effective_base
-                )));
-                lines.push(Line::from(""));
-                let start = self.modal.discovered_idx.saturating_sub(6);
-                let end = (start + 14).min(self.modal.discovered.len());
-                for i in start..end {
-                    let m = self.modal.discovered[i].clone();
-                    let y = inner.y + lines.len() as u16;
-                    if y < inner.y + inner.height {
-                        self.modal_model_rects.push((
-                            i,
-                            Rect {
-                                x: inner.x,
-                                y,
-                                width: inner.width,
-                                height: 1,
-                            },
-                        ));
-                    }
-                    let sel = i == self.modal.discovered_idx;
-                    let marker = if sel { "▶" } else { " " };
-                    let style = if sel {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    };
-                    lines.push(Line::from(Span::styled(format!("{marker} {m}"), style)));
-                }
-                lines.push(Line::from(""));
-                lines.push(Line::from(
-                    "Esc: edit fields instead · Enter: save & activate",
-                ));
-                let btn_y = inner.y + (lines.len() as u16) + 1;
-                if btn_y < inner.y + inner.height {
-                    let label = "[Save selected model]";
+                    let bw = theme::char_len(label) as u16 + 1;
                     self.modal_button_rects.push((
                         Rect {
                             x: inner.x,
                             y: btn_y,
-                            width: label.chars().count() as u16 + 1,
+                            width: bw,
                             height: 1,
                         },
-                        "save".into(),
+                        id.into(),
                     ));
+                    let mut spans = vec![Span::styled(label, theme::accent_text())];
+                    if p.oauth.is_some() {
+                        let sign = "[Sign in with browser]";
+                        self.modal_button_rects.push((
+                            Rect {
+                                x: inner.x + bw + 1,
+                                y: btn_y,
+                                width: theme::char_len(sign) as u16 + 1,
+                                height: 1,
+                            },
+                            "signin".into(),
+                        ));
+                        spans.push(Span::styled(format!("  {sign}"), theme::accent_text()));
+                    }
                     lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        label.to_string(),
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    )));
+                    lines.push(Line::from(spans));
                 }
+                self.render_modal_lines(f, inner, lines, tick);
             }
+            ModalStage::Models => self.draw_model_picker(f, inner),
             ModalStage::Working => {
-                lines.push(Line::from(format!("{spin} {}", self.modal.msg)));
-                lines.push(Line::from("Esc cancels back to fields."));
+                let lines = vec![
+                    Line::from(Span::styled(
+                        format!("{} {}", spinner(tick), self.modal.msg),
+                        theme::accent_text(),
+                    )),
+                    Line::from(Span::styled("Esc cancels back to fields.", theme::subtle())),
+                ];
+                self.render_modal_lines(f, inner, lines, tick);
             }
         }
-        // Cancel is always rendered (both/all stages).
-        lines.push(Line::from(""));
-        let cancel_y = inner.y + lines.len() as u16;
-        if cancel_y < inner.y + inner.height {
-            let label = "[Cancel]";
-            self.modal_button_rects.push((
-                Rect {
-                    x: inner.x,
-                    y: cancel_y,
-                    width: label.chars().count() as u16 + 1,
-                    height: 1,
-                },
-                "cancel".into(),
-            ));
-            lines.push(Line::from(Span::styled(
-                label.to_string(),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )));
+    }
+
+    fn render_modal_lines(
+        &mut self,
+        f: &mut Frame,
+        inner: Rect,
+        mut lines: Vec<Line<'static>>,
+        _tick: u64,
+    ) {
+        if self.config.has_usable_provider() {
+            let y = inner.y + lines.len() as u16;
+            if y < inner.y + inner.height {
+                self.modal_button_rects.push((
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: 9,
+                        height: 1,
+                    },
+                    "cancel".into(),
+                ));
+            }
+            lines.push(Line::from(Span::styled("[Cancel]", theme::muted())));
         }
         if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
             lines.push(Line::from(""));
+            for l in theme::wrap_text(&self.modal.msg, 0, inner.width as usize) {
+                lines.push(Line::from(Span::styled(l, theme::warn_text())));
+            }
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_model_picker(&mut self, f: &mut Frame, inner: Rect) {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(inner);
+        let left = panes[0];
+        let right = panes[1];
+        if left.height == 0 || left.width == 0 {
+            return;
+        }
+
+        let sections = self.model_sections();
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled("› ", theme::accent_text()),
+            Span::styled(self.modal.filter.clone(), theme::body()),
+        ]));
+        lines.push(Line::from(""));
+
+        let max_rows = left.height.saturating_sub(3) as usize;
+        let mut drawn = 0usize;
+        for (label, members) in &sections {
+            if drawn >= max_rows {
+                break;
+            }
             lines.push(Line::from(Span::styled(
-                self.modal.msg.clone(),
-                Style::default().fg(Color::Yellow),
+                format!("── {label}"),
+                theme::subtle(),
+            )));
+            drawn += 1;
+            for vi in members {
+                if drawn >= max_rows {
+                    break;
+                }
+                let pos = self.modal.visible.iter().position(|v| v == vi).unwrap_or(0);
+                if pos < self.modal.list_offset {
+                    continue;
+                }
+                let m = &self.modal.discovered[*vi];
+                let y = left.y + lines.len() as u16;
+                if y < left.y + left.height {
+                    self.modal_model_rects.push((
+                        pos,
+                        Rect {
+                            x: left.x,
+                            y,
+                            width: left.width,
+                            height: 1,
+                        },
+                    ));
+                }
+                let selected = pos == self.modal.discovered_idx;
+                let left_txt = format!(
+                    "{} {} · {}",
+                    if selected { "›" } else { " " },
+                    theme::truncate_silent(&m.name, 26),
+                    theme::truncate_silent(&m.provider, 12)
+                );
+                let right_txt = format!(
+                    "{} {}",
+                    theme::shorten_context(m.context_length.unwrap_or(0)),
+                    theme::format_price(m.prompt_price)
+                );
+                let room = left
+                    .width
+                    .saturating_sub(theme::char_len(&left_txt) as u16 + 2)
+                    as usize;
+                let txt = format!(
+                    "{}{}",
+                    left_txt,
+                    if room > theme::char_len(&right_txt) {
+                        format!("{:>width$}", right_txt, width = room)
+                    } else {
+                        String::new()
+                    }
+                );
+                let style = if selected {
+                    theme::selected_row()
+                } else if m.deprecated {
+                    theme::subtle()
+                } else {
+                    theme::body()
+                };
+                lines.push(Line::from(Span::styled(
+                    theme::truncate_silent(&txt, left.width as usize),
+                    style,
+                )));
+                drawn += 1;
+            }
+        }
+        f.render_widget(Paragraph::new(lines), left);
+
+        let detail_block = Block::default()
+            .borders(Borders::LEFT)
+            .border_style(theme::border_style())
+            .style(Style::default().bg(Palette::bg()));
+        let detail = detail_block.inner(right);
+        f.render_widget(detail_block, right);
+        let mut dlines: Vec<Line<'static>> = Vec::new();
+        if let Some(m) = self.modal.selected_model().cloned() {
+            dlines.push(Line::from(Span::styled(&m.name, theme::accent_text())));
+            for l in theme::wrap_text(&m.id, 1, detail.width.saturating_sub(1) as usize) {
+                dlines.push(Line::from(Span::styled(l, theme::body())));
+            }
+            dlines.push(Line::from(""));
+            dlines.push(Line::from(Span::styled(
+                format!("provider   {}", m.provider),
+                theme::muted(),
+            )));
+            dlines.push(Line::from(Span::styled(
+                format!(
+                    "context    {} / max {}",
+                    theme::shorten_context(m.context_length.unwrap_or(0)),
+                    theme::shorten_context(m.max_output.unwrap_or(0))
+                ),
+                theme::muted(),
+            )));
+            dlines.push(Line::from(Span::styled(
+                format!(
+                    "pricing    in {} · out {} ({})",
+                    theme::format_price(m.prompt_price),
+                    theme::format_price(m.completion_price),
+                    match m.price_kind {
+                        PriceKind::Free => "free",
+                        PriceKind::Fixed => "fixed",
+                        PriceKind::Dynamic => "dynamic",
+                        PriceKind::Unknown => "unknown",
+                    }
+                ),
+                theme::muted(),
+            )));
+            if m.deprecated {
+                dlines.push(Line::from(Span::styled("deprecated", theme::warn_text())));
+            }
+            dlines.push(Line::from(""));
+            for l in theme::wrap_text(
+                if m.description.is_empty() {
+                    "(no description)"
+                } else {
+                    &m.description
+                },
+                1,
+                detail.width.saturating_sub(1) as usize,
+            ) {
+                dlines.push(Line::from(Span::styled(l, theme::body())));
+            }
+            dlines.push(Line::from(""));
+            dlines.push(Line::from(Span::styled(
+                format!("key: {}", self.modal.preset().key_env),
+                theme::subtle(),
+            )));
+        } else {
+            dlines.push(Line::from(Span::styled(
+                "Type to filter · ↑↓ to select.",
+                theme::subtle(),
+            )));
+        }
+        f.render_widget(Paragraph::new(dlines), detail);
+
+        if inner.height > 1 {
+            let footer = Rect {
+                x: inner.x,
+                y: inner.y + inner.height - 1,
+                width: inner.width,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "↑↓ select · Enter activate · Ctrl-A sign in · Esc back",
+                    theme::subtle(),
+                )),
+                footer,
+            );
+        }
+    }
+
+    /// Partition the filtered model list into readable sections.
+    fn model_sections(&self) -> Vec<(String, Vec<usize>)> {
+        let mut recent = Vec::new();
+        let mut free = Vec::new();
+        let mut providers: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        let mut other = Vec::new();
+        let active = self.config.active_model.clone();
+        let default = self.modal.preset().default_model.to_string();
+        for &vi in &self.modal.visible {
+            let Some(m) = self.modal.discovered.get(vi) else {
+                continue;
+            };
+            if m.id == active || m.id == default {
+                recent.push(vi);
+            } else if m.price_kind == PriceKind::Free {
+                free.push(vi);
+            } else if !m.provider.is_empty() {
+                providers.entry(m.provider.clone()).or_default().push(vi);
+            } else {
+                other.push(vi);
+            }
+        }
+        let mut out = vec![("Recent".to_string(), recent), ("Free".to_string(), free)];
+        for (name, v) in providers {
+            out.push((name, v));
+        }
+        if !other.is_empty() {
+            out.push(("Other".to_string(), other));
+        }
+        out
+    }
+
+    // ---------------- Graph ----------------
+
+    fn draw_graph(&mut self, f: &mut Frame, tick: u64) {
+        self.clamp_graph_offset();
+        let area = f.area();
+        self.node_rects.clear();
+        self.button_rects.clear();
+        self.popup_tab_rects.clear();
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let reg = self.graph_registry();
+        let root = self.active().agent_id.clone();
+        let entries = ui_graph::chat_subtree(&reg, &root);
+        let layout = ui_graph::layout_graph(&entries);
+        let selection_valid = self
+            .graph_selected
+            .as_deref()
+            .map(|s| layout.nodes.iter().any(|n| n.entry.id == s))
+            .unwrap_or(false);
+        if !selection_valid {
+            self.graph_selected = layout
+                .nodes
+                .iter()
+                .find(|n| n.entry.id == root)
+                .or_else(|| layout.nodes.first())
+                .map(|n| n.entry.id.clone());
+            self.popup_scroll = 0;
+        }
+        let origin = (
+            area.x.saturating_add(2) as i16,
+            area.y.saturating_add(2) as i16,
+        );
+        let offset = self.graph_offset;
+        let zoom = self.graph_zoom;
+        let body_bottom = area.y + area.height.saturating_sub(1);
+
+        // Edges first, clipped cell-by-cell to the canvas.
+        {
+            let buf = f.buffer_mut();
+            let by_id: HashMap<&str, &LaidOutNode> = layout
+                .nodes
+                .iter()
+                .map(|n| (n.entry.id.as_str(), n))
+                .collect();
+            for edge in &layout.edges {
+                if edge.kind == EdgeKind::ReportsTo {
+                    continue; // drawn as part of the group, no duplicate line
+                }
+                let (Some(a), Some(b)) =
+                    (by_id.get(edge.from.as_str()), by_id.get(edge.to.as_str()))
+                else {
+                    continue;
+                };
+                let (ax, ay) = ui_graph::node_center(a);
+                let (bx, by) = ui_graph::node_center(b);
+                let (sx, sy) = ui_graph::screen_pos(ax, ay, offset, zoom, origin);
+                let (tx, ty) = ui_graph::screen_pos(bx, by, offset, zoom, origin);
+                for y in sy.min(ty)..=sy.max(ty) {
+                    if in_canvas(sx, y, area, body_bottom) {
+                        buf[(sx as u16, y as u16)].set_char('│');
+                    }
+                }
+                for x in sx.min(tx)..=sx.max(tx) {
+                    if in_canvas(x, ty, area, body_bottom) {
+                        buf[(x as u16, ty as u16)].set_char('─');
+                    }
+                }
+            }
+        }
+
+        // Group boundaries: fill first, then outline, so nodes stay legible.
+        for b in &layout.boundaries {
+            let (x, y) = ui_graph::screen_pos(b.rect.x, b.rect.y, offset, zoom, origin);
+            let w = b.rect.w.saturating_mul(zoom as i32);
+            let h = b.rect.h.saturating_mul(zoom as i32);
+            if !fits(x, y, w, h, area, body_bottom) {
+                continue;
+            }
+            let title = format!(
+                " GROUP {} · {} peers{} ",
+                b.state.label(),
+                b.peer_count,
+                if b.has_monitor { " [+mon]" } else { "" }
+            );
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(theme::border_dim_style())
+                .title(theme::truncate_silent(&title, w.saturating_sub(2) as usize))
+                .style(Style::default().bg(Palette::surface()));
+            let r = Rect {
+                x: x as u16,
+                y: y as u16,
+                width: w as u16,
+                height: h as u16,
+            };
+            f.render_widget(block, r);
+        }
+
+        // Nodes: 22x3 single border, status color, role + level title.
+        for node in &layout.nodes {
+            let x0 = node.cx - crate::ui_graph::NODE_W / 2;
+            let (sx, sy) = ui_graph::screen_pos(x0, node.y_off, offset, zoom, origin);
+            let w = crate::ui_graph::NODE_W.saturating_mul(zoom as i32);
+            let h = crate::ui_graph::NODE_H.saturating_mul(zoom as i32);
+            if !fits(sx, sy, w, h, area, body_bottom) {
+                continue;
+            }
+            let r = Rect {
+                x: sx as u16,
+                y: sy as u16,
+                width: w as u16,
+                height: h as u16,
+            };
+            self.node_rects.push((r, node.entry.id.clone()));
+            let selected = self.graph_selected.as_deref() == Some(node.entry.id.as_str());
+            let status_style = node
+                .entry
+                .status
+                .map(status_style)
+                .unwrap_or_else(theme::muted);
+            let border = if selected {
+                theme::focused_border()
+            } else {
+                Style::default().fg(status_color(
+                    node.entry.status.unwrap_or(AgentStatus::Archived),
+                ))
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(border)
+                .style(Style::default().bg(if selected {
+                    Palette::accent_soft()
+                } else {
+                    Palette::bg()
+                }))
+                .title(node_title(&node.entry));
+            let inner = block.inner(r);
+            f.render_widget(block, r);
+            let body = format!(
+                "{} {}",
+                node.entry.status.map(|s| s.label()).unwrap_or("—"),
+                node.entry.id.chars().take(10).collect::<String>()
+            );
+            let wrapped = theme::wrap_text(&body, 1, inner.width as usize);
+            let lines: Vec<Line<'static>> = wrapped
+                .into_iter()
+                .take(inner.height as usize)
+                .map(|l| Line::from(Span::styled(l, status_style)))
+                .collect();
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        if layout.nodes.is_empty() {
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "No agents in this chat yet — send a message first.",
+                    theme::subtle(),
+                )),
+                Rect {
+                    x: area.x + 2,
+                    y: area.y + 2,
+                    width: area.width.saturating_sub(4),
+                    height: 1,
+                },
+            );
+        }
+
+        let footer = Rect {
+            x: area.x,
+            y: body_bottom,
+            width: area.width,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("● group boundary", theme::border_style()),
+                Span::styled(" · current chat only", theme::subtle()),
+                Span::styled(" · Esc back · +/- zoom · f fit", theme::subtle()),
+            ])),
+            footer,
+        );
+        if self.popup_open {
+            self.draw_node_popup(f, &reg, tick);
+        }
+    }
+
+    fn draw_node_popup(&mut self, f: &mut Frame, reg: &Registry, tick: u64) {
+        let area = centered(f.area(), 72, 70);
+        self.popup_rect = Some(area);
+        f.render_widget(Clear, area);
+        let title = format!(
+            " Agent — {} ",
+            self.graph_selected
+                .as_deref()
+                .unwrap_or("none")
+                .chars()
+                .take(20)
+                .collect::<String>()
+        );
+        let block = theme::popup_block(&title);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 4 {
+            return;
+        }
+        let tabs = [
+            (PopupTab::Log, "[1 Log]"),
+            (PopupTab::Notebook, "[2 Notebook]"),
+            (PopupTab::Actions, "[3 Actions]"),
+        ];
+        let mut x = inner.x;
+        let mut tab_spans = Vec::new();
+        self.popup_tab_rects.clear();
+        for (tab, label) in tabs {
+            let w = theme::char_len(label) as u16 + 1;
+            let r = Rect {
+                x,
+                y: inner.y,
+                width: w,
+                height: 1,
+            };
+            self.popup_tab_rects.push((r, tab));
+            tab_spans.push(Span::styled(
+                format!("{label} "),
+                if tab == self.popup_tab {
+                    theme::accent_text()
+                } else {
+                    theme::subtle()
+                },
+            ));
+            x += w;
+        }
+        f.render_widget(
+            Paragraph::new(Line::from(tab_spans)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        let content = Rect {
+            x: inner.x,
+            y: inner.y + 2,
+            width: inner.width,
+            height: inner.height.saturating_sub(3),
+        };
+        let Some(id) = self.graph_selected.clone() else {
+            return;
+        };
+        match self.popup_tab {
+            PopupTab::Log => {
+                let mut text = String::new();
+                if let Some(buf) = self.live_buffers.get(&id) {
+                    text.push_str(buf);
+                }
+                if !id.starts_with("group:") {
+                    let path = Notebook::load_existing(&id, &notebook_root())
+                        .map(|n| n.raw_log_path())
+                        .unwrap_or_else(|| notebook_root().join(&id).join("raw_log.jsonl"));
+                    let mut raw = std::fs::read_to_string(path).unwrap_or_default();
+                    cap_tail(&mut raw, 2000);
+                    if !text.is_empty() && !raw.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&raw);
+                }
+                if text.trim().is_empty() {
+                    text = "No live stream or raw log yet for this agent.".to_string();
+                }
+                let lines: Vec<Line<'static>> = theme::wrap_text(&text, 1, content.width as usize)
+                    .into_iter()
+                    .map(|l| Line::from(Span::styled(l, theme::body())))
+                    .collect();
+                f.render_widget(
+                    Paragraph::new(lines).scroll((self.popup_scroll, 0)),
+                    content,
+                );
+            }
+            PopupTab::Notebook => {
+                let agent_changed = self.node_cache.as_ref().map(|c| c.0 != id).unwrap_or(false);
+                if agent_changed {
+                    self.popup_scroll = 0;
+                }
+                if node_cache_stale(&self.node_cache, &id, tick) {
+                    let text = Notebook::load_existing(&id, &notebook_root())
+                        .map(|n| n.last_cells_text(20))
+                        .unwrap_or_else(|| "No notebook yet for this agent.".to_string());
+                    self.node_cache = Some((id.clone(), tick, text));
+                }
+                let cached = self
+                    .node_cache
+                    .as_ref()
+                    .map(|c| c.2.clone())
+                    .unwrap_or_default();
+                let lines: Vec<Line<'static>> =
+                    theme::wrap_text(&cached, 1, content.width as usize)
+                        .into_iter()
+                        .map(|l| Line::from(Span::styled(l, theme::body())))
+                        .collect();
+                f.render_widget(
+                    Paragraph::new(lines).scroll((self.popup_scroll, 0)),
+                    content,
+                );
+            }
+            PopupTab::Actions => {
+                let is_group = id.starts_with("group:");
+                let gid = id.strip_prefix("group:").unwrap_or(&id);
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                if is_group {
+                    if let Some(g) = reg.groups.get(gid) {
+                        lines.push(Line::from(Span::styled(
+                            format!("GROUP {} · {}", g.id, g.state.label()),
+                            theme::accent_text(),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!("parent {}", g.parent_agent),
+                            theme::muted(),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!("monitor {}", g.monitor.as_deref().unwrap_or("-")),
+                            theme::muted(),
+                        )));
+                        for l in
+                            theme::wrap_text(&g.task, 1, content.width.saturating_sub(1) as usize)
+                        {
+                            lines.push(Line::from(Span::styled(l, theme::body())));
+                        }
+                    }
+                } else if let Some(a) = reg.agents.get(&id) {
+                    lines.push(Line::from(Span::styled(
+                        format!("{} · {}", a.id, a.title),
+                        theme::accent_text(),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "{} · L{} · parent {}",
+                            a.status.label(),
+                            a.level,
+                            a.parent.as_deref().unwrap_or("-")
+                        ),
+                        status_style(a.status),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!("cwd {}", a.cwd),
+                        theme::muted(),
+                    )));
+                    for l in theme::wrap_text(&a.task, 1, content.width.saturating_sub(1) as usize)
+                    {
+                        lines.push(Line::from(Span::styled(l, theme::body())));
+                    }
+                }
+                let actions: Vec<(GraphAction, &'static str)> = if is_group {
+                    vec![
+                        (GraphAction::GroupRun, "[Resume R]"),
+                        (GraphAction::GroupStop, "[Stop S]"),
+                        (GraphAction::GroupArchive, "[Archive A]"),
+                    ]
+                } else {
+                    vec![
+                        (GraphAction::Pause, "[Pause P]"),
+                        (GraphAction::Stop, "[Stop S]"),
+                        (GraphAction::Wake, "[Wake W]"),
+                        (GraphAction::Archive, "[Archive A]"),
+                    ]
+                };
+                let btn_y = content.y + content.height.saturating_sub(1);
+                let mut x = content.x;
+                let mut spans = Vec::new();
+                for (action, label) in actions {
+                    let w = theme::char_len(label) as u16 + 1;
+                    if x + w <= content.x + content.width {
+                        self.button_rects.push((
+                            Rect {
+                                x,
+                                y: btn_y,
+                                width: w,
+                                height: 1,
+                            },
+                            action,
+                        ));
+                    }
+                    spans.push(Span::styled(format!("{label} "), theme::accent_text()));
+                    x += w;
+                }
+                lines.push(Line::from(""));
+                let text_area = Rect {
+                    height: content.height.saturating_sub(1),
+                    ..content
+                };
+                f.render_widget(
+                    Paragraph::new(lines).scroll((self.popup_scroll, 0)),
+                    text_area,
+                );
+                f.render_widget(
+                    Paragraph::new(Line::from(spans)),
+                    Rect {
+                        y: btn_y,
+                        height: 1,
+                        ..content
+                    },
+                );
+            }
+        }
+        let footer = Rect {
+            x: inner.x,
+            y: inner.y + inner.height - 1,
+            width: inner.width,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "1/2/3 tabs · P/S/W/A actions · Esc close",
+                theme::subtle(),
+            )),
+            footer,
+        );
+    }
+
+    // ---------------- Floating layers ----------------
+
+    fn draw_cmd_overlay(&mut self, f: &mut Frame) {
+        self.cmd_rects.clear();
+        let Some(overlay) = self.cmd_overlay.as_ref() else {
+            return;
+        };
+        let Some(input) = self.input_rect else {
+            return;
+        };
+        let h = (overlay.matches.len() as u16 + 2).min(9).max(3);
+        let w = input.width.min(60).max(16);
+        let y = input.y.saturating_sub(h);
+        let area = Rect {
+            x: input.x,
+            y,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, area);
+        let block = theme::popup_block(" Commands ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height == 0 {
+            return;
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if overlay.matches.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "no matching commands",
+                theme::subtle(),
+            )));
+        }
+        for (pos, &idx) in overlay
+            .matches
+            .iter()
+            .take(inner.height.saturating_sub(1) as usize)
+            .enumerate()
+        {
+            let cmd = &self.cmds[idx];
+            let y = inner.y + lines.len() as u16;
+            self.cmd_rects.push((
+                Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                },
+                idx,
+            ));
+            let left = format!(
+                "{}/{}  {}",
+                if pos == overlay.selected { "›" } else { " " },
+                cmd.name,
+                cmd.hint
+            );
+            let right = format!("— {}", cmd.description);
+            let room = inner
+                .width
+                .saturating_sub(theme::char_len(&left) as u16 + 1) as usize;
+            let txt = if room >= theme::char_len(&right) {
+                format!("{left}{:>width$}", right, width = room)
+            } else {
+                left
+            };
+            lines.push(Line::from(Span::styled(
+                theme::truncate_silent(&txt, inner.width as usize),
+                if pos == overlay.selected {
+                    theme::selected_row()
+                } else {
+                    theme::body()
+                },
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "↑↓ · Tab/Enter · Esc",
+            theme::subtle(),
+        )));
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_chat_menu(&mut self, f: &mut Frame) {
+        self.menu_rects.clear();
+        let Some(menu) = self.chat_menu.as_ref() else {
+            return;
+        };
+        let anchor = self.menu_anchor.unwrap_or_else(|| Rect {
+            x: f.area().x + 2,
+            y: f.area().y + 2,
+            width: 1,
+            height: 1,
+        });
+        let w = 24u16.min(f.area().width.saturating_sub(2).max(12));
+        let h = 8u16.min(f.area().height.saturating_sub(anchor.y).max(5));
+        let x = anchor
+            .x
+            .min(f.area().x + f.area().width.saturating_sub(w + 1));
+        let y = anchor
+            .y
+            .saturating_add(1)
+            .min(f.area().y + f.area().height.saturating_sub(h + 1));
+        let area = Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, area);
+        let block = theme::popup_block(" Chat ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let labels = [
+            "Pin / Unpin",
+            "Rename",
+            "Share",
+            "Lock",
+            "Move to project",
+            "Archive",
+            "Delete",
+        ];
+        let mut lines = Vec::new();
+        for (i, label) in labels.iter().enumerate() {
+            if i as u16 >= inner.height {
+                break;
+            }
+            let r = Rect {
+                x: inner.x,
+                y: inner.y + i as u16,
+                width: inner.width,
+                height: 1,
+            };
+            self.menu_rects.push((r, i));
+            let style = if i == menu.selected {
+                theme::selected_row()
+            } else if i == 6 {
+                theme::error_text()
+            } else if i == 2 || i == 4 {
+                theme::subtle()
+            } else {
+                theme::body()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{}{}", if i == menu.selected { "› " } else { "  " }, label),
+                style,
             )));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn draw_graph(&mut self, f: &mut Frame, tick: u64) {
-        self.clamp_graph_offset();
-        let area = f.area();
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
-            .split(area);
-        self.node_rects.clear();
-        self.button_rects.clear();
-        let reg = self.graph_registry();
-        let layout = graph_layout(&reg);
-        if self.graph_selected.is_none() {
-            if let Some(first) = layout.first() {
-                self.graph_selected = Some(first.id.clone());
-            }
-        }
-        let positions: HashMap<String, (i32, i32)> =
-            layout.iter().map(|n| (n.id.clone(), (n.x, n.y))).collect();
-        // header inside graph pane
-        let gblock = Block::default()
-            .borders(Borders::ALL)
-            .title(" Agent Graph — drag / HJKL pan · click node · N new agent · G/Esc back ");
-        let ginner = gblock.inner(chunks[0]);
-        f.render_widget(gblock, chunks[0]);
-        let spin = SPINNER[(tick / 2 % 10) as usize];
-        // edges first (parent -> node verticals; group virtual nodes included)
-        let buf = f.buffer_mut();
-        for node in &layout {
-            // Members edge from their GROUP node (parent -> group -> peers),
-            // not directly from the delegating parent agent.
-            let effective_parent: Option<String> = if node.kind == GraphNodeKind::Agent {
-                reg.agents
-                    .get(&node.id)
-                    .and_then(|a| a.job_group.as_deref())
-                    .map(|gid| format!("group:{gid}"))
-                    .filter(|gid| positions.contains_key(gid))
-                    .or_else(|| node.parent.clone())
-            } else {
-                node.parent.clone()
-            };
-            let Some(pid) = &effective_parent else {
-                continue;
-            };
-            let Some(&(px, py)) = positions.get(pid) else {
-                continue;
-            };
-            let (gx, gy) = (node.x, node.y);
-            let (x1, y1) = (px + 10, py + 3);
-            let (x2, y2) = (gx + 10, gy);
-            let sx = cl_chunks_x(ginner, x1, self.graph_offset.0);
-            let sy = cl_chunks_y(ginner, y1, self.graph_offset.1);
-            let tx = cl_chunks_x(ginner, x2, self.graph_offset.0);
-            let ty = cl_chunks_y(ginner, y2, self.graph_offset.1);
-            if sx.is_none() || sy.is_none() || tx.is_none() || ty.is_none() {
-                continue;
-            }
-            let (sx, sy, tx, ty) = (sx.unwrap(), sy.unwrap(), tx.unwrap(), ty.unwrap());
-            let mut y = sy.min(ty);
-            while y <= sy.max(ty) {
-                if y >= ginner.y && y < ginner.y + ginner.height {
-                    buf[(sx, y)].set_char('│');
-                }
-                y += 1;
-            }
-            let (xa, xb) = (sx.min(tx), sx.max(tx));
-            let mut x = xa;
-            while x <= xb {
-                if x >= ginner.x && x < ginner.x + ginner.width {
-                    buf[(x, ty)].set_char('─');
-                }
-                x += 1;
-            }
-            if ty > ginner.y && ty < ginner.y + ginner.height && tx < ginner.x + ginner.width {
-                buf[(tx, ty)].set_char('▼');
-            }
-        }
-        // nodes
-        for node in &layout {
-            let Some(sx) =
-                cl_chunks_x(ginner, node.x + 10, self.graph_offset.0).map(|v| v.saturating_sub(10))
-            else {
-                continue;
-            };
-            let Some(sy) = cl_chunks_y(ginner, node.y, self.graph_offset.1) else {
-                continue;
-            };
-            if sx + 20 > ginner.x + ginner.width || sy + 3 > ginner.y + ginner.height {
-                continue;
-            }
-            let rect = Rect {
-                x: sx,
-                y: sy,
-                width: 20,
-                height: 3,
-            };
-            self.node_rects.push((rect, node.id.clone()));
-            let selected = self.graph_selected.as_deref() == Some(node.id.as_str());
-            if node.kind == GraphNodeKind::Group {
-                let gid = node.id.strip_prefix("group:").unwrap_or(&node.id);
-                let g = reg.groups.get(gid);
-                let state_label = g.map(|g| g.state.label()).unwrap_or("?");
-                let border_style = if selected {
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Magenta)
-                };
-                let title = format!("GROUP {}", truncate(state_label, 12));
-                let body = match g {
-                    Some(g) => format!(
-                        "{}\n{} peers{}",
-                        g.id,
-                        g.peers.len(),
-                        match &g.monitor {
-                            Some(_) => " + mon".to_string(),
-                            None => String::new(),
-                        }
-                    ),
-                    None => format!("{gid}\n?"),
-                };
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Double)
-                    .border_style(border_style)
-                    .title(title);
-                let inner = block.inner(rect);
-                f.render_widget(block, rect);
-                f.render_widget(Paragraph::new(body), inner);
-                continue;
-            }
-            let Some(a) = reg.agents.get(&node.id) else {
-                continue;
-            };
-            let color = match a.status {
-                crate::agent::AgentStatus::Running => Color::Green,
-                crate::agent::AgentStatus::SleepingMonitor => Color::Blue,
-                crate::agent::AgentStatus::Paused => Color::Yellow,
-                crate::agent::AgentStatus::Stopped => Color::Red,
-                crate::agent::AgentStatus::Completed => Color::DarkGray,
-                crate::agent::AgentStatus::Archived => Color::DarkGray,
-            };
-            let border_style = if selected {
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(color)
-            };
-            let title = if a.status == crate::agent::AgentStatus::Running {
-                format!("{spin} {} L{}", truncate(&a.title, 9), a.level)
-            } else {
-                format!("{} L{}", truncate(&a.title, 12), a.level)
-            };
-            let body = format!(
-                "{}\n{}",
-                a.status.label(),
-                if a.is_monitor {
-                    "monitor"
-                } else {
-                    &a.id[..a.id.len().min(10)]
-                }
-            );
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title(title);
-            let inner = block.inner(rect);
-            f.render_widget(block, rect);
-            f.render_widget(Paragraph::new(body), inner);
-        }
-        if layout.is_empty() {
-            f.render_widget(
-                Paragraph::new("No agents yet — send a message in a chat first."),
-                ginner,
-            );
-        }
-        self.draw_inspector(f, chunks[1], &reg);
-    }
-
-    fn draw_inspector(&mut self, f: &mut Frame, area: Rect, reg: &Registry) {
-        let block = Block::default().borders(Borders::ALL).title(" Inspector ");
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        self.inspector_rect = Some(inner);
-        let Some(sel_id) = self.graph_selected.clone() else {
-            f.render_widget(Paragraph::new("Click (or Tab to) an agent node.\n\nP pause · S stop · W wake · A archive\nButtons below act on the selected agent."), inner);
+    fn draw_palette(&mut self, f: &mut Frame) {
+        self.palette_rects.clear();
+        let Some(state) = self.palette.as_ref() else {
             return;
         };
-        let mut lines: Vec<Line> = Vec::new();
-        let labels: Vec<(GraphAction, &'static str)>;
-        if let Some(gid) = sel_id.strip_prefix("group:") {
-            let Some(g) = reg.groups.get(gid).cloned() else {
-                f.render_widget(Paragraph::new("Selected group no longer exists."), inner);
-                return;
-            };
-            lines.push(Line::from(format!("group {} ({})", g.id, g.state.label())));
-            lines.push(Line::from(format!("parent agent: {}", g.parent_agent)));
-            lines.push(Line::from(format!("state: {}", g.state.label())));
-            lines.push(Line::from(format!(
-                "monitor: {}",
-                g.monitor.as_deref().unwrap_or("-")
-            )));
-            lines.push(Line::from(format!(
-                "peers: {}",
-                if g.peers.is_empty() {
-                    "-".to_string()
-                } else {
-                    g.peers.join(", ")
-                }
-            )));
-            lines.push(Line::from(format!(
-                "disjoint: {}",
-                if g.disjoint_paths.is_empty() {
-                    "-".to_string()
-                } else {
-                    g.disjoint_paths.join(", ")
-                }
-            )));
-            lines.push(Line::from(format!(
-                "worktree isolated: {}",
-                g.worktree_isolated
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "task:",
-                Style::default().add_modifier(Modifier::BOLD),
-            )));
-            for l in g.task.lines() {
-                lines.push(Line::from(format!("  {l}")));
-            }
-            labels = vec![
-                (GraphAction::GroupStop, "[Stop group]"),
-                (GraphAction::GroupArchive, "[Archive group]"),
-                (GraphAction::GroupRun, "[Resume]"),
-            ];
-        } else {
-            let Some(a) = reg.agents.get(&sel_id).cloned() else {
-                f.render_widget(Paragraph::new("Click (or Tab to) an agent node.\n\nP pause · S stop · W wake · A archive\nButtons below act on the selected agent."), inner);
-                return;
-            };
-            lines.push(Line::from(format!("{} ({})", a.id, a.title)));
-            lines.push(Line::from(format!(
-                "level {} · parent {} · group {}",
-                a.level,
-                a.parent.as_deref().unwrap_or("-"),
-                a.job_group.as_deref().unwrap_or("-")
-            )));
-            lines.push(Line::from(format!("status: {}", a.status.label())));
-            lines.push(Line::from(format!("monitor: {}", a.is_monitor)));
-            lines.push(Line::from(format!("cwd: {}", a.cwd)));
-            if let Some(w) = &a.worktree {
-                lines.push(Line::from(format!("worktree: {w}")));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "task:",
-                Style::default().add_modifier(Modifier::BOLD),
-            )));
-            for l in a.task.lines() {
-                lines.push(Line::from(format!("  {l}")));
-            }
-            if let Some(note) = &a.wake_note {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    note.clone(),
-                    Style::default().fg(Color::Yellow),
-                )));
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "live notebook tail:",
-                Style::default().add_modifier(Modifier::BOLD),
-            )));
-            let agent_changed = self
-                .inspector_cache
-                .as_ref()
-                .map(|c| c.0 != a.id)
-                .unwrap_or(false);
-            if agent_changed {
-                self.inspector_scroll = 0;
-            }
-            if inspector_cache_stale(&self.inspector_cache, &a.id, self.tick) {
-                let mut text = String::new();
-                if let Some(nb) = Notebook::load_existing(&a.id, &notebook_root()) {
-                    text = nb.last_cells_text(12);
-                }
-                self.inspector_cache = Some((a.id.clone(), self.tick, text));
-            }
-            let cached = self
-                .inspector_cache
-                .as_ref()
-                .map(|c| c.2.clone())
-                .unwrap_or_default();
-            for l in cached.lines().take(28) {
-                lines.push(Line::from(format!("  {}", crate::config::truncate(l, 90))));
-            }
-            if let Some(buf) = self.live_buffers.get(&a.id).cloned() {
-                if !buf.is_empty() {
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        "live stream (Wake):",
-                        Style::default().add_modifier(Modifier::BOLD),
-                    )));
-                    for l in buf.lines().take(28) {
-                        lines.push(Line::from(format!("  {}", crate::config::truncate(l, 90))));
-                    }
-                }
-            }
-            labels = vec![
-                (GraphAction::Pause, "[Pause P]"),
-                (GraphAction::Stop, "[Stop S]"),
-                (GraphAction::Wake, "[Wake W]"),
-                (GraphAction::Archive, "[Archive A]"),
-            ];
-        }
-        // buttons (mouse clickable) at bottom rows of inner area
-        let two_row = inner.width < 42;
-        let rows: u16 = if two_row { 2 } else { 1 };
-        let btn_top = inner.y + inner.height.saturating_sub(rows);
-        let mut button_lines: Vec<(u16, Line)> = Vec::new();
-        if two_row {
-            for (row_idx, chunk) in labels.chunks(2).enumerate() {
-                let ry = btn_top + row_idx as u16;
-                let mut bx = inner.x;
-                let mut spans: Vec<Span> = Vec::new();
-                for (action, label) in chunk {
-                    let w = label.chars().count() as u16 + 1;
-                    if bx + w <= inner.x + inner.width {
-                        self.button_rects.push((
-                            Rect {
-                                x: bx,
-                                y: ry,
-                                width: w,
-                                height: 1,
-                            },
-                            *action,
-                        ));
-                    }
-                    spans.push(Span::styled(
-                        format!("{label} "),
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    bx += w;
-                }
-                button_lines.push((ry, Line::from(spans)));
-            }
-        } else {
-            let mut bx = inner.x;
-            let mut spans: Vec<Span> = Vec::new();
-            for (action, label) in &labels {
-                let w = label.chars().count() as u16 + 1;
-                if bx + w <= inner.x + inner.width {
-                    self.button_rects.push((
-                        Rect {
-                            x: bx,
-                            y: btn_top,
-                            width: w,
-                            height: 1,
-                        },
-                        *action,
-                    ));
-                }
-                spans.push(Span::styled(
-                    format!("{label} "),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                bx += w;
-            }
-            button_lines.push((btn_top, Line::from(spans)));
-        }
-        let text_area = Rect {
-            height: inner.height.saturating_sub(rows),
-            ..inner
+        let full = f.area();
+        let w = ((full.width as u32 * 88 / 100) as u16).min(72).max(24);
+        let h = ((full.height as u32 * 64 / 100) as u16).min(20).max(7);
+        let area = centered(full, 100, 100);
+        let area = Rect {
+            x: area
+                .x
+                .saturating_add(full.width.saturating_sub(w) / 2)
+                .min(full.x + full.width.saturating_sub(w)),
+            y: area
+                .y
+                .saturating_add(full.height.saturating_sub(h) / 2)
+                .min(full.y + full.height.saturating_sub(h)),
+            width: w,
+            height: h,
         };
-        f.render_widget(
-            Paragraph::new(lines).scroll((self.inspector_scroll, 0)),
-            text_area,
-        );
-        for (ry, line) in button_lines {
-            if ry >= inner.y && ry < inner.y + inner.height {
-                f.render_widget(
-                    Paragraph::new(line),
+        f.render_widget(Clear, area);
+        let block = theme::popup_block(" Commands ");
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.height < 3 {
+            return;
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(vec![
+            Span::styled("› ", theme::accent_text()),
+            Span::styled(state.query.clone(), theme::body()),
+        ]));
+        lines.push(Line::from(""));
+
+        let limit = (inner.height as usize).saturating_sub(4).min(12);
+        let mut drawn = 0usize;
+        for cat in commands::categories() {
+            if drawn >= limit {
+                break;
+            }
+            let mut section = Vec::new();
+            for &idx in state.matches.iter() {
+                if let Some(cmd) = self.cmds.get(idx) {
+                    if cmd.category == *cat {
+                        section.push(idx);
+                    }
+                }
+            }
+            if section.is_empty() {
+                continue;
+            }
+            lines.push(Line::from(Span::styled(
+                format!("── {}", commands::category_label(*cat)),
+                theme::subtle(),
+            )));
+            drawn += 1;
+            for idx in section {
+                if drawn >= limit {
+                    break;
+                }
+                let cmd = &self.cmds[idx];
+                let y = inner.y + lines.len() as u16;
+                let pos = state.matches.iter().position(|m| *m == idx).unwrap_or(0);
+                self.palette_rects.push((
                     Rect {
-                        y: ry,
+                        x: inner.x,
+                        y,
+                        width: inner.width,
                         height: 1,
-                        ..inner
                     },
+                    idx,
+                ));
+                let left = format!(
+                    "{} {:<22}",
+                    if pos == state.selected { "›" } else { " " },
+                    theme::truncate_silent(&cmd.name, 22)
                 );
+                let right = theme::truncate_silent(
+                    &cmd.description,
+                    inner.width.saturating_sub(26) as usize,
+                );
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        left,
+                        if pos == state.selected {
+                            theme::accent_text()
+                        } else {
+                            theme::body()
+                        },
+                    ),
+                    Span::styled(
+                        format!(" {right}"),
+                        if pos == state.selected {
+                            theme::selected_row()
+                        } else {
+                            theme::muted()
+                        },
+                    ),
+                ]));
+                drawn += 1;
             }
         }
-    }
-}
-
-/// Pure graph layout: level rows, x spread by index within level. Unit-tested.
-pub fn graph_positions(reg: &Registry) -> HashMap<String, (i32, i32)> {
-    let mut by_level: HashMap<u32, Vec<String>> = HashMap::new();
-    for a in reg.agents.values() {
-        by_level.entry(a.level).or_default().push(a.id.clone());
-    }
-    let mut out = HashMap::new();
-    for (level, mut ids) in by_level {
-        ids.sort();
-        let n = ids.len() as i32;
-        for (i, id) in ids.iter().enumerate() {
-            let x = (i as i32 - n / 2) * 24;
-            let y = level as i32 * 7;
-            out.insert(id.clone(), (x, y));
+        if drawn == 0 {
+            lines.push(Line::from(Span::styled(
+                "no matching commands",
+                theme::subtle(),
+            )));
         }
+        lines.push(Line::from(Span::styled(
+            "↑↓ move · Enter run · Esc close",
+            theme::subtle(),
+        )));
+        f.render_widget(Paragraph::new(lines), inner);
     }
-    out
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphNodeKind {
-    Agent,
-    Group,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GraphNode {
-    pub id: String,
-    pub kind: GraphNodeKind,
-    pub level: u32,
-    pub x: i32,
-    pub y: i32,
-    pub parent: Option<String>,
-}
-
-/// Layout including virtual job-group nodes (`group:<gid>` at
-/// parent_level+1, x centered over monitor+peers). Pure — unit-tested.
-pub fn graph_layout(reg: &Registry) -> Vec<GraphNode> {
-    let mut agents: Vec<&crate::agent::AgentState> = reg.agents.values().collect();
-    agents.sort_by(|a, b| {
-        a.level
-            .cmp(&b.level)
-            .then_with(|| a.parent.cmp(&b.parent))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let mut level_counts: HashMap<u32, i32> = HashMap::new();
-    for a in &agents {
-        *level_counts.entry(a.level).or_insert(0) += 1;
-    }
-    let mut level_seen: HashMap<u32, i32> = HashMap::new();
-    let mut nodes: Vec<GraphNode> = Vec::new();
-    let mut agent_x: HashMap<String, i32> = HashMap::new();
-    let mut agent_level: HashMap<String, u32> = HashMap::new();
-    for a in agents {
-        let n = level_counts[&a.level];
-        let idx = level_seen.entry(a.level).or_insert(0);
-        let x = (*idx - n / 2) * 24;
-        *idx += 1;
-        let y = a.level as i32 * 7;
-        agent_x.insert(a.id.clone(), x);
-        agent_level.insert(a.id.clone(), a.level);
-        nodes.push(GraphNode {
-            id: a.id.clone(),
-            kind: GraphNodeKind::Agent,
-            level: a.level,
-            x,
-            y,
-            parent: a.parent.clone(),
-        });
-    }
-    let mut groups: Vec<&crate::agent::JobGroup> = reg.groups.values().collect();
-    groups.sort_by(|a, b| a.id.cmp(&b.id));
-    for g in groups {
-        let parent_level = agent_level.get(&g.parent_agent).copied().unwrap_or(0);
-        let level = parent_level + 1;
-        let mut members: Vec<String> = Vec::new();
-        if let Some(m) = &g.monitor {
-            members.push(m.clone());
-        }
-        members.extend(g.peers.iter().cloned());
-        let xs: Vec<i32> = members
-            .iter()
-            .filter_map(|id| agent_x.get(id).copied())
-            .collect();
-        // Centered over members (mean x) but drawn half a row ABOVE them
-        // (y = level*7 - 4, in the gap between parent row and member row):
-        // same-row placement overlapped the middle peer's box, and
-        // left-of-members placement pushed single-peer groups offscreen.
-        let x = if xs.is_empty() {
-            0
-        } else {
-            xs.iter().sum::<i32>() / xs.len() as i32
+    fn draw_picker(&mut self, f: &mut Frame) {
+        self.picker_rects.clear();
+        let Some(state) = self.picker.as_ref() else {
+            return;
         };
-        nodes.push(GraphNode {
-            id: format!("group:{}", g.id),
-            kind: GraphNodeKind::Group,
-            level,
-            x,
-            y: level as i32 * 7 - 4,
-            parent: Some(g.parent_agent.clone()),
-        });
+        let full = f.area();
+        let h = (state.options.len() as u16 + 3).min(12).max(5);
+        let w = 40u16.min(full.width.saturating_sub(4).max(20));
+        let c = centered(full, 100, 100);
+        let area = Rect {
+            x: c.x
+                .saturating_add(full.width.saturating_sub(w) / 2)
+                .min(full.x + full.width.saturating_sub(w)),
+            y: c.y
+                .saturating_add(full.height.saturating_sub(h) / 2)
+                .min(full.y + full.height.saturating_sub(h)),
+            width: w,
+            height: h,
+        };
+        f.render_widget(Clear, area);
+        let block = theme::popup_block(&format!(" {} ", state.title));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let mut lines = Vec::new();
+        for (i, opt) in state.options.iter().enumerate() {
+            if i as u16 >= inner.height.saturating_sub(1) {
+                break;
+            }
+            let r = Rect {
+                x: inner.x,
+                y: inner.y + i as u16,
+                width: inner.width,
+                height: 1,
+            };
+            self.picker_rects.push((r, i));
+            lines.push(Line::from(Span::styled(
+                format!("{}{}", if i == state.selected { "› " } else { "  " }, opt),
+                if i == state.selected {
+                    theme::selected_row()
+                } else {
+                    theme::body()
+                },
+            )));
+        }
+        if inner.height > 1 {
+            lines.push(Line::from(Span::styled(
+                "↑↓ select · Enter apply · Esc close",
+                theme::subtle(),
+            )));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
-    nodes.sort_by(|a, b| {
-        a.level
-            .cmp(&b.level)
-            .then_with(|| a.x.cmp(&b.x))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    nodes
+}
+
+// ---------------- Free helpers ----------------
+
+fn spinner(tick: u64) -> &'static str {
+    SPINNER[(tick / 3 % SPINNER.len() as u64) as usize]
+}
+
+fn popup_tab_from_key(code: KeyCode) -> Option<PopupTab> {
+    match code {
+        KeyCode::Char('1') => Some(PopupTab::Log),
+        KeyCode::Char('2') => Some(PopupTab::Notebook),
+        KeyCode::Char('3') => Some(PopupTab::Actions),
+        _ => None,
+    }
+}
+
+fn status_color(s: AgentStatus) -> ratatui::style::Color {
+    match s {
+        AgentStatus::Running => Palette::success(),
+        AgentStatus::SleepingMonitor => Palette::info(),
+        AgentStatus::Paused => Palette::warn(),
+        AgentStatus::Stopped | AgentStatus::Archived => Palette::error(),
+        AgentStatus::Completed => Palette::fg_muted(),
+    }
+}
+
+fn status_style(s: AgentStatus) -> Style {
+    Style::default().fg(status_color(s))
+}
+
+fn node_title(e: &SubtreeEntry) -> String {
+    let l = e.depth;
+    match e.role {
+        GraphRole::Root => format!(" main · L{l} "),
+        GraphRole::Lead => format!(
+            " Lead{} · L{l} ",
+            if e.is_monitor { " (Monitor)" } else { "" }
+        ),
+        GraphRole::Peer(n) => format!(" peer {n} · L{l} "),
+        GraphRole::Subagent => format!(" subagent · L{l} "),
+        GraphRole::Boundary => String::new(),
+    }
+}
+
+fn in_canvas(x: i16, y: i16, area: Rect, bottom: u16) -> bool {
+    x >= area.x && x < area.x + area.width && y >= area.y && y < bottom
+}
+
+fn fits(x: i16, y: i16, w: i32, h: i32, area: Rect, bottom: u16) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let x1 = x as i32 + w;
+    let y1 = y as i32 + h;
+    x >= area.x as i16
+        && y >= area.y as i16
+        && x1 <= (area.x + area.width) as i32
+        && y1 <= bottom as i32
 }
 
 fn cap_tail(s: &mut String, max_chars: usize) {
@@ -3123,7 +4886,7 @@ fn tab_offset_for(active_pos: usize, offset: usize, widths: &[u16], avail: u16) 
     off
 }
 
-fn inspector_cache_stale(cache: &Option<(String, u64, String)>, agent_id: &str, tick: u64) -> bool {
+fn node_cache_stale(cache: &Option<(String, u64, String)>, agent_id: &str, tick: u64) -> bool {
     match cache {
         None => true,
         Some((id, t, _)) => id != agent_id || tick.saturating_sub(*t) >= 10,
@@ -3134,21 +4897,16 @@ fn sorted_chat_id(chats: &[ChatSession], n: usize) -> Option<String> {
     if n == 0 {
         return None;
     }
-    let order = sorted_chat_indices(chats);
-    order.get(n - 1).map(|&i| chats[i].id.clone())
+    sorted_chat_indices(chats)
+        .get(n - 1)
+        .map(|&i| chats[i].id.clone())
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    crate::config::truncate(s, max)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string()
-}
 fn truncate_title(s: &str) -> String {
     let one = s.lines().next().unwrap_or(s);
-    crate::config::truncate(one, 32)
+    theme::truncate_silent(one, 32)
 }
+
 fn mask(s: &str) -> String {
     if s.is_empty() {
         "(paste here — typed/pasted key is masked)".to_string()
@@ -3160,14 +4918,17 @@ fn mask(s: &str) -> String {
         )
     }
 }
+
 fn sorted_chat_indices(chats: &[ChatSession]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..chats.len()).collect();
     idx.sort_by_key(|&i| (std::cmp::Reverse(chats[i].pinned), i));
     idx
 }
+
 fn rect_contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
+
 fn centered(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -3186,54 +4947,171 @@ fn centered(area: Rect, pct_x: u16, pct_y: u16) -> Rect {
         ])
         .split(rows[1])[1]
 }
-fn cl_chunks_x(area: Rect, v: i32, offset: i32) -> Option<u16> {
-    let p = area.x as i32 + 2 + v + offset;
-    if p >= area.x as i32 && p < (area.x + area.width) as i32 {
-        Some(p as u16)
-    } else {
-        None
-    }
-}
-fn cl_chunks_y(area: Rect, v: i32, offset: i32) -> Option<u16> {
-    let p = area.y as i32 + 1 + v + offset;
-    if p >= area.y as i32 && p < (area.y + area.height) as i32 {
-        Some(p as u16)
-    } else {
-        None
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn graph_layout_levels_and_spread() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let dir = std::env::temp_dir().join(format!("agent0-test-home-{}", std::process::id()));
-            std::env::set_var("AGENT0_HOME", &dir);
-        });
-        let mut reg = Registry::default();
-        let cwd = std::path::PathBuf::from("/tmp");
-        let main = reg.create_main_agent(&cwd, "main");
-        let (_g, _m, peers) = reg
-            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
-            .unwrap();
-        let pos = graph_positions(&reg);
-        assert_eq!(pos[&main].1, 0);
-        assert_eq!(pos[&peers[0]].1, 7);
-        // peers spread apart on x
-        assert_ne!(pos[&peers[0]].0, pos[&peers[1]].0);
+    use crate::agent::AgentState;
+    use std::sync::Once;
+
+    fn test_home() -> std::path::PathBuf {
+        static ONCE: Once = Once::new();
+        let dir = std::env::temp_dir().join(format!("agent0-tui-test-{}", std::process::id()));
+        ONCE.call_once(|| std::env::set_var("AGENT0_HOME", &dir));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
+
+    fn make_agent(id: &str, level: u32, parent: Option<&str>) -> AgentState {
+        AgentState {
+            id: id.to_string(),
+            level,
+            parent: parent.map(str::to_string),
+            job_group: None,
+            title: format!("title-{id}"),
+            task: String::new(),
+            status: AgentStatus::Running,
+            cwd: "/tmp".to_string(),
+            worktree: None,
+            notebook_dir: String::new(),
+            is_monitor: false,
+            paused_mid_run: false,
+            created_unix: 0,
+            last_activity_unix: 0,
+            wake_note: None,
+            compact_requested: false,
+        }
+    }
+
+    #[test]
+    fn graph_subtree_layout_levels_and_spread() {
+        let _home = test_home();
+        let mut reg = Registry::default();
+        reg.agents
+            .insert("main".into(), make_agent("main", 0, None));
+        reg.agents
+            .insert("a".into(), make_agent("a", 1, Some("main")));
+        reg.agents
+            .insert("b".into(), make_agent("b", 1, Some("main")));
+        reg.agents
+            .insert("other".into(), make_agent("other", 0, None));
+        let entries = ui_graph::chat_subtree(&reg, "main");
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["main", "a", "b"]);
+        let layout = ui_graph::layout_graph(&entries);
+        let root = layout.nodes.iter().find(|n| n.entry.id == "main").unwrap();
+        let a = layout.nodes.iter().find(|n| n.entry.id == "a").unwrap();
+        let b = layout.nodes.iter().find(|n| n.entry.id == "b").unwrap();
+        assert_eq!(root.y_off, 0);
+        assert!(a.y_off > root.y_off && b.y_off > root.y_off);
+        assert_ne!(a.cx, b.cx);
+        assert!(layout.extent.0 > 0 && layout.extent.1 > 0);
+    }
+
+    #[test]
+    fn graph_layout_has_group_boundary() {
+        let _home = test_home();
+        let mut reg = Registry::default();
+        reg.agents
+            .insert("main".into(), make_agent("main", 0, None));
+        let mut lead = make_agent("lead", 1, Some("main"));
+        lead.is_monitor = true;
+        lead.job_group = Some("g".into());
+        reg.agents.insert("lead".into(), lead);
+        let mut peer = make_agent("p1", 1, Some("main"));
+        peer.job_group = Some("g".into());
+        reg.agents.insert("p1".into(), peer);
+        reg.groups.insert(
+            "g".into(),
+            crate::agent::JobGroup {
+                id: "g".into(),
+                parent_agent: "main".into(),
+                state: JobGroupState::Running,
+                monitor: Some("lead".into()),
+                peers: vec!["p1".into()],
+                task: "group task".into(),
+                disjoint_paths: vec![],
+                worktree_isolated: false,
+                created_unix: 0,
+            },
+        );
+        let entries = ui_graph::chat_subtree(&reg, "main");
+        assert!(entries
+            .iter()
+            .any(|e| e.id == "group:g" && e.role == GraphRole::Boundary));
+        let layout = ui_graph::layout_graph(&entries);
+        assert_eq!(layout.boundaries.len(), 1);
+        let b = &layout.boundaries[0];
+        assert_eq!(b.member_ids.len(), 2);
+        assert_eq!(b.lead_id, "lead");
+        let lead_node = layout.nodes.iter().find(|n| n.entry.id == "lead").unwrap();
+        let (x, y) = ui_graph::node_center(lead_node);
+        assert!(x >= b.rect.x && x < b.rect.x + b.rect.w);
+        assert!(y >= b.rect.y && y < b.rect.y + b.rect.h);
+    }
+
+    #[test]
+    fn graph_toggle_key_mapping() {
+        assert!(App::graph_toggle_key(
+            KeyCode::Char('G'),
+            KeyModifiers::ALT,
+            false
+        ));
+        assert!(App::graph_toggle_key(
+            KeyCode::Char('g'),
+            KeyModifiers::ALT,
+            false
+        ));
+        assert!(App::graph_toggle_key(
+            KeyCode::Char('G'),
+            KeyModifiers::CONTROL,
+            false
+        ));
+        assert!(App::graph_toggle_key(
+            KeyCode::Char('G'),
+            KeyModifiers::NONE,
+            true
+        ));
+        assert!(!App::graph_toggle_key(
+            KeyCode::Char('G'),
+            KeyModifiers::NONE,
+            false
+        ));
+        assert!(!App::graph_toggle_key(
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            true
+        ));
+        assert!(!App::graph_toggle_key(
+            KeyCode::Char('g'),
+            KeyModifiers::NONE,
+            false
+        ));
+    }
+
+    #[test]
+    fn popup_tab_keys() {
+        assert_eq!(popup_tab_from_key(KeyCode::Char('1')), Some(PopupTab::Log));
+        assert_eq!(
+            popup_tab_from_key(KeyCode::Char('2')),
+            Some(PopupTab::Notebook)
+        );
+        assert_eq!(
+            popup_tab_from_key(KeyCode::Char('3')),
+            Some(PopupTab::Actions)
+        );
+        assert_eq!(popup_tab_from_key(KeyCode::Char('9')), None);
+    }
+
     #[test]
     fn mask_hides_key() {
         let m = mask("sk-secret123");
         assert!(!m.contains("secret"));
         assert!(m.contains("12 chars"));
     }
-    #[test]
-    fn sorted_chats_pinned_first() {
-        let mk = |id: &str, pinned: bool| ChatSession {
+
+    fn mk(id: &str, pinned: bool) -> ChatSession {
+        ChatSession {
             id: id.into(),
             title: id.into(),
             pinned,
@@ -3246,27 +5124,20 @@ mod tests {
             model: String::new(),
             streaming: String::new(),
             last_usage: 0,
-        };
+            archived: false,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn sorted_chats_pinned_first() {
         let chats = vec![mk("a", false), mk("b", true), mk("c", false)];
         let order = sorted_chat_indices(&chats);
         assert_eq!(order[0], 1);
     }
+
     #[test]
     fn alt_mapping_uses_sorted_order() {
-        let mk = |id: &str, pinned: bool| ChatSession {
-            id: id.into(),
-            title: id.into(),
-            pinned,
-            unread: false,
-            running: false,
-            messages: vec![],
-            history: vec![],
-            agent_id: "a".into(),
-            provider_id: String::new(),
-            model: String::new(),
-            streaming: String::new(),
-            last_usage: 0,
-        };
         let chats = vec![mk("a", false), mk("b", true), mk("c", false)];
         assert_eq!(sorted_chat_id(&chats, 1).as_deref(), Some("b"));
         assert_eq!(sorted_chat_id(&chats, 2).as_deref(), Some("a"));
@@ -3274,6 +5145,7 @@ mod tests {
         assert_eq!(sorted_chat_id(&chats, 4), None);
         assert_eq!(sorted_chat_id(&chats, 0), None);
     }
+
     #[test]
     fn tab_offset_math() {
         let widths = vec![10u16, 10, 10, 10];
@@ -3282,6 +5154,7 @@ mod tests {
         assert_eq!(tab_offset_for(1, 0, &widths, 25), 0);
         assert_eq!(tab_offset_for(0, 0, &[], 25), 0);
     }
+
     #[test]
     fn scroll_offset_math() {
         assert_eq!(scroll_offset_for(5, 0, 3, 10), 3);
@@ -3290,6 +5163,7 @@ mod tests {
         assert_eq!(scroll_offset_for(1, 0, 3, 2), 0);
         assert_eq!(scroll_offset_for(0, 0, 3, 0), 0);
     }
+
     #[test]
     fn input_viewport_scrolled() {
         let (s, cur) = input_viewport("0123456789ABCDEF", 15, 5);
@@ -3302,14 +5176,16 @@ mod tests {
         assert_eq!(s, "abc");
         assert_eq!(cur, 2);
     }
+
     #[test]
-    fn inspector_cache_key_logic() {
-        assert!(inspector_cache_stale(&None, "a", 0));
+    fn node_cache_key_logic() {
+        assert!(node_cache_stale(&None, "a", 0));
         let cache = Some(("a".to_string(), 10u64, "x".to_string()));
-        assert!(!inspector_cache_stale(&cache, "a", 19));
-        assert!(inspector_cache_stale(&cache, "a", 20));
-        assert!(inspector_cache_stale(&cache, "b", 11));
+        assert!(!node_cache_stale(&cache, "a", 19));
+        assert!(node_cache_stale(&cache, "a", 20));
+        assert!(node_cache_stale(&cache, "b", 11));
     }
+
     #[test]
     fn cap_tail_keeps_tail() {
         let mut s = "abcdefghij".to_string();
@@ -3317,40 +5193,5 @@ mod tests {
         assert_eq!(s, "ghij");
         cap_tail(&mut s, 10);
         assert_eq!(s, "ghij");
-    }
-    #[test]
-    fn graph_layout_has_group_node() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let dir = std::env::temp_dir().join(format!("agent0-test-home-{}", std::process::id()));
-            std::env::set_var("AGENT0_HOME", &dir);
-        });
-        let mut reg = Registry::default();
-        let cwd = std::path::PathBuf::from("/tmp");
-        let main = reg.create_main_agent(&cwd, "main");
-        let (gid, monitor, peers) = reg
-            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
-            .unwrap();
-        let layout = graph_layout(&reg);
-        let gnode = layout
-            .iter()
-            .find(|n| n.id == format!("group:{gid}"))
-            .expect("group node");
-        assert_eq!(gnode.kind, GraphNodeKind::Group);
-        assert_eq!(gnode.level, 1);
-        assert_eq!(gnode.parent.as_deref(), Some(main.as_str()));
-        let mut member_ids = peers.clone();
-        if let Some(m) = &monitor {
-            member_ids.push(m.clone());
-        }
-        let xs: Vec<i32> = member_ids
-            .iter()
-            .map(|id| layout.iter().find(|n| n.id == *id).unwrap().x)
-            .collect();
-        let (min_x, _max_x) = (*xs.iter().min().unwrap(), *xs.iter().max().unwrap());
-        // Group node centered over members, drawn half a row above them.
-        assert!(gnode.x >= min_x && gnode.x <= *xs.iter().max().unwrap());
-        assert_eq!(gnode.y, gnode.level as i32 * 7 - 4);
-        assert_eq!(layout.first().unwrap().id, main);
     }
 }

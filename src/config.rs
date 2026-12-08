@@ -318,9 +318,18 @@ pub struct Config {
     /// "read-only" | "workspace-write" (default) | "danger-full-access".
     #[serde(default = "default_sandbox_mode")]
     pub sandbox_mode: String,
+    /// Reasoning effort hint ("low" | "medium" | "high" | "max").
+    #[serde(default = "default_effort")]
+    pub effort: String,
+    /// Extended reasoning / thinking toggle (`/reasoning`).
+    #[serde(default)]
+    pub reasoning: bool,
 }
 fn default_sandbox_mode() -> String {
     "workspace-write".to_string()
+}
+fn default_effort() -> String {
+    "high".to_string()
 }
 fn default_watermark() -> f64 {
     0.78
@@ -346,6 +355,8 @@ impl Default for Config {
             profiles: HashMap::new(),
             model_context_limits: HashMap::new(),
             sandbox_mode: default_sandbox_mode(),
+            effort: default_effort(),
+            reasoning: false,
         }
     }
 }
@@ -521,36 +532,267 @@ impl Config {
     }
 }
 
-/// Parse a models-list JSON body from any protocol into bare model ids. Pure — unit-tested.
-pub fn parse_models_body(body: &serde_json::Value) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |out: &mut Vec<String>, raw: &str| {
-        let m = raw
-            .trim()
-            .strip_prefix("models/")
-            .unwrap_or(raw.trim())
-            .to_string();
-        if !m.is_empty() && !out.contains(&m) {
-            out.push(m);
+/// Pricing classification reported by a model catalogue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceKind {
+    #[default]
+    Unknown,
+    Fixed,
+    Free,
+    Dynamic,
+}
+
+/// Provider-agnostic model catalogue entry used by the model picker.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub max_output: Option<u64>,
+    #[serde(default)]
+    pub prompt_price: Option<f64>,
+    #[serde(default)]
+    pub completion_price: Option<f64>,
+    #[serde(default)]
+    pub price_kind: PriceKind,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub deprecated: bool,
+}
+
+fn normalize_model_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("models/")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn positive_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|f| f as u64)
+}
+
+fn parse_price_value(v: Option<&serde_json::Value>) -> Option<f64> {
+    let v = v?;
+    let price = match v {
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        other => other.as_f64()?,
+    };
+    price.is_finite().then_some(price)
+}
+
+/// (prompt, completion, kind). Per-million scaling is applied to fixed prices.
+fn extract_prices(pricing: Option<&serde_json::Value>) -> (Option<f64>, Option<f64>, PriceKind) {
+    let Some(pricing) = pricing else {
+        return (None, None, PriceKind::Unknown);
+    };
+    let prompt = parse_price_value(pricing.get("prompt"));
+    let completion = parse_price_value(pricing.get("completion"));
+    let present: Vec<f64> = [prompt, completion].into_iter().flatten().collect();
+    if present.is_empty() {
+        (None, None, PriceKind::Unknown)
+    } else if present.iter().any(|p| *p < 0.0) {
+        (None, None, PriceKind::Dynamic)
+    } else if present.iter().all(|p| *p == 0.0) {
+        (None, None, PriceKind::Free)
+    } else {
+        let scale = |v: Option<f64>| v.map(|p| p * 1_000_000.0);
+        (scale(prompt), scale(completion), PriceKind::Fixed)
+    }
+}
+
+const VARIANT_SUFFIXES: [&str; 4] = [":free", ":batch", ":thinking", ":extended"];
+
+/// Capitalize the first character of each whitespace-separated word; keep the rest.
+fn title_words(s: &str) -> String {
+    s.split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn prettify_id(id: &str) -> String {
+    let mut segment = id.rsplit('/').next().unwrap_or(id).trim();
+    for suffix in VARIANT_SUFFIXES {
+        if let Some(stripped) = segment.strip_suffix(suffix) {
+            segment = stripped;
+            break;
+        }
+    }
+    let cleaned: String = segment
+        .chars()
+        .filter(|c| *c != '~')
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect();
+    title_words(&cleaned)
+}
+
+fn provider_from_id(id: &str) -> String {
+    let known = |prefix: &str| -> Option<&'static str> {
+        match prefix {
+            "openai" => Some("OpenAI"),
+            "anthropic" => Some("Anthropic"),
+            "google" | "google-ai" | "googleai" => Some("Google"),
+            "x-ai" | "xai" => Some("xAI"),
+            "meta-llama" | "meta" => Some("Meta"),
+            "mistralai" | "mistral" => Some("Mistral"),
+            "deepseek" => Some("DeepSeek"),
+            "qwen" => Some("Qwen"),
+            "alibaba" => Some("Alibaba"),
+            "cohere" => Some("Cohere"),
+            "nvidia" => Some("NVIDIA"),
+            "perplexity" => Some("Perplexity"),
+            "fireworks" => Some("Fireworks"),
+            "together" => Some("Together"),
+            "groq" => Some("Groq"),
+            "ollama" => Some("Ollama"),
+            "azure" => Some("Azure"),
+            "amazon" | "bedrock" => Some("Amazon"),
+            "moonshot" | "moonshotai" => Some("Moonshot"),
+            _ => None,
         }
     };
+    if let Some((prefix, _)) = id.split_once('/') {
+        let prefix = prefix.trim();
+        return known(prefix)
+            .map(str::to_string)
+            .unwrap_or_else(|| prettify_id(prefix));
+    }
+    let lower = id.to_ascii_lowercase();
+    if lower.starts_with("claude-") {
+        "Anthropic".to_string()
+    } else if lower.starts_with("gemini-") {
+        "Google".to_string()
+    } else if lower.starts_with("gpt-") {
+        "OpenAI".to_string()
+    } else if lower.starts_with("deepseek-") {
+        "DeepSeek".to_string()
+    } else {
+        "Local/Custom".to_string()
+    }
+}
+
+fn model_info_from(id: String, m: &serde_json::Value) -> ModelInfo {
+    // displayName/display_name win over the generic `name` (Gemini uses
+    // `name` for the raw model id, OpenRouter uses it for the human label).
+    let name = m
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .or_else(|| m.get("display_name").and_then(|v| v.as_str()))
+        .or_else(|| m.get("name").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| prettify_id(&id));
+
+    let context_length = m
+        .get("context_length")
+        .and_then(positive_u64)
+        .or_else(|| {
+            m.get("top_provider")
+                .and_then(|t| t.get("context_length"))
+                .and_then(positive_u64)
+        })
+        .or_else(|| m.get("max_input_tokens").and_then(positive_u64))
+        .or_else(|| m.get("inputTokenLimit").and_then(positive_u64));
+
+    let max_output = m
+        .get("top_provider")
+        .and_then(|t| t.get("max_completion_tokens"))
+        .and_then(positive_u64)
+        .or_else(|| m.get("max_tokens").and_then(positive_u64))
+        .or_else(|| m.get("outputTokenLimit").and_then(positive_u64));
+
+    let (prompt_price, completion_price, price_kind) = extract_prices(m.get("pricing"));
+
+    let description = m
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect();
+
+    let lifecycle_deprecated = m
+        .get("lifecycle")
+        .and_then(|v| v.as_str())
+        .map(|l| l != "active")
+        .unwrap_or(false);
+    let dated_deprecated = ["expiration_date", "deprecated_at"]
+        .iter()
+        .any(|k| m.get(*k).map(|v| !v.is_null()).unwrap_or(false));
+    let explicit_deprecated = m
+        .get("deprecated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let provider = provider_from_id(&id);
+    ModelInfo {
+        id,
+        name,
+        provider,
+        context_length,
+        max_output,
+        prompt_price,
+        completion_price,
+        price_kind,
+        description,
+        deprecated: lifecycle_deprecated || dated_deprecated || explicit_deprecated,
+    }
+}
+
+/// Parse a models-list JSON body into provider-agnostic model entries. Pure — unit-tested.
+pub fn parse_models_info(body: &serde_json::Value) -> Vec<ModelInfo> {
+    let mut entries: Vec<(String, &serde_json::Value)> = Vec::new();
     if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
         for m in arr {
             if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                push(&mut out, id);
+                entries.push((normalize_model_id(id), m));
             }
         }
     }
     if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
         for m in arr {
-            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                push(&mut out, id);
-            } else if let Some(n) = m.get("name").and_then(|v| v.as_str()) {
-                push(&mut out, n);
+            let raw = m
+                .get("id")
+                .and_then(|v| v.as_str())
+                .or_else(|| m.get("name").and_then(|v| v.as_str()));
+            if let Some(id) = raw {
+                entries.push((normalize_model_id(id), m));
             }
         }
     }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (id, m) in entries {
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        out.push(model_info_from(id, m));
+    }
     out
+}
+
+/// Parse a models-list JSON body from any protocol into bare model ids. Pure — unit-tested.
+pub fn parse_models_body(body: &serde_json::Value) -> Vec<String> {
+    parse_models_info(body).into_iter().map(|m| m.id).collect()
 }
 
 fn apply_discovery_headers(
@@ -568,7 +810,9 @@ fn apply_discovery_headers(
     req
 }
 
-pub async fn discover_models(prov: &ProviderConfig) -> Result<Vec<String>> {
+/// Shared HTTP fetch for both discovery variants. Same URLs, headers, timeout
+/// and error strings as the original `discover_models`.
+async fn fetch_models_body(prov: &ProviderConfig) -> Result<serde_json::Value> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
@@ -608,7 +852,22 @@ pub async fn discover_models(prov: &ProviderConfig) -> Result<Vec<String>> {
         ));
     }
     let v: serde_json::Value = serde_json::from_str(&text).context("parse models response")?;
+    Ok(v)
+}
+
+pub async fn discover_models(prov: &ProviderConfig) -> Result<Vec<String>> {
+    let v = fetch_models_body(prov).await?;
     let models = parse_models_body(&v);
+    if models.is_empty() {
+        return Err(anyhow!("model discovery returned no models"));
+    }
+    Ok(models)
+}
+
+/// Same discovery request as `discover_models`, retaining rich catalogue metadata.
+pub async fn discover_models_info(prov: &ProviderConfig) -> Result<Vec<ModelInfo>> {
+    let v = fetch_models_body(prov).await?;
+    let models = parse_models_info(&v);
     if models.is_empty() {
         return Err(anyhow!("model discovery returned no models"));
     }
@@ -740,5 +999,99 @@ mod tests {
         assert!(c.apply_profile("bad").is_err());
         assert_eq!(clamp_watermark(0.1), 0.50);
         assert_eq!(clamp_watermark(f64::NAN), default_watermark());
+    }
+    #[test]
+    fn parse_models_info_openrouter_metadata() {
+        let long = "x".repeat(250);
+        let v = serde_json::json!({"data":[
+            {
+                "id": "openai/gpt-4o-mini:free",
+                "name": "OpenAI: GPT-4o mini",
+                "context_length": 128000,
+                "top_provider": {"context_length": 100000, "max_completion_tokens": 16384},
+                "pricing": {"prompt": "0", "completion": "0"},
+                "description": long
+            },
+            {
+                "id": "deepseek/deepseek-chat",
+                "name": "DeepSeek V3",
+                "pricing": {"prompt": 0.0000025, "completion": 0.00001}
+            },
+            {
+                "id": "openrouter/quasar-alpha",
+                "name": "Quasar Alpha",
+                "pricing": {"prompt": "-1", "completion": "-1"}
+            }
+        ]});
+        let info = parse_models_info(&v);
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0].id, "openai/gpt-4o-mini:free");
+        assert_eq!(info[0].name, "OpenAI: GPT-4o mini");
+        assert_eq!(info[0].provider, "OpenAI");
+        assert_eq!(info[0].context_length, Some(128000));
+        assert_eq!(info[0].max_output, Some(16384));
+        assert_eq!(info[0].price_kind, PriceKind::Free);
+        assert_eq!(info[0].prompt_price, None);
+        assert!(!info[0].deprecated);
+        assert_eq!(info[0].description.chars().count(), 200);
+        assert_eq!(info[1].price_kind, PriceKind::Fixed);
+        assert!((info[1].prompt_price.unwrap() - 2.5).abs() < 1e-9);
+        assert!((info[1].completion_price.unwrap() - 10.0).abs() < 1e-9);
+        assert_eq!(info[2].price_kind, PriceKind::Dynamic);
+        assert_eq!(info[2].prompt_price, None);
+        assert_eq!(info[2].completion_price, None);
+    }
+    #[test]
+    fn parse_models_info_anthropic() {
+        let v = serde_json::json!({"data":[
+            {"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5","max_input_tokens":0,"max_tokens":16384,"lifecycle":"active"},
+            {"id":"claude-2","display_name":"Claude 2","max_input_tokens":100000,"max_tokens":4096,"lifecycle":"deprecated"}
+        ]});
+        let info = parse_models_info(&v);
+        assert_eq!(info[0].name, "Claude Sonnet 4.5");
+        assert_eq!(info[0].provider, "Anthropic");
+        assert_eq!(info[0].context_length, None);
+        assert_eq!(info[0].max_output, Some(16384));
+        assert!(!info[0].deprecated);
+        assert!(info[1].deprecated);
+        assert_eq!(info[1].context_length, Some(100000));
+    }
+    #[test]
+    fn parse_models_info_gemini() {
+        let v = serde_json::json!({"models":[
+            {"name":"models/gemini-2.0-flash","displayName":"Gemini 2.0 Flash","inputTokenLimit":1048576,"outputTokenLimit":8192}
+        ]});
+        let info = parse_models_info(&v);
+        assert_eq!(info[0].id, "gemini-2.0-flash");
+        assert_eq!(info[0].name, "Gemini 2.0 Flash");
+        assert_eq!(info[0].provider, "Google");
+        assert_eq!(info[0].context_length, Some(1048576));
+        assert_eq!(info[0].max_output, Some(8192));
+    }
+    #[test]
+    fn parse_models_info_minimal_dedup_and_variants() {
+        let v = serde_json::json!({"data":[
+            {"id":"gpt-4o-mini"},
+            {"id":"gpt-4o-mini"},
+            {"id":"meta-llama/Llama-3.3-70B-Instruct-Turbo:free"},
+            {"id":"my-local-model"}
+        ]});
+        let info = parse_models_info(&v);
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0].name, "Gpt 4o Mini");
+        assert_eq!(info[0].provider, "OpenAI");
+        assert_eq!(info[0].price_kind, PriceKind::Unknown);
+        assert!(info[0].description.is_empty());
+        assert_eq!(info[1].name, "Llama 3.3 70B Instruct Turbo");
+        assert_eq!(info[1].provider, "Meta");
+        assert_eq!(info[2].name, "My Local Model");
+        assert_eq!(info[2].provider, "Local/Custom");
+    }
+    #[test]
+    fn config_effort_and_reasoning_defaults() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.effort, "high");
+        assert!(!c.reasoning);
+        assert_eq!(Config::default().effort, "high");
     }
 }
