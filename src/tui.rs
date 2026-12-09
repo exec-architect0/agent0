@@ -2612,7 +2612,7 @@ impl App {
                         .rposition(|m| m.role == "user")
                         .map(|i| i + 1)
                         .unwrap_or(0);
-                    let mut tool_rows = tool_rows_from_history(&history[seg_start..]);
+                    let tool_rows = tool_rows_from_history(&history[seg_start..]);
                     let has_rows = !tool_rows.is_empty();
                     // Model-generated title trigger (first reply only):
                     // snapshot eligibility before the mutable borrow.
@@ -3841,7 +3841,7 @@ impl App {
                 });
                 self.reg_cache = None;
             }
-            KeyCode::Char('k' | 'K') => {
+            KeyCode::Char('K') => {
                 self.graph_action(GraphAction::Kill);
                 self.reg_cache = None;
             }
@@ -4388,10 +4388,8 @@ impl App {
                                                 && now.duration_since(t) <= Duration::from_millis(400)
                                         );
                                         self.last_popup_click = Some((mi, now));
-                                        if double {
-                                            if !self.popup_expanded.remove(&mi) {
-                                                self.popup_expanded.insert(mi);
-                                            }
+                                        if double && !self.popup_expanded.remove(&mi) {
+                                            self.popup_expanded.insert(mi);
                                         }
                                     }
                                 }

@@ -4,7 +4,7 @@
 //! monotonic exec_id, executes, then logs command+reason+raw output into
 //! the canonical notebook and the immutable raw log — in order.
 
-use crate::agent::{spawn_subagent, Registry, Runner};
+use crate::agent::{Registry, Runner};
 use crate::config::{now_unix, truncate};
 use crate::notebook::Notebook;
 use crate::provider::{ToolCall, ToolDef};

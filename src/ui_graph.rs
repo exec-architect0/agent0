@@ -213,7 +213,7 @@ fn per_level_group_ordinal(reg: &Registry, gid: &str, fallback_parent_level: u32
     let target_parent_level = reg
         .groups
         .get(gid)
-        .map(|g| parent_level(g))
+        .map(&parent_level)
         .unwrap_or(fallback_parent_level);
     let mut gids: Vec<&str> = reg
         .groups
