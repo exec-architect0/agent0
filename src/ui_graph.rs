@@ -414,7 +414,8 @@ pub fn layout_graph(entries: &[SubtreeEntry]) -> GraphLayout {
         } else {
             info.peer_count.min(PEERS_PER_ROW)
         };
-        let content_w = cols * NODE_W + (cols - 1) * SIB_GAP;
+        let cols_i = cols as i32;
+        let content_w = cols_i * NODE_W + (cols_i - 1) * SIB_GAP;
         info.w = content_w + 2 * PAD_X;
         info.x = center - info.w / 2;
 
@@ -687,10 +688,8 @@ mod tests {
         insert(&mut reg, make_agent("b", 0, None, None, false));
         insert(&mut reg, make_agent("b-child", 1, Some("b"), None, false));
 
-        let ids: Vec<&str> = chat_subtree(&reg, "a")
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect();
+        let tree_a = chat_subtree(&reg, "a");
+        let ids: Vec<&str> = tree_a.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "a-child"]);
         assert!(chat_subtree(&reg, "missing").is_empty());
     }

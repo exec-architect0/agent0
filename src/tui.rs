@@ -14,6 +14,8 @@
 use crate::agent::{notebook_root, AgentStatus, JobGroupState, Registry, Runner};
 use crate::commands::{self, CommandEntry, CommandKind, PickerKind};
 use crate::config::{discover_models_info, presets, Config, ModelInfo, Preset, PriceKind};
+use crate::notebook::Notebook;
+use crate::provider::ChatMessage;
 use crate::theme::{self, Palette};
 use crate::ui_graph::{self, EdgeKind, GraphRole, LaidOutNode, SubtreeEntry};
 use anyhow::Result;
@@ -3263,7 +3265,7 @@ impl App {
                 continue;
             }
             f.render_widget(
-                Paragraph::new(Span::styled(*title, theme::subtle())),
+                Paragraph::new(Span::styled(title, theme::subtle())),
                 Rect {
                     x: area.x,
                     y,
@@ -3502,12 +3504,11 @@ impl App {
         let cells = 8usize;
         let filled = (pct * cells / 100).min(cells);
         let right_len = 12 + cells + 8;
-        let pad = area
-            .width
-            .saturating_sub(theme::char_len(&left) + right_len);
+        let pad = (area.width as usize).saturating_sub(theme::char_len(&left) + right_len);
+        let pad = pad.min(area.width as usize);
         let spans = vec![
             Span::styled(left, theme::muted()),
-            Span::raw(" ".repeat(pad as usize)),
+            Span::raw(" ".repeat(pad)),
             Span::styled(format!("ctx {pct}% "), theme::subtle()),
             Span::styled("━".repeat(filled), theme::accent_text()),
             Span::styled("─".repeat(cells.saturating_sub(filled)), theme::subtle()),
@@ -4801,7 +4802,9 @@ fn node_title(e: &SubtreeEntry) -> String {
 }
 
 fn in_canvas(x: i16, y: i16, area: Rect, bottom: u16) -> bool {
-    x >= area.x && x < area.x + area.width && y >= area.y && y < bottom
+    let (ax, ay) = (i32::from(area.x), i32::from(area.y));
+    let (ar, ab) = (ax + i32::from(area.width), i32::from(bottom));
+    i32::from(x) >= ax && i32::from(x) < ar && i32::from(y) >= ay && i32::from(y) < ab
 }
 
 fn fits(x: i16, y: i16, w: i32, h: i32, area: Rect, bottom: u16) -> bool {
