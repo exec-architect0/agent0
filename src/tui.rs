@@ -3747,7 +3747,7 @@ impl App {
         let pad = (area.width as usize).saturating_sub(theme::char_len(&left) + right_len);
         let pad = pad.min(area.width as usize);
         let mut spans = vec![
-            Span::styled(left, theme::muted()),
+            Span::styled(&left, theme::muted()),
             Span::raw(" ".repeat(pad)),
             Span::styled(ctx_label, theme::subtle()),
             Span::styled("━".repeat(filled), theme::accent_text()),
@@ -5023,7 +5023,7 @@ Press any key / click to close.";
         } else {
             (state.query.clone(), theme::body())
         };
-        let q_w = inner.width.saturating_sub(count.chars().count() + 2) as usize;
+        let q_w = (inner.width as usize).saturating_sub(count.chars().count() + 2);
         let q = ascii_truncate(&query, q_w);
         let pad =
             (inner.width as usize).saturating_sub(2 + q.chars().count() + count.chars().count());
