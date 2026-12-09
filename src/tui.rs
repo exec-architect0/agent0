@@ -449,31 +449,34 @@ enum FooterAction {
     ApplyPicker,
 }
 
-/// Rendered message transcript cache. Rebuild only when content changes:
-/// the key deliberately excludes animation state (spinner phase, live
-/// elapsed seconds), which is patched into the cloned lines per frame by
-/// [`MsgCache::patch_live`] instead of rebuilding the whole transcript.
+/// Content-only transcript cache key. Deliberately excludes animation
+/// state (spinner phase, live elapsed seconds), which is patched into the
+/// cloned lines per frame by [`MsgCache::patch_live`] instead of
+/// rebuilding the whole transcript. A named struct (not a 13-tuple:
+/// tuples only impl PartialEq up to 12 elements).
+#[derive(PartialEq)]
+struct MsgCacheKey {
+    chat_id: String,
+    msg_count: usize,
+    last_lens: usize,
+    streaming_len: usize,
+    width: usize,
+    msg_version: u64,
+    delegate_running: bool,
+    board_running: bool,
+    pending_key: String,
+    live_tool_key: String,
+    live_reasoning_len: usize,
+    live_expanded: bool,
+    expanded_hash: u64,
+}
+
+/// Rendered message transcript cache. Rebuild only when content changes.
 struct MsgCache {
-    /// Content-only key: (chat id, msg count, last-msg lens, streaming
-    /// len, width, msg_version, delegate_running, board_running,
-    /// pending key, live-tool key, live-reasoning len, live_expanded,
-    /// expanded-set hash). Pending/live-tool identities change rarely
-    /// (tool start/end), so they belong here; per-tick animation does not.
-    key: (
-        String,
-        usize,
-        usize,
-        usize,
-        usize,
-        u64,
-        bool,
-        bool,
-        String,
-        String,
-        usize,
-        bool,
-        u64,
-    ),
+    /// Content-only key (see [`MsgCacheKey`]). Pending/live-tool
+    /// identities change rarely (tool start/end), so they belong here;
+    /// per-tick animation does not.
+    key: MsgCacheKey,
     lines: Vec<Line<'static>>,
     /// (line index of action strip, index into `ChatSession::messages`).
     assistant_actions: Vec<(usize, usize)>,
@@ -5094,24 +5097,25 @@ impl App {
                 .as_ref()
                 .map(|(n, s)| format!("{n}:{s}"))
                 .unwrap_or_default();
-            (
-                chat.id.clone(),
-                chat.messages.len(),
-                chat.messages
+            MsgCacheKey {
+                chat_id: chat.id.clone(),
+                msg_count: chat.messages.len(),
+                last_lens: chat
+                    .messages
                     .last()
                     .map(|m| theme::char_len(&m.text) + theme::char_len(&m.tool_out))
                     .unwrap_or(0),
-                theme::char_len(&chat.streaming),
+                streaming_len: theme::char_len(&chat.streaming),
                 width,
-                self.msg_version,
+                msg_version: self.msg_version,
                 delegate_running,
                 board_running,
                 pending_key,
                 live_tool_key,
-                theme::char_len(&chat.live_reasoning),
-                chat.live_expanded,
-                expanded_hash(&chat.messages),
-            )
+                live_reasoning_len: theme::char_len(&chat.live_reasoning),
+                live_expanded: chat.live_expanded,
+                expanded_hash: expanded_hash(&chat.messages),
+            }
         };
         let stale = self
             .msg_cache
@@ -9862,21 +9866,21 @@ mod tests {
         // Cache built at tick 0; patching at a later tick must advance
         // spin glyphs + Thinking seconds and leave stable lines alone.
         let mut cache = MsgCache {
-            key: (
-                String::new(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                false,
-                false,
-                String::new(),
-                String::new(),
-                0,
-                false,
-                0,
-            ),
+            key: MsgCacheKey {
+                chat_id: String::new(),
+                msg_count: 0,
+                last_lens: 0,
+                streaming_len: 0,
+                width: 0,
+                msg_version: 0,
+                delegate_running: false,
+                board_running: false,
+                pending_key: String::new(),
+                live_tool_key: String::new(),
+                live_reasoning_len: 0,
+                live_expanded: false,
+                expanded_hash: 0,
+            },
             lines: vec![],
             assistant_actions: vec![],
             ranges: vec![],
