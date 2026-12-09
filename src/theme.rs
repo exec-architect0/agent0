@@ -81,6 +81,16 @@ impl Palette {
         Color::Rgb(0xC9, 0x6F, 0x68)
     }
 
+    /// Error wash `#3A2422` (behind error messages).
+    pub const fn error_soft() -> Color {
+        Color::Rgb(0x3A, 0x24, 0x22)
+    }
+
+    /// Error foreground `#E08A82` (legible on `error_soft`).
+    pub const fn error_fg() -> Color {
+        Color::Rgb(0xE0, 0x8A, 0x82)
+    }
+
     /// Info blue `#7FA8C9`.
     pub const fn info() -> Color {
         Color::Rgb(0x7F, 0xA8, 0xC9)
@@ -105,6 +115,32 @@ pub fn subtle() -> Style {
 /// Accent-colored text (links, numbers, highlights).
 pub fn accent_text() -> Style {
     Style::default().fg(Palette::accent())
+}
+
+/// Per-cell style for a horizontal `accent_soft -> bg` selection gradient:
+/// column `x` of a `width`-cell row lerps from the accent wash at the left
+/// edge to the base background at the right edge. Text stays primary fg.
+pub fn gradient_span(x: usize, width: usize) -> Style {
+    fn rgb_of(c: Color) -> (i32, i32, i32) {
+        match c {
+            Color::Rgb(r, g, b) => (i32::from(r), i32::from(g), i32::from(b)),
+            _ => (0, 0, 0),
+        }
+    }
+    let (r0, g0, b0) = rgb_of(Palette::accent_soft());
+    let (r1, g1, b1) = rgb_of(Palette::bg());
+    let t = if width <= 1 {
+        0.0
+    } else {
+        (x.min(width - 1) as f64) / (width - 1) as f64
+    };
+    let lerp = |a: i32, b: i32| -> u8 {
+        let v = (a as f64 + (b - a) as f64 * t).round();
+        v.clamp(0.0, 255.0) as u8
+    };
+    Style::default()
+        .fg(Palette::fg())
+        .bg(Color::Rgb(lerp(r0, r1), lerp(g0, g1), lerp(b0, b1)))
 }
 
 /// Highlighted list/table row.
@@ -370,7 +406,27 @@ mod tests {
         assert_rgb(Palette::success(), 0x7F, 0xB0, 0x8A);
         assert_rgb(Palette::warn(), 0xC9, 0xA9, 0x6A);
         assert_rgb(Palette::error(), 0xC9, 0x6F, 0x68);
+        assert_rgb(Palette::error_soft(), 0x3A, 0x24, 0x22);
+        assert_rgb(Palette::error_fg(), 0xE0, 0x8A, 0x82);
         assert_rgb(Palette::info(), 0x7F, 0xA8, 0xC9);
+    }
+
+    #[test]
+    fn gradient_span_lerps_across_row() {
+        let left = gradient_span(0, 11);
+        let mid = gradient_span(5, 11);
+        let right = gradient_span(10, 11);
+        assert_eq!(left.bg, Some(Palette::accent_soft()));
+        assert_eq!(right.bg, Some(Palette::bg()));
+        // Midpoint sits strictly between the two endpoint colours.
+        match mid.bg {
+            Some(Color::Rgb(mr, _, _)) => {
+                assert!(mr > 0x14 && mr < 0x33, "mid red {mr:#x} not between ends");
+            }
+            other => panic!("expected Rgb bg, got {other:?}"),
+        }
+        assert_eq!(gradient_span(3, 1).bg, Some(Palette::accent_soft()));
+        assert_eq!(gradient_span(99, 11).bg, Some(Palette::bg()));
     }
 
     #[test]

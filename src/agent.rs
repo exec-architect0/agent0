@@ -865,6 +865,59 @@ impl MessageBoard {
     }
 }
 
+/// Queue a `[user] {action} {display} ({target_id})` board notification for a
+/// user action on `target_id`.
+///
+/// Recipients are the target's parent (if any) plus the target's group
+/// monitor (if the target is in a group and is not the monitor itself). The
+/// parent recipient is addressed from the target (parent<->child is
+/// board-legal); the monitor recipient is addressed from the parent/
+/// delegator, or from the target when there is no parent. Self-messages are
+/// skipped. Board errors are ignored; returns the number queued.
+///
+/// Caller MUST hold the registry lock first, then the board lock.
+pub fn notify_user_action(
+    reg: &Registry,
+    board: &mut MessageBoard,
+    target_id: &str,
+    action: &str,
+    display: &str,
+) -> usize {
+    let Some(target) = reg.agents.get(target_id) else {
+        return 0;
+    };
+    let parent = target.parent.clone();
+    let delegator_sender = parent.clone().unwrap_or_else(|| target_id.to_string());
+    let monitor = reg.monitor_of(target_id).filter(|m| m != target_id);
+    let body = format!("[user] {action} {display} ({target_id})");
+
+    let mut recipients: Vec<String> = Vec::new();
+    if let Some(p) = &parent {
+        recipients.push(p.clone());
+    }
+    if let Some(m) = monitor {
+        if !recipients.contains(&m) {
+            recipients.push(m);
+        }
+    }
+
+    let mut queued = 0usize;
+    for recipient in &recipients {
+        let sender = if parent.as_deref() == Some(recipient.as_str()) {
+            target_id.to_string()
+        } else {
+            delegator_sender.clone()
+        };
+        if sender == *recipient {
+            continue;
+        }
+        if board.send(&sender, recipient, &body, reg).is_ok() {
+            queued += 1;
+        }
+    }
+    queued
+}
+
 // ---------------- Agent runner ----------------
 
 pub struct Runner {
@@ -1974,5 +2027,71 @@ mod tests {
         reg.stop_agent(&peers[0]).unwrap();
         let note2 = reg.wake_agent(&peers[0]).unwrap();
         assert!(note2.contains("AFTER YOUR PARENT RUN COMPLETED"));
+    }
+    #[test]
+    fn notify_user_action_recipients_parent_and_monitor() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (_g, monitor, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let monitor = monitor.unwrap();
+        let mut board = MessageBoard::default();
+
+        // Peer target: parent + group monitor are notified.
+        let n = notify_user_action(&reg, &mut board, &peers[0], "pause", "A1");
+        assert_eq!(n, 2);
+        let mut tos: Vec<&str> = board.messages.iter().map(|m| m.to.as_str()).collect();
+        tos.sort();
+        let mut expected = vec![main.as_str(), monitor.as_str()];
+        expected.sort();
+        assert_eq!(tos, expected);
+        let expected_body = format!("[user] pause A1 ({})", peers[0]);
+        assert!(board.messages.iter().all(|m| m.body == expected_body));
+
+        // Monitor as target: parent only (monitor does not notify itself).
+        board.messages.clear();
+        let n2 = notify_user_action(&reg, &mut board, &monitor, "stop", "A0");
+        assert_eq!(n2, 1);
+        assert_eq!(board.messages.len(), 1);
+        assert_eq!(board.messages[0].to, main);
+        assert_eq!(board.messages[0].from, monitor);
+        assert_eq!(
+            board.messages[0].body,
+            format!("[user] stop A0 ({monitor})")
+        );
+
+        // Unknown target and groupless root queue nothing.
+        assert_eq!(
+            notify_user_action(&reg, &mut board, "nope", "pause", "A?"),
+            0
+        );
+        assert_eq!(
+            notify_user_action(&reg, &mut board, &main, "pause", "A0"),
+            0
+        );
+    }
+    #[test]
+    fn notify_user_action_plain_child_notifies_parent() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let mut plain = reg.agents.get(&main).unwrap().clone();
+        plain.id = "plain-1".to_string();
+        plain.level = 1;
+        plain.parent = Some(main.clone());
+        plain.job_group = None;
+        plain.is_monitor = false;
+        reg.agents.insert(plain.id.clone(), plain);
+
+        let mut board = MessageBoard::default();
+        let n = notify_user_action(&reg, &mut board, "plain-1", "pause", "A1");
+        assert_eq!(n, 1);
+        assert_eq!(board.messages[0].to, main);
+        assert_eq!(board.messages[0].from, "plain-1");
+        assert_eq!(board.messages[0].body, "[user] pause A1 (plain-1)");
     }
 }

@@ -7,6 +7,10 @@
 //! into fixed-width node rectangles, wrapped job-group boundaries, y bands,
 //! and edges. All ordering is explicit so two calls with equal logical input
 //! produce byte-identical output regardless of `HashMap` insertion order.
+//!
+//! Display naming (`group_num`/`display_label`/`display_full`) and the
+//! recursive container layout (`layout_graph2`) are additive alongside the
+//! original `layout_graph`; the TUI integrator may migrate to either.
 
 use crate::agent::{AgentStatus, JobGroupState, Registry};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -165,6 +169,152 @@ pub fn chat_subtree(reg: &Registry, root_agent_id: &str) -> Vec<SubtreeEntry> {
             .then(a.id.cmp(&b.id))
     });
     out
+}
+
+// ---------------- Display naming ----------------
+
+/// Trailing decimal number of a job-group id: `"group-12"` -> 12, an id with
+/// no trailing digits -> 0. Saturates instead of overflowing on absurd ids.
+pub fn group_num(gid: &str) -> u32 {
+    let mut num: u32 = 0;
+    for b in gid.bytes().rev() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        num = num.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+    }
+    num
+}
+
+/// `(level, groupnum, idx)` for an agent, or `None` for an unknown id.
+fn naming_of(reg: &Registry, agent_id: &str) -> Option<(u32, u32, u32)> {
+    let agent = reg.agents.get(agent_id)?;
+    let level = agent.level;
+    // Level-0 root (parentless, groupless): always A0/L0G0A0 for level 0.
+    if agent.parent.is_none() && agent.job_group.is_none() {
+        return Some((level, 0, 0));
+    }
+    if let Some(gid) = &agent.job_group {
+        let groupnum = group_num(gid);
+        let mut siblings: Vec<&crate::agent::AgentState> = reg
+            .agents
+            .values()
+            .filter(|a| a.job_group.as_deref() == Some(gid.as_str()))
+            .collect();
+        siblings.sort_by(|a, b| {
+            a.created_unix
+                .cmp(&b.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(group) = reg.groups.get(gid) {
+            let lead = group
+                .monitor
+                .clone()
+                .or_else(|| group.peers.first().cloned());
+            if lead.as_deref() == Some(agent_id) {
+                return Some((level, groupnum, 0));
+            }
+            // Contiguous numbering: lead is A0, remaining peers are A1, A2, ...
+            let mut idx: u32 = 1;
+            for peer in &group.peers {
+                if lead.as_deref() == Some(peer.as_str()) {
+                    continue;
+                }
+                if peer == agent_id {
+                    return Some((level, groupnum, idx));
+                }
+                idx = idx.saturating_add(1);
+            }
+            if agent.is_monitor && group.monitor.is_none() {
+                return Some((level, groupnum, 0));
+            }
+            // Carries the gid but is not listed in the group: number after the
+            // listed non-lead peers, ordered among unlisted siblings.
+            let listed_nonlead = u32::try_from(
+                group
+                    .peers
+                    .iter()
+                    .filter(|p| lead.as_deref() != Some(p.as_str()))
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+            let mut unlisted_all: Vec<&crate::agent::AgentState> = siblings
+                .iter()
+                .copied()
+                .filter(|a| {
+                    !group.peers.contains(&a.id) && group.monitor.as_deref() != Some(a.id.as_str())
+                })
+                .collect();
+            unlisted_all.sort_by(|a, b| {
+                a.created_unix
+                    .cmp(&b.created_unix)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let self_pos = unlisted_all
+                .iter()
+                .position(|a| a.id == agent_id)
+                .map(|p| u32::try_from(p).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            return Some((
+                level,
+                groupnum,
+                listed_nonlead.saturating_add(1).saturating_add(self_pos),
+            ));
+        }
+        // Group record missing: lead is the (first) monitor-flagged sibling,
+        // else the first sibling in creation order.
+        let lead_id = siblings
+            .iter()
+            .find(|a| a.is_monitor)
+            .or_else(|| siblings.first())
+            .map(|a| a.id.clone());
+        if lead_id.as_deref() == Some(agent_id) {
+            return Some((level, groupnum, 0));
+        }
+        let pos = siblings
+            .iter()
+            .filter(|a| lead_id.as_deref() != Some(a.id.as_str()))
+            .position(|a| a.id == agent_id)
+            .map(|p| u32::try_from(p).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        return Some((level, groupnum, pos.saturating_add(1)));
+    }
+    if let Some(parent) = &agent.parent {
+        let mut plain: Vec<&crate::agent::AgentState> = reg
+            .agents
+            .values()
+            .filter(|a| a.parent.as_deref() == Some(parent.as_str()) && a.job_group.is_none())
+            .collect();
+        plain.sort_by(|a, b| {
+            a.created_unix
+                .cmp(&b.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let pos = plain
+            .iter()
+            .position(|a| a.id == agent_id)
+            .map(|p| u32::try_from(p).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        return Some((level, 0, pos.saturating_add(1)));
+    }
+    Some((level, 0, 0))
+}
+
+/// Short display label: `"A0"`, `"A1"`, ... (`"A?"` for an unknown id).
+pub fn display_label(reg: &Registry, agent_id: &str) -> String {
+    match naming_of(reg, agent_id) {
+        Some((_, _, idx)) => format!("A{idx}"),
+        None => "A?".to_string(),
+    }
+}
+
+/// Full display label: `"L{lvl}G{groupnum}A{idx}"` (main root is `"L0G0A0"`;
+/// an unknown id is `"L?G?A?"`).
+pub fn display_full(reg: &Registry, agent_id: &str) -> String {
+    match naming_of(reg, agent_id) {
+        Some((lvl, gnum, idx)) => format!("L{lvl}G{gnum}A{idx}"),
+        None => "L?G?A?".to_string(),
+    }
 }
 
 // ---------------- Layout ----------------
@@ -610,6 +760,701 @@ pub fn layout_graph(entries: &[SubtreeEntry]) -> GraphLayout {
     result
 }
 
+// ---------------- Recursive container layout (layout_graph2) ----------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LaidKind {
+    Agent {
+        label: String,
+        role: GraphRole,
+        status: Option<AgentStatus>,
+    },
+    Group {
+        num: u32,
+        state: JobGroupState,
+        workers: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct LaidBox {
+    pub id: String,
+    pub kind: LaidKind,
+    pub rect: Rect2,
+    pub depth: u32,
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LevelBand {
+    pub level: u32,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphLayout2 {
+    pub boxes: Vec<LaidBox>,
+    pub edges: Vec<(String, String)>,
+    pub bands: Vec<LevelBand>,
+    pub extent: (i32, i32),
+}
+
+const SLOT_GAP_X: i32 = 2;
+const ROW_GAP_Y: i32 = 1;
+const CHILD_GAP_Y: i32 = 1;
+const ROOT_BLOCK_GAP_Y: i32 = 2;
+const GROUP_ROW_MAX_W: i32 = 64;
+
+/// group id of a boundary entry (`job_group`, else the `group:` id suffix).
+fn gid_ref(e: &SubtreeEntry) -> &str {
+    e.job_group
+        .as_deref()
+        .or_else(|| e.id.strip_prefix("group:"))
+        .unwrap_or(e.id.as_str())
+}
+
+/// Creation-order proxy from entries alone: trailing numeric id suffix.
+/// Registry ids are allocated from a monotonic counter, so this tracks
+/// `created_unix` order; ids without digits fall back to lexicographic order.
+fn trailing_key(id: &str) -> u64 {
+    let mut num: u64 = 0;
+    let mut seen = false;
+    for b in id.bytes().rev() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        seen = true;
+        num = num.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+    }
+    if seen {
+        num
+    } else {
+        u64::MAX
+    }
+}
+
+fn creation_key(e: &SubtreeEntry) -> (u64, &str) {
+    (trailing_key(&e.id), e.id.as_str())
+}
+
+fn peer_idx(e: &SubtreeEntry) -> usize {
+    match e.role {
+        GraphRole::Peer(n) => n,
+        GraphRole::Lead => 0,
+        _ => usize::MAX,
+    }
+}
+
+fn lead_rank(e: &SubtreeEntry) -> u8 {
+    if e.role == GraphRole::Lead {
+        0
+    } else if e.is_monitor {
+        1
+    } else if e.role == GraphRole::Peer(1) {
+        2
+    } else if matches!(e.role, GraphRole::Peer(_)) {
+        3
+    } else {
+        4
+    }
+}
+
+fn lead_id_of(members: &[&SubtreeEntry]) -> Option<String> {
+    members
+        .iter()
+        .min_by(|a, b| {
+            lead_rank(a)
+                .cmp(&lead_rank(b))
+                .then_with(|| creation_key(a).cmp(&creation_key(b)))
+        })
+        .map(|e| e.id.clone())
+}
+
+fn agent_box_w(label: &str) -> i32 {
+    let n = i32::try_from(label.chars().count()).unwrap_or(i32::MAX);
+    (2 + 1 + n + 1).max(7)
+}
+
+/// Labels derivable from entries alone (no registry): root/lead `A0`, group
+/// peers by role index (adjusted when the lead is `peers[0]`), plain children
+/// `A{1+pos}` among plain siblings in creation-proxy order.
+fn compute_labels(agents: &[&SubtreeEntry]) -> HashMap<String, String> {
+    let mut by_gid: HashMap<&str, Vec<&SubtreeEntry>> = HashMap::new();
+    let mut plain_by_parent: HashMap<&str, Vec<&SubtreeEntry>> = HashMap::new();
+    for e in agents {
+        if let Some(gid) = e.job_group.as_deref() {
+            by_gid.entry(gid).or_default().push(e);
+        }
+        if e.job_group.is_none() {
+            if let Some(parent) = e.parent.as_deref() {
+                plain_by_parent.entry(parent).or_default().push(e);
+            }
+        }
+    }
+    for sibs in plain_by_parent.values_mut() {
+        sibs.sort_by(|a, b| creation_key(a).cmp(&creation_key(b)));
+    }
+
+    let mut labels: HashMap<String, String> = HashMap::new();
+    for e in agents {
+        let label = if e.role == GraphRole::Root {
+            "A0".to_string()
+        } else if let Some(gid) = e.job_group.as_deref() {
+            let members: &[&SubtreeEntry] = by_gid.get(gid).map(|v| v.as_slice()).unwrap_or(&[]);
+            let lead = lead_id_of(members);
+            if lead.as_deref() == Some(e.id.as_str()) {
+                "A0".to_string()
+            } else {
+                match e.role {
+                    GraphRole::Peer(n) => {
+                        let lead_is_monitor = members
+                            .iter()
+                            .find(|m| lead.as_deref() == Some(m.id.as_str()))
+                            .map(|m| m.role == GraphRole::Lead || m.is_monitor)
+                            .unwrap_or(false);
+                        if lead_is_monitor {
+                            format!("A{n}")
+                        } else {
+                            format!("A{}", n.saturating_sub(1))
+                        }
+                    }
+                    _ => {
+                        let mut rest: Vec<&SubtreeEntry> = members
+                            .iter()
+                            .copied()
+                            .filter(|m| lead.as_deref() != Some(m.id.as_str()))
+                            .collect();
+                        rest.sort_by(|a, b| {
+                            peer_idx(a)
+                                .cmp(&peer_idx(b))
+                                .then_with(|| creation_key(a).cmp(&creation_key(b)))
+                        });
+                        let pos = rest.iter().position(|m| m.id == e.id).unwrap_or(0);
+                        format!("A{}", pos.saturating_add(1))
+                    }
+                }
+            }
+        } else if e.role == GraphRole::Lead {
+            "A0".to_string()
+        } else if let GraphRole::Peer(n) = e.role {
+            format!("A{n}")
+        } else if let Some(parent) = e.parent.as_deref() {
+            let pos = plain_by_parent
+                .get(parent)
+                .and_then(|sibs| sibs.iter().position(|s| s.id == e.id))
+                .unwrap_or(0);
+            format!("A{}", pos.saturating_add(1))
+        } else {
+            "A0".to_string()
+        };
+        labels.insert(e.id.clone(), label);
+    }
+    labels
+}
+
+struct Frag {
+    /// Subtree allocation size (agent boxes are leaf-sized at its top-left;
+    /// group boxes span the whole allocation).
+    w: i32,
+    h: i32,
+    bw: i32,
+    bh: i32,
+    id: String,
+    kind: LaidKind,
+    children: Vec<(Box<Frag>, i32, i32)>,
+}
+
+struct LayoutBuilder<'a> {
+    agents: HashMap<&'a str, &'a SubtreeEntry>,
+    boundaries: Vec<&'a SubtreeEntry>,
+    boundary_by_id: HashMap<&'a str, &'a SubtreeEntry>,
+    boundary_gids: HashSet<&'a str>,
+    labels: HashMap<String, String>,
+    built_agents: HashSet<String>,
+    built_groups: HashSet<String>,
+    root_id: Option<String>,
+}
+
+impl<'a> LayoutBuilder<'a> {
+    fn new(entries: &'a [SubtreeEntry]) -> Self {
+        let mut agents: HashMap<&str, &SubtreeEntry> = HashMap::new();
+        let mut boundaries: Vec<&SubtreeEntry> = Vec::new();
+        let mut boundary_by_id: HashMap<&str, &SubtreeEntry> = HashMap::new();
+        for e in entries {
+            if e.role == GraphRole::Boundary {
+                boundaries.push(e);
+                boundary_by_id.entry(e.id.as_str()).or_insert(e);
+            } else {
+                agents.entry(e.id.as_str()).or_insert(e);
+            }
+        }
+        boundaries.sort_by(|a, b| a.id.cmp(&b.id));
+        let boundary_gids: HashSet<&str> = boundaries.iter().map(|b| gid_ref(b)).collect();
+        let agent_refs: Vec<&SubtreeEntry> = agents.values().copied().collect();
+        let labels = compute_labels(&agent_refs);
+        // Root: explicit Root role, else a depth-0 parentless agent.
+        let mut roots: Vec<&SubtreeEntry> = agent_refs
+            .iter()
+            .copied()
+            .filter(|e| e.role == GraphRole::Root)
+            .collect();
+        if roots.is_empty() {
+            roots = agent_refs
+                .iter()
+                .copied()
+                .filter(|e| e.depth == 0 && e.parent.is_none())
+                .collect();
+        }
+        roots.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| creation_key(a).cmp(&creation_key(b)))
+        });
+        let root_id = roots.first().map(|e| e.id.clone());
+        Self {
+            agents,
+            boundaries,
+            boundary_by_id,
+            boundary_gids,
+            labels,
+            built_agents: HashSet::new(),
+            built_groups: HashSet::new(),
+            root_id,
+        }
+    }
+
+    /// Ordered member agent ids of a boundary: lead first, then peers by
+    /// role index / creation proxy.
+    fn members_of(&self, boundary: &SubtreeEntry) -> Vec<String> {
+        let gid = gid_ref(boundary);
+        let mut ms: Vec<&SubtreeEntry> = self
+            .agents
+            .values()
+            .copied()
+            .filter(|e| e.job_group.as_deref() == Some(gid))
+            .collect();
+        if ms.is_empty() {
+            ms = self
+                .agents
+                .values()
+                .copied()
+                .filter(|e| {
+                    matches!(e.role, GraphRole::Lead | GraphRole::Peer(_))
+                        && e.parent.as_deref() == boundary.parent.as_deref()
+                })
+                .collect();
+        }
+        let lead = lead_id_of(&ms);
+        ms.sort_by(|a, b| {
+            let a_lead = lead.as_deref() == Some(a.id.as_str());
+            let b_lead = lead.as_deref() == Some(b.id.as_str());
+            match (a_lead, b_lead) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => peer_idx(a)
+                    .cmp(&peer_idx(b))
+                    .then_with(|| creation_key(a).cmp(&creation_key(b))),
+            }
+        });
+        ms.iter().map(|e| e.id.clone()).collect()
+    }
+
+    fn is_owned(&self, e: &SubtreeEntry) -> bool {
+        e.job_group
+            .as_deref()
+            .map(|gid| self.boundary_gids.contains(gid))
+            .unwrap_or(false)
+    }
+
+    /// Non-group-owned children of `parent`, in creation-proxy order.
+    fn plain_children(&self, parent: &str) -> Vec<String> {
+        let mut xs: Vec<&SubtreeEntry> = self
+            .agents
+            .values()
+            .copied()
+            .filter(|e| e.parent.as_deref() == Some(parent) && !self.is_owned(e))
+            .collect();
+        xs.sort_by(|a, b| creation_key(a).cmp(&creation_key(b)));
+        xs.iter().map(|e| e.id.clone()).collect()
+    }
+
+    /// Boundary ids delegated by `parent`, ordered by group number then id.
+    fn groups_of(&self, parent: &str) -> Vec<String> {
+        let mut xs: Vec<&SubtreeEntry> = self
+            .boundaries
+            .iter()
+            .copied()
+            .filter(|b| b.parent.as_deref() == Some(parent))
+            .collect();
+        xs.sort_by(|a, b| {
+            group_num(gid_ref(a))
+                .cmp(&group_num(gid_ref(b)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        xs.iter().map(|e| e.id.clone()).collect()
+    }
+
+    fn build_agent(&mut self, id: &str) -> Option<Frag> {
+        let entry = *self.agents.get(id)?;
+        if !self.built_agents.insert(entry.id.clone()) {
+            return None;
+        }
+        let label = self
+            .labels
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_else(|| "A0".to_string());
+        let own_w = agent_box_w(&label);
+        let is_root = self.root_id.as_deref() == Some(entry.id.as_str());
+
+        let group_ids = self.groups_of(&entry.id);
+        let mut group_frags: Vec<Frag> = Vec::new();
+        for bid in &group_ids {
+            if let Some(f) = self.build_group(bid) {
+                group_frags.push(f);
+            }
+        }
+        let plain_ids = self.plain_children(&entry.id);
+        let mut plain_frags: Vec<Frag> = Vec::new();
+        for cid in &plain_ids {
+            if let Some(f) = self.build_agent(cid) {
+                plain_frags.push(f);
+            }
+        }
+
+        let kind = LaidKind::Agent {
+            label,
+            role: entry.role,
+            status: entry.status,
+        };
+        let mut children: Vec<(Box<Frag>, i32, i32)> = Vec::new();
+        let mut w = own_w;
+        let mut y = NODE_H;
+        if is_root {
+            // Plain children in one row below the root box, then delegated
+            // group containers stacked vertically (2-row gaps).
+            if !plain_frags.is_empty() {
+                y += ROOT_BLOCK_GAP_Y;
+                let row_h = plain_frags.iter().map(|f| f.h).max().unwrap_or(0);
+                let gaps = i32::try_from(plain_frags.len().saturating_sub(1)).unwrap_or(i32::MAX);
+                let row_w: i32 = plain_frags.iter().map(|f| f.w).sum::<i32>() + SLOT_GAP_X * gaps;
+                w = w.max(row_w);
+                let mut x = 0;
+                for f in plain_frags {
+                    let fw = f.w;
+                    children.push((Box::new(f), x, y));
+                    x += fw + SLOT_GAP_X;
+                }
+                y += row_h;
+            }
+            for f in group_frags {
+                y += ROOT_BLOCK_GAP_Y;
+                w = w.max(f.w);
+                let fh = f.h;
+                children.push((Box::new(f), 0, y));
+                y += fh;
+            }
+        } else {
+            // Agent box on its own row; child containers/boxes stacked below.
+            let mut blocks = group_frags;
+            blocks.extend(plain_frags);
+            for f in blocks {
+                y += CHILD_GAP_Y;
+                w = w.max(f.w);
+                let fh = f.h;
+                children.push((Box::new(f), 0, y));
+                y += fh;
+            }
+        }
+        Some(Frag {
+            w,
+            h: y,
+            bw: own_w,
+            bh: NODE_H,
+            id: entry.id.clone(),
+            kind,
+            children,
+        })
+    }
+
+    fn build_group(&mut self, boundary_id: &str) -> Option<Frag> {
+        let entry = *self.boundary_by_id.get(boundary_id)?;
+        if !self.built_groups.insert(entry.id.clone()) {
+            return None;
+        }
+        let member_ids = self.members_of(entry);
+        let peer_count = member_ids
+            .iter()
+            .filter(|mid| {
+                self.agents
+                    .get(mid.as_str())
+                    .map(|e| matches!(e.role, GraphRole::Peer(_)))
+                    .unwrap_or(false)
+            })
+            .count();
+        let workers = if peer_count > 0 {
+            peer_count
+        } else {
+            member_ids.len().saturating_sub(1)
+        };
+
+        let mut member_frags: Vec<Frag> = Vec::new();
+        for mid in &member_ids {
+            if let Some(f) = self.build_agent(mid) {
+                member_frags.push(f);
+            }
+        }
+        let (orch, peers) = if member_frags.is_empty() {
+            (None, Vec::new())
+        } else {
+            let mut it = member_frags.into_iter();
+            let first = it.next();
+            (first, it.collect::<Vec<Frag>>())
+        };
+
+        // Peers in flow rows: wrap when the row would exceed 64 cells.
+        let mut rows: Vec<Vec<Frag>> = Vec::new();
+        let mut cur: Vec<Frag> = Vec::new();
+        let mut cur_w: i32 = 0;
+        for pf in peers {
+            let need = if cur.is_empty() {
+                pf.w
+            } else {
+                cur_w + SLOT_GAP_X + pf.w
+            };
+            if !cur.is_empty() && need > GROUP_ROW_MAX_W {
+                rows.push(std::mem::take(&mut cur));
+                cur_w = pf.w;
+                cur.push(pf);
+            } else {
+                cur_w = need;
+                cur.push(pf);
+            }
+        }
+        if !cur.is_empty() {
+            rows.push(cur);
+        }
+        let row_dims: Vec<(i32, i32)> = rows
+            .iter()
+            .map(|r| {
+                let gaps = i32::try_from(r.len().saturating_sub(1)).unwrap_or(i32::MAX);
+                let rw: i32 = r.iter().map(|f| f.w).sum::<i32>() + SLOT_GAP_X * gaps;
+                let rh = r.iter().map(|f| f.h).max().unwrap_or(0);
+                (rw, rh)
+            })
+            .collect();
+
+        let orch_w = orch.as_ref().map(|f| f.w).unwrap_or(0);
+        let orch_h = orch.as_ref().map(|f| f.h).unwrap_or(0);
+        let content_w = std::iter::once(orch_w)
+            .chain(row_dims.iter().map(|d| d.0))
+            .max()
+            .unwrap_or(0);
+        let mut content_h = orch_h;
+        if orch.is_some() && !rows.is_empty() {
+            content_h += ROW_GAP_Y;
+        }
+        for (i, dim) in row_dims.iter().enumerate() {
+            if i > 0 {
+                content_h += ROW_GAP_Y;
+            }
+            content_h += dim.1;
+        }
+
+        let mut children: Vec<(Box<Frag>, i32, i32)> = Vec::new();
+        let mut y: i32 = 2; // top border + title row
+        if let Some(o) = orch {
+            let oh = o.h;
+            children.push((Box::new(o), 2, y));
+            y += oh;
+            if !rows.is_empty() {
+                y += ROW_GAP_Y;
+            }
+        }
+        for (row, dim) in rows.into_iter().zip(row_dims.iter()) {
+            let mut x: i32 = 2;
+            for f in row {
+                let fw = f.w;
+                children.push((Box::new(f), x, y));
+                x += fw + SLOT_GAP_X;
+            }
+            y += dim.1 + ROW_GAP_Y;
+        }
+
+        Some(Frag {
+            w: content_w + 4,
+            h: content_h + 4,
+            bw: content_w + 4,
+            bh: content_h + 4,
+            id: entry.id.clone(),
+            kind: LaidKind::Group {
+                num: group_num(gid_ref(entry)),
+                state: entry.group_state.unwrap_or(JobGroupState::Running),
+                workers,
+            },
+            children,
+        })
+    }
+}
+
+fn place_frag(
+    frag: &Frag,
+    x: i32,
+    y: i32,
+    depth: u32,
+    parent: Option<String>,
+    out: &mut Vec<LaidBox>,
+) {
+    out.push(LaidBox {
+        id: frag.id.clone(),
+        kind: frag.kind.clone(),
+        rect: Rect2 {
+            x,
+            y,
+            w: frag.bw,
+            h: frag.bh,
+        },
+        depth,
+        parent,
+    });
+    // Group members share the group's depth; agent children are one deeper.
+    let child_depth = match frag.kind {
+        LaidKind::Group { .. } => depth,
+        LaidKind::Agent { .. } => depth.saturating_add(1),
+    };
+    for (child, dx, dy) in &frag.children {
+        place_frag(
+            child,
+            x + *dx,
+            y + *dy,
+            child_depth,
+            Some(frag.id.clone()),
+            out,
+        );
+    }
+}
+
+/// Recursive container layout: root agent at `(0, 0)`, delegated groups and
+/// plain children below their parent, group members inside border boxes
+/// (orchestrator first, peers wrapped in flow rows up to 64 cells), nested
+/// groups below the member that spawned them. Edges are `(delegator, group)`,
+/// `(group, lead)`, `(peer, lead)` for non-lead peers, and
+/// `(parent, plain_child)`.
+pub fn layout_graph2(entries: &[SubtreeEntry]) -> GraphLayout2 {
+    let mut layout = GraphLayout2 {
+        boxes: Vec::new(),
+        edges: Vec::new(),
+        bands: Vec::new(),
+        extent: (0, 0),
+    };
+    if entries.is_empty() {
+        return layout;
+    }
+    let mut builder = LayoutBuilder::new(entries);
+
+    let mut tops: Vec<(Frag, u32)> = Vec::new();
+    if let Some(root) = builder.root_id.clone() {
+        if let Some(f) = builder.build_agent(&root) {
+            tops.push((f, 0));
+        }
+    }
+    let mut agent_ids: Vec<String> = builder.agents.values().map(|e| e.id.clone()).collect();
+    agent_ids.sort_by(|a, b| {
+        let ea = builder.agents[a.as_str()];
+        let eb = builder.agents[b.as_str()];
+        ea.depth
+            .cmp(&eb.depth)
+            .then_with(|| creation_key(ea).cmp(&creation_key(eb)))
+    });
+    for id in &agent_ids {
+        if !builder.built_agents.contains(id) {
+            let d = builder.agents[id.as_str()].depth;
+            if let Some(f) = builder.build_agent(id) {
+                tops.push((f, d));
+            }
+        }
+    }
+    let mut group_ids: Vec<String> = builder.boundaries.iter().map(|e| e.id.clone()).collect();
+    group_ids.sort();
+    for bid in &group_ids {
+        if !builder.built_groups.contains(bid) {
+            let d = builder.boundary_by_id[bid.as_str()].depth.max(1);
+            if let Some(f) = builder.build_group(bid) {
+                tops.push((f, d));
+            }
+        }
+    }
+
+    let mut y: i32 = 0;
+    for (i, (frag, depth)) in tops.iter().enumerate() {
+        if i > 0 {
+            y += ROOT_BLOCK_GAP_Y;
+        }
+        place_frag(frag, 0, y, *depth, None, &mut layout.boxes);
+        y += frag.h;
+    }
+
+    let present: HashSet<&str> = layout.boxes.iter().map(|b| b.id.as_str()).collect();
+    let agent_box_ids: HashSet<&str> = layout
+        .boxes
+        .iter()
+        .filter(|b| matches!(b.kind, LaidKind::Agent { .. }))
+        .map(|b| b.id.as_str())
+        .collect();
+    let mut edge_set: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    for bd in &builder.boundaries {
+        if !present.contains(bd.id.as_str()) {
+            continue;
+        }
+        if let Some(parent) = &bd.parent {
+            if present.contains(parent.as_str()) && parent.as_str() != bd.id.as_str() {
+                edge_set.insert((parent.clone(), bd.id.clone()));
+            }
+        }
+        let members = builder.members_of(bd);
+        let lead = members
+            .iter()
+            .find(|m| present.contains(m.as_str()))
+            .cloned();
+        if let Some(lead) = lead {
+            if lead != bd.id {
+                edge_set.insert((bd.id.clone(), lead.clone()));
+            }
+            for m in &members {
+                if *m != lead && present.contains(m.as_str()) {
+                    edge_set.insert((m.clone(), lead.clone()));
+                }
+            }
+        }
+    }
+    for bx in &layout.boxes {
+        if matches!(bx.kind, LaidKind::Agent { .. }) {
+            if let Some(p) = &bx.parent {
+                if agent_box_ids.contains(p.as_str()) {
+                    edge_set.insert((p.clone(), bx.id.clone()));
+                }
+            }
+        }
+    }
+    layout.edges = edge_set.into_iter().collect();
+
+    let mut band_y: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
+    for bx in &layout.boxes {
+        let slot = band_y.entry(bx.depth).or_insert(bx.rect.y);
+        *slot = (*slot).min(bx.rect.y);
+    }
+    layout.bands = band_y
+        .into_iter()
+        .map(|(level, y)| LevelBand { level, y })
+        .collect();
+
+    layout.extent = layout.boxes.iter().fold((0, 0), |(mx, my), bx| {
+        (mx.max(bx.rect.x + bx.rect.w), my.max(bx.rect.y + bx.rect.h))
+    });
+    layout
+}
+
 // ---------------- View helpers ----------------
 
 /// Centre `(x, y)` of a laid-out node in graph coordinates.
@@ -976,5 +1821,504 @@ mod tests {
             screen_pos(i32::MAX, i32::MAX, (0, 0), 3, (0, 0)),
             (i16::MAX, i16::MAX)
         );
+    }
+
+    // ---- naming + layout_graph2 ----
+
+    fn reg_agent(
+        reg: &mut Registry,
+        id: &str,
+        level: u32,
+        parent: Option<&str>,
+        gid: Option<&str>,
+        monitor: bool,
+        created: u64,
+    ) {
+        let mut a = make_agent(id, level, parent, gid, monitor);
+        a.created_unix = created;
+        insert(reg, a);
+    }
+
+    fn add_group(
+        reg: &mut Registry,
+        gid: &str,
+        parent: &str,
+        monitor: Option<&str>,
+        peers: &[&str],
+    ) {
+        reg.groups.insert(
+            gid.to_string(),
+            JobGroup {
+                id: gid.to_string(),
+                parent_agent: parent.to_string(),
+                state: JobGroupState::Running,
+                monitor: monitor.map(str::to_string),
+                peers: peers.iter().map(|s| s.to_string()).collect(),
+                task: "t".to_string(),
+                disjoint_paths: vec![],
+                worktree_isolated: false,
+                created_unix: 0,
+            },
+        );
+    }
+
+    fn box_opt<'x>(layout: &'x GraphLayout2, id: &str) -> Option<&'x LaidBox> {
+        layout.boxes.iter().find(|b| b.id == id)
+    }
+
+    fn box_by_id<'x>(layout: &'x GraphLayout2, id: &str) -> &'x LaidBox {
+        box_opt(layout, id).expect("box present")
+    }
+
+    fn rects_overlap(a: Rect2, b: Rect2) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
+
+    fn is_ancestor(layout: &GraphLayout2, anc: &str, desc: &str) -> bool {
+        let mut cur = box_opt(layout, desc).and_then(|b| b.parent.clone());
+        while let Some(pid) = cur {
+            if pid == anc {
+                return true;
+            }
+            cur = box_opt(layout, &pid).and_then(|b| b.parent.clone());
+        }
+        false
+    }
+
+    fn assert_layout2_invariants(layout: &GraphLayout2) {
+        // Unique box ids.
+        let mut seen = HashSet::new();
+        for bx in &layout.boxes {
+            assert!(seen.insert(bx.id.clone()), "duplicate box {}", bx.id);
+        }
+        // Agent (leaf) boxes never overlap each other.
+        let agents: Vec<&LaidBox> = layout
+            .boxes
+            .iter()
+            .filter(|b| matches!(b.kind, LaidKind::Agent { .. }))
+            .collect();
+        for (i, a) in agents.iter().enumerate() {
+            for b in &agents[(i + 1)..] {
+                assert!(
+                    !rects_overlap(a.rect, b.rect),
+                    "agent boxes {} and {} overlap",
+                    a.id,
+                    b.id
+                );
+            }
+        }
+        // Any overlapping pair must be ancestor/descendant (group contains).
+        for (i, a) in layout.boxes.iter().enumerate() {
+            for b in &layout.boxes[(i + 1)..] {
+                if rects_overlap(a.rect, b.rect) {
+                    assert!(
+                        is_ancestor(layout, &a.id, &b.id) || is_ancestor(layout, &b.id, &a.id),
+                        "boxes {} and {} overlap without ancestry",
+                        a.id,
+                        b.id
+                    );
+                }
+            }
+        }
+        // Every box fully inside each ancestor group rect.
+        for bx in &layout.boxes {
+            let mut cur = bx.parent.clone();
+            while let Some(pid) = cur {
+                let pb = box_by_id(layout, &pid);
+                if matches!(pb.kind, LaidKind::Group { .. }) {
+                    assert!(
+                        bx.rect.x >= pb.rect.x
+                            && bx.rect.y >= pb.rect.y
+                            && bx.rect.x + bx.rect.w <= pb.rect.x + pb.rect.w
+                            && bx.rect.y + bx.rect.h <= pb.rect.y + pb.rect.h,
+                        "box {} escapes ancestor group {}",
+                        bx.id,
+                        pb.id
+                    );
+                }
+                cur = pb.parent.clone();
+            }
+        }
+        // Bands sorted by level; y is the min box top at that depth.
+        for w in layout.bands.windows(2) {
+            assert!(w[0].level < w[1].level);
+        }
+        let mut depths: Vec<u32> = layout.boxes.iter().map(|b| b.depth).collect();
+        depths.sort();
+        depths.dedup();
+        assert_eq!(layout.bands.len(), depths.len());
+        for band in &layout.bands {
+            let min_y = layout
+                .boxes
+                .iter()
+                .filter(|b| b.depth == band.level)
+                .map(|b| b.rect.y)
+                .min()
+                .unwrap();
+            assert_eq!(band.y, min_y);
+        }
+        // Extent covers all boxes exactly.
+        let ex = layout
+            .boxes
+            .iter()
+            .map(|b| b.rect.x + b.rect.w)
+            .max()
+            .unwrap_or(0);
+        let ey = layout
+            .boxes
+            .iter()
+            .map(|b| b.rect.y + b.rect.h)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(layout.extent, (ex, ey));
+    }
+
+    fn agent_label(layout: &GraphLayout2, id: &str) -> String {
+        match &box_by_id(layout, id).kind {
+            LaidKind::Agent { label, .. } => label.clone(),
+            other => panic!("{id} is not an agent box: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn group_num_parse() {
+        assert_eq!(group_num("group-12"), 12);
+        assert_eq!(group_num("group-1"), 1);
+        assert_eq!(group_num("group-0012"), 12);
+        assert_eq!(group_num("g0"), 0);
+        assert_eq!(group_num("group"), 0);
+        assert_eq!(group_num("group-"), 0);
+        assert_eq!(group_num(""), 0);
+        assert_eq!(group_num("agent-3x"), 0);
+        assert_eq!(group_num("12"), 12);
+    }
+
+    #[test]
+    fn naming_root_group_and_plain() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 10);
+        reg_agent(&mut reg, "mon", 1, Some("main"), Some("group-3"), true, 20);
+        reg_agent(&mut reg, "p1", 1, Some("main"), Some("group-3"), false, 21);
+        reg_agent(&mut reg, "p2", 1, Some("main"), Some("group-3"), false, 22);
+        add_group(&mut reg, "group-3", "main", Some("mon"), &["p1", "p2"]);
+        // Plain children: created order decides numbering, not id order.
+        reg_agent(&mut reg, "agent-9", 1, Some("main"), None, false, 200);
+        reg_agent(&mut reg, "agent-3", 1, Some("main"), None, false, 100);
+
+        assert_eq!(display_label(&reg, "main"), "A0");
+        assert_eq!(display_full(&reg, "main"), "L0G0A0");
+        assert_eq!(display_label(&reg, "mon"), "A0");
+        assert_eq!(display_full(&reg, "mon"), "L1G3A0");
+        assert_eq!(display_label(&reg, "p1"), "A1");
+        assert_eq!(display_full(&reg, "p1"), "L1G3A1");
+        assert_eq!(display_label(&reg, "p2"), "A2");
+        assert_eq!(display_full(&reg, "p2"), "L1G3A2");
+        // agent-3 created earlier -> A1; agent-9 later -> A2 (group members excluded).
+        assert_eq!(display_label(&reg, "agent-3"), "A1");
+        assert_eq!(display_full(&reg, "agent-3"), "L1G0A1");
+        assert_eq!(display_label(&reg, "agent-9"), "A2");
+        assert_eq!(display_full(&reg, "agent-9"), "L1G0A2");
+        assert_eq!(display_label(&reg, "missing"), "A?");
+        assert_eq!(display_full(&reg, "missing"), "L?G?A?");
+    }
+
+    #[test]
+    fn naming_no_monitor_and_nested_full() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        // Single-peer group without monitor: the peer is the lead (A0).
+        reg_agent(&mut reg, "solo", 1, Some("main"), Some("group-7"), false, 2);
+        add_group(&mut reg, "group-7", "main", None, &["solo"]);
+        assert_eq!(display_label(&reg, "solo"), "A0");
+        assert_eq!(display_full(&reg, "solo"), "L1G7A0");
+
+        // Nested: p1 (in group-1) delegates group-2; members are level 2.
+        reg_agent(&mut reg, "mon1", 1, Some("main"), Some("group-1"), true, 3);
+        reg_agent(&mut reg, "p1", 1, Some("main"), Some("group-1"), false, 4);
+        add_group(&mut reg, "group-1", "main", Some("mon1"), &["p1"]);
+        reg_agent(&mut reg, "mon2", 2, Some("p1"), Some("group-2"), true, 5);
+        reg_agent(&mut reg, "np1", 2, Some("p1"), Some("group-2"), false, 6);
+        reg_agent(&mut reg, "np2", 2, Some("p1"), Some("group-2"), false, 7);
+        add_group(&mut reg, "group-2", "p1", Some("mon2"), &["np1", "np2"]);
+        assert_eq!(display_full(&reg, "mon2"), "L2G2A0");
+        assert_eq!(display_full(&reg, "np1"), "L2G2A1");
+        assert_eq!(display_full(&reg, "np2"), "L2G2A2");
+        assert_eq!(display_label(&reg, "p1"), "A1");
+    }
+
+    #[test]
+    fn layout2_empty_and_root_only() {
+        assert_eq!(layout_graph2(&[]).extent, (0, 0));
+        assert!(layout_graph2(&[]).boxes.is_empty());
+
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph2(&entries);
+        assert_layout2_invariants(&layout);
+        assert_eq!(layout.boxes.len(), 1);
+        let root = box_by_id(&layout, "main");
+        assert_eq!(
+            (root.rect.x, root.rect.y, root.rect.h, root.depth),
+            (0, 0, 3, 0)
+        );
+        assert!(root.rect.w >= 7);
+        assert_eq!(root.parent, None);
+        assert_eq!(agent_label(&layout, "main"), "A0");
+        assert_eq!(layout.bands.len(), 1);
+        assert_eq!(layout.bands[0].level, 0);
+        assert_eq!(layout.bands[0].y, 0);
+        assert!(layout.edges.is_empty());
+    }
+
+    #[test]
+    fn layout2_group_members_and_edges() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        reg_agent(&mut reg, "mon", 1, Some("main"), Some("group-3"), true, 2);
+        reg_agent(&mut reg, "p1", 1, Some("main"), Some("group-3"), false, 3);
+        reg_agent(&mut reg, "p2", 1, Some("main"), Some("group-3"), false, 4);
+        add_group(&mut reg, "group-3", "main", Some("mon"), &["p1", "p2"]);
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph2(&entries);
+        assert_layout2_invariants(&layout);
+        assert_eq!(layout.boxes.len(), 5);
+
+        let group = box_by_id(&layout, "group:group-3");
+        assert_eq!(
+            group.kind,
+            LaidKind::Group {
+                num: 3,
+                state: JobGroupState::Running,
+                workers: 2,
+            }
+        );
+        assert_eq!(group.depth, 1);
+        assert_eq!(group.parent.as_deref(), Some("main"));
+        for member in ["mon", "p1", "p2"] {
+            assert_eq!(box_by_id(&layout, member).depth, 1);
+            assert_eq!(
+                box_by_id(&layout, member).parent.as_deref(),
+                Some("group:group-3")
+            );
+        }
+        assert_eq!(agent_label(&layout, "mon"), "A0");
+        assert_eq!(agent_label(&layout, "p1"), "A1");
+        assert_eq!(agent_label(&layout, "p2"), "A2");
+        // Orchestrator first: lead above peers.
+        assert!(box_by_id(&layout, "mon").rect.y < box_by_id(&layout, "p1").rect.y);
+        assert!(layout
+            .edges
+            .contains(&("main".to_string(), "group:group-3".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("group:group-3".to_string(), "mon".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("p1".to_string(), "mon".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("p2".to_string(), "mon".to_string())));
+        assert!(!layout
+            .edges
+            .contains(&("mon".to_string(), "p1".to_string())));
+        assert!(!layout
+            .edges
+            .contains(&("main".to_string(), "mon".to_string())));
+    }
+
+    #[test]
+    fn layout2_nested_group_depth_compounds() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        reg_agent(&mut reg, "mon1", 1, Some("main"), Some("group-1"), true, 2);
+        reg_agent(&mut reg, "p1", 1, Some("main"), Some("group-1"), false, 3);
+        reg_agent(&mut reg, "p2", 1, Some("main"), Some("group-1"), false, 4);
+        add_group(&mut reg, "group-1", "main", Some("mon1"), &["p1", "p2"]);
+        reg_agent(&mut reg, "mon2", 2, Some("p1"), Some("group-2"), true, 5);
+        reg_agent(&mut reg, "np1", 2, Some("p1"), Some("group-2"), false, 6);
+        reg_agent(&mut reg, "np2", 2, Some("p1"), Some("group-2"), false, 7);
+        add_group(&mut reg, "group-2", "p1", Some("mon2"), &["np1", "np2"]);
+        reg_agent(&mut reg, "pplain", 2, Some("p1"), None, false, 8);
+
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph2(&entries);
+        assert_layout2_invariants(&layout);
+
+        // Outer members depth 1 (delegator+1); nested members depth 2
+        // (peer+1 per nesting, root+2 compound).
+        assert_eq!(box_by_id(&layout, "p1").depth, 1);
+        assert_eq!(box_by_id(&layout, "group:group-2").depth, 2);
+        assert_eq!(box_by_id(&layout, "mon2").depth, 2);
+        assert_eq!(box_by_id(&layout, "np1").depth, 2);
+        assert_eq!(box_by_id(&layout, "pplain").depth, 2);
+        assert_eq!(agent_label(&layout, "mon2"), "A0");
+        assert_eq!(agent_label(&layout, "np1"), "A1");
+        // Nested group sits below the peer box that spawned it, inside outer.
+        assert!(box_by_id(&layout, "group:group-2").rect.y >= box_by_id(&layout, "p1").rect.y + 3);
+        assert!(layout
+            .edges
+            .contains(&("p1".to_string(), "group:group-2".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("group:group-2".to_string(), "mon2".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("np1".to_string(), "mon2".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("p1".to_string(), "pplain".to_string())));
+        // Bands cover depths 0, 1, 2 in order.
+        let levels: Vec<u32> = layout.bands.iter().map(|b| b.level).collect();
+        assert_eq!(levels, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn layout2_root_plain_children_row_and_group_stack() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        reg_agent(&mut reg, "plain1", 1, Some("main"), None, false, 2);
+        reg_agent(&mut reg, "plain2", 1, Some("main"), None, false, 3);
+        reg_agent(&mut reg, "mon", 1, Some("main"), Some("group-4"), true, 4);
+        reg_agent(&mut reg, "p1", 1, Some("main"), Some("group-4"), false, 5);
+        add_group(&mut reg, "group-4", "main", Some("mon"), &["p1"]);
+
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph2(&entries);
+        assert_layout2_invariants(&layout);
+        let a = box_by_id(&layout, "plain1");
+        let b = box_by_id(&layout, "plain2");
+        assert_eq!(a.rect.y, b.rect.y, "plain children share a row below root");
+        assert!(a.rect.y >= 3);
+        assert!(a.rect.x < b.rect.x);
+        assert_eq!(agent_label(&layout, "plain1"), "A1");
+        assert_eq!(agent_label(&layout, "plain2"), "A2");
+        assert!(layout
+            .edges
+            .contains(&("main".to_string(), "plain1".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("main".to_string(), "plain2".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("main".to_string(), "group:group-4".to_string())));
+    }
+
+    #[test]
+    fn layout2_fourteen_peers_wrap_rows() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 0);
+        reg_agent(&mut reg, "mon", 1, Some("main"), Some("group-9"), true, 0);
+        let mut peer_ids: Vec<String> = Vec::new();
+        for i in 0..14 {
+            let pid = format!("peer{i}");
+            reg_agent(
+                &mut reg,
+                &pid,
+                1,
+                Some("main"),
+                Some("group-9"),
+                false,
+                i as u64 + 1,
+            );
+            peer_ids.push(pid);
+        }
+        let peer_refs: Vec<&str> = peer_ids.iter().map(|s| s.as_str()).collect();
+        add_group(&mut reg, "group-9", "main", Some("mon"), &peer_refs);
+
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph2(&entries);
+        assert_layout2_invariants(&layout);
+
+        let group = box_by_id(&layout, "group:group-9");
+        assert_eq!(
+            group.kind,
+            LaidKind::Group {
+                num: 9,
+                state: JobGroupState::Running,
+                workers: 14,
+            }
+        );
+        let lead_y = box_by_id(&layout, "mon").rect.y;
+        let mut peer_ys: Vec<i32> = peer_ids
+            .iter()
+            .map(|p| box_by_id(&layout, p).rect.y)
+            .collect();
+        assert!(
+            peer_ys.iter().all(|y| *y > lead_y),
+            "lead occupies first row"
+        );
+        peer_ys.sort();
+        peer_ys.dedup();
+        assert!(
+            peer_ys.len() >= 2,
+            "14 peers wrap into multiple rows: {peer_ys:?}"
+        );
+        // Every peer row fits the 64-cell wrap width.
+        for y in &peer_ys {
+            let row: Vec<&LaidBox> = peer_ids
+                .iter()
+                .map(|p| box_by_id(&layout, p))
+                .filter(|b| b.rect.y == *y)
+                .collect();
+            let min_x = row.iter().map(|b| b.rect.x).min().unwrap();
+            let max_r = row.iter().map(|b| b.rect.x + b.rect.w).max().unwrap();
+            assert!(
+                max_r - min_x <= 64,
+                "peer row width {} exceeds 64",
+                max_r - min_x
+            );
+        }
+    }
+
+    #[test]
+    fn layout2_no_monitor_single_peer() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        reg_agent(&mut reg, "solo", 1, Some("main"), Some("group-5"), false, 2);
+        add_group(&mut reg, "group-5", "main", None, &["solo"]);
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph2(&entries);
+        assert_layout2_invariants(&layout);
+        assert_eq!(agent_label(&layout, "solo"), "A0");
+        assert_eq!(box_by_id(&layout, "solo").depth, 1);
+        assert!(layout
+            .edges
+            .contains(&("group:group-5".to_string(), "solo".to_string())));
+        assert!(layout
+            .edges
+            .contains(&("main".to_string(), "group:group-5".to_string())));
+    }
+
+    #[test]
+    fn layout2_deterministic_under_reversed_entries() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        reg_agent(&mut reg, "mon", 1, Some("main"), Some("group-3"), true, 2);
+        reg_agent(&mut reg, "p1", 1, Some("main"), Some("group-3"), false, 3);
+        reg_agent(&mut reg, "plain", 1, Some("main"), None, false, 4);
+        add_group(&mut reg, "group-3", "main", Some("mon"), &["p1"]);
+        let entries = chat_subtree(&reg, "main");
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let a = layout_graph2(&entries);
+        let b = layout_graph2(&reversed);
+        let sig = |l: &GraphLayout2| {
+            l.boxes
+                .iter()
+                .map(|bx| {
+                    (
+                        bx.id.clone(),
+                        bx.kind.clone(),
+                        bx.rect,
+                        bx.depth,
+                        bx.parent.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sig(&a), sig(&b));
+        assert_eq!(a.edges, b.edges);
+        assert_eq!(a.extent, b.extent);
     }
 }
