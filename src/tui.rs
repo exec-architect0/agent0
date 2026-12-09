@@ -1279,17 +1279,24 @@ impl App {
                     c.model.clone()
                 };
                 let segment = provider_model_segment(&self.config, &prov, &model);
-                let (title, agent_id) = (c.title.clone(), c.agent_id.clone());
+                let (title, agent_id, running, last_usage, pinned, archived) = (
+                    c.title.clone(),
+                    c.agent_id.clone(),
+                    c.running,
+                    c.last_usage,
+                    c.pinned,
+                    c.archived,
+                );
                 let reg = self.graph_registry();
                 self.add_system(format!(
                     "chat {} · agent {} · {} · {} · ctx {} tokens · pinned={} · archived={}",
                     title,
                     ui_graph::display_full(&reg, &agent_id),
                     segment,
-                    if c.running { "running" } else { "idle" },
-                    c.last_usage,
-                    c.pinned,
-                    c.archived
+                    if running { "running" } else { "idle" },
+                    last_usage,
+                    pinned,
+                    archived
                 ));
             }
             "resume" => {
