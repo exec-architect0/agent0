@@ -9767,8 +9767,20 @@ mod tests {
             assert_eq!(is_spinning_status(status), status == AgentStatus::Running);
             if status == AgentStatus::Running {
                 assert_eq!(glyph, spin_glyph(12), "{status:?} must spin");
+                // And it must actually rotate across ticks.
+                assert_ne!(
+                    status_stage_dot(status, 12).0,
+                    status_stage_dot(status, 14).0,
+                    "{status:?} glyph must rotate"
+                );
             } else {
-                assert_ne!(glyph, spin_glyph(12), "{status:?} must not spin");
+                // Static glyphs are tick-invariant (note: spin_glyph(12)
+                // legitimately equals "◌", so rotation is the real check).
+                assert_eq!(
+                    status_stage_dot(status, 12).0,
+                    status_stage_dot(status, 14).0,
+                    "{status:?} must not spin (glyph must be tick-invariant)"
+                );
             }
         }
         assert_eq!(status_stage_dot(AgentStatus::Completed, 0).0, "●");
