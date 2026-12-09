@@ -87,8 +87,8 @@ pub fn tool_definitions() -> Vec<ToolDef> {
             p(&[("group_id", s("Job group id")), ("state", s("RUNNING|STOPPED|COMPLETED|ARCHIVED"))]), &["group_id", "state"]),
         exec("board_send", "Send a message on the scoped board (parent<->child or same-group peers only; otherwise routed via your group monitor/parent). Delivered with the recipient's next tool result (run-then-deliver).",
             p(&[("to", s("Recipient agent id (or \"lead\"/\"parent\")")), ("message", s("Message body"))]), &["to", "message"]),
-        exec("delegate", "Delegate work: creates a Job Group (Monitor/Lead + peers for multi-agent tasks), spawns sub-agent(s) with isolated notebooks, optionally git-worktree isolated. Returns group/agent ids immediately.",
-            p(&[("task", s("Overall delegated task")), ("peer_tasks", json!({"type":"array","items":{"type":"string"},"description":"Per-peer tasks (1 = single agent; >=2 adds a sleeping Monitor)"})), ("worktree_isolated", json!({"type":"boolean","description":"Use git worktrees for concurrent writers (default true for >1 peer)"})), ("disjoint_paths", json!({"type":"array","items":{"type":"string"},"description":"Disjoint path sets per peer when not worktree-isolating"}))]), &["task"]),
+        exec("delegate", "Delegate work: creates a Job Group. Give a goal + agent count and the group's Monitor/Lead splits it into per-peer assignments via the board before peers start; or pass explicit peer_tasks. >=2 agents adds a Monitor. Returns group/agent ids immediately.",
+            p(&[("task", s("Overall delegated task / group goal")), ("agents", json!({"type":"integer","description":"Number of peers when peer_tasks omitted: Monitor splits goal into one subtask per peer (min 1; >=2 adds Monitor)"})), ("peer_tasks", json!({"type":"array","items":{"type":"string"},"description":"Explicit per-peer tasks (optional; overrides agents). 1 = single agent; >=2 adds a sleeping Monitor"})), ("worktree_isolated", json!({"type":"boolean","description":"Use git worktrees for concurrent writers (default true for >1 peer)"})), ("disjoint_paths", json!({"type":"array","items":{"type":"string"},"description":"Disjoint path sets per peer when not worktree-isolating"}))]), &["task"]),
         exec("escalate_to_lead", "Wake your job group's Monitor/Lead with a message (stall, conflict, boundary question).",
             p(&[("message", s("What needs the lead"))]), &["message"]),
         exec("wake_agent", "Wake a preserved sub-agent (injects paused-mid-run vs after-parent-completed lifecycle note; it re-verifies files).",
@@ -915,7 +915,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         .filter_map(|x| x.as_str().map(|s| s.to_string()))
                         .collect()
                 })
-                .unwrap_or_else(|| vec![task.clone()]);
+                .unwrap_or_default();
             let disjoint: Vec<String> = args
                 .get("disjoint_paths")
                 .and_then(|v| v.as_array())
@@ -925,140 +925,31 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         .collect()
                 })
                 .unwrap_or_default();
-            // 11c: peer_tasks must be non-empty after the [task] default.
-            if peer_tasks.is_empty() {
-                anyhow::bail!("delegate: peer_tasks must be non-empty (got an empty list)");
+            let agents = args
+                .get("agents")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or_else(|| peer_tasks.len());
+            if peer_tasks.is_empty() && agents == 0 {
+                anyhow::bail!("delegate: peer_tasks must be non-empty or agents >= 1");
             }
             let worktree_iso = args
                 .get("worktree_isolated")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(peer_tasks.len() > 1);
-            let (gid, monitor, peers) = {
-                let mut reg = runner.registry.lock().await;
-                reg.create_job_group(
-                    &runner.agent_id,
-                    &task,
-                    &peer_tasks,
-                    &disjoint,
-                    worktree_iso,
-                    &cwd,
-                )?
-            };
-            // 11c roster FIRST: update the monitor's task with peer ids +
-            // tasks + disjoint/worktree map BEFORE the alignment wake
-            // (wake_monitor_runner reads the task from the registry).
-            let mut alignment_note = String::new();
-            if let Some(mid) = &monitor {
-                {
-                    let mut reg = runner.registry.lock().await;
-                    let mut roster = format!(
-                        "You are the Monitor/Lead for job group {gid}. Align tasks/boundaries with peers via the board, then sleep. Original task: {task}\nPeers:\n"
-                    );
-                    for (i, pid) in peers.iter().enumerate() {
-                        let slice = disjoint
-                            .get(i)
-                            .cloned()
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| {
-                                reg.agents
-                                    .get(pid)
-                                    .and_then(|a| a.worktree.clone())
-                                    .or_else(|| reg.agents.get(pid).map(|a| a.cwd.clone()))
-                            })
-                            .unwrap_or_else(|| cwd.display().to_string());
-                        roster.push_str(&format!(
-                            "- {pid}: {} (slice: {slice})\n",
-                            peer_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
-                        ));
-                    }
-                    if let Some(m) = reg.agents.get_mut(mid) {
-                        m.task = roster;
-                        m.last_activity_unix = now_unix();
-                    }
-                    let _ = reg.save();
-                }
-                let _ = crate::agent::wake_monitor_runner(
-                    runner.registry.clone(),
-                    runner.board.clone(),
-                    runner.provider.clone(),
-                    runner.config.clone(),
-                    runner.interrupt.clone(),
-                    runner.system_prompt.clone(),
-                    mid,
-                    "initial alignment: contact peers, confirm boundaries/disjoint paths, then sleep",
-                )
-                .await;
-                // 11c AWAIT alignment: poll every 250ms up to 90s until the
-                // monitor is back to SleepingMonitor / no longer Running.
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-                loop {
-                    let done = {
-                        let reg = runner.registry.lock().await;
-                        match reg.agents.get(mid) {
-                            Some(a) => {
-                                a.status == crate::agent::AgentStatus::SleepingMonitor
-                                    || a.status != crate::agent::AgentStatus::Running
-                            }
-                            None => true,
-                        }
-                    };
-                    if done {
-                        break;
-                    }
-                    if *runner.interrupt.borrow() || std::time::Instant::now() >= deadline {
-                        alignment_note = "\nalignment timed out, peers starting anyway".to_string();
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-            }
-            // spawn peers with monitor/sibling/slice prefix (11c)
-            let mut spawned = Vec::new();
-            let mut spawn_failures: Vec<String> = Vec::new();
-            for (i, (pid, ptask)) in peers.iter().zip(peer_tasks.iter()).enumerate() {
-                let agent_cwd = {
-                    let reg = runner.registry.lock().await;
-                    reg.agents
-                        .get(pid)
-                        .map(|a| PathBuf::from(&a.cwd))
-                        .unwrap_or_else(|| cwd.clone())
-                };
-                let slice = disjoint
-                    .get(i)
-                    .cloned()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| agent_cwd.display().to_string());
-                let prompt = format!(
-                    "Monitor: {}. Siblings: {}.\nYour slice: {}.\n\n{}",
-                    monitor.as_deref().unwrap_or("(none)"),
-                    peers.join(", "),
-                    slice,
-                    ptask
-                );
-                match spawn_subagent(
-                    &runner.agent_id,
-                    &prompt,
-                    agent_cwd,
-                    runner.provider.clone(),
-                    runner.config.clone(),
-                    runner.registry.clone(),
-                    runner.board.clone(),
-                    runner.interrupt.clone(),
-                    runner.system_prompt.clone(),
-                    pid.clone(),
-                ) {
-                    Ok(_) => spawned.push(pid.clone()),
-                    Err(e) => spawn_failures.push(format!("{pid}: {e:#}")),
-                }
-            }
-            let actual_worktree_iso = {
-                let reg = runner.registry.lock().await;
-                reg.groups
-                    .get(&gid)
-                    .map(|g| g.worktree_isolated)
-                    .unwrap_or(worktree_iso)
-            };
-            Ok((format!("job group {gid} RUNNING\nmonitor: {}\npeers: {}\nworktree_isolated: {} disjoint_paths: {:?}{}{}", monitor.as_deref().unwrap_or("(none — single agent)"), spawned.join(", "), actual_worktree_iso, disjoint, alignment_note, if spawn_failures.is_empty() { String::new() } else { format!("\nspawn failures: {}", spawn_failures.join("; ")) }), false))
+                .unwrap_or(agents.max(peer_tasks.len()) > 1);
+            let summary = crate::agent::delegate_flow(
+                runner,
+                crate::agent::DelegateRequest {
+                    goal: task,
+                    agents,
+                    peer_tasks,
+                    disjoint_paths: disjoint,
+                    worktree_isolated: worktree_iso,
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            Ok((summary, false))
         }
         "escalate_to_lead" => {
             let message = arg_str(args, "message");

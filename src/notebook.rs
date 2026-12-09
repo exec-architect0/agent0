@@ -8,7 +8,7 @@
 //! - `delete_reason` erases only the reason string, never the command.
 //! - `edit_note` appends a diff-preserving footnote; history/failures preserved.
 
-use crate::config::{now_unix, truncate};
+use crate::config::truncate;
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,10 @@ pub struct Cell {
     #[serde(default)]
     pub footnotes: Vec<String>,
     pub created_unix: u64,
+    /// Creation instant in unix milliseconds (finer than `created_unix`
+    /// seconds; `0` on legacy cells written before this field existed).
+    #[serde(default)]
+    pub created_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +49,24 @@ pub struct Notebook {
 }
 
 const PREVIEW_MAX: usize = 2000;
+
+/// Current unix time in milliseconds (0 if the clock predates the epoch).
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Effective creation instant (ms) of a cell: `created_ms` when present,
+/// else the legacy seconds stamp scaled up.
+fn cell_created_ms(c: &Cell) -> u64 {
+    if c.created_ms > 0 {
+        c.created_ms
+    } else {
+        c.created_unix.saturating_mul(1000)
+    }
+}
 
 /// Max exec_id in raw_log.jsonl; corrupt lines salvage `"exec_id": <digits>`
 /// by substring search (G4 — a truncated final line must not reset ids).
@@ -196,6 +218,7 @@ impl Notebook {
     ) -> u64 {
         self.append_raw(exec_id, raw_output);
         let preview = truncate(raw_output, PREVIEW_MAX);
+        let created_ms = now_ms();
         self.cells.push(Cell {
             exec_id,
             kind: kind.to_string(),
@@ -204,7 +227,8 @@ impl Notebook {
             command_summary: command_summary.to_string(),
             output_preview: preview,
             footnotes: Vec::new(),
-            created_unix: now_unix(),
+            created_unix: created_ms / 1000,
+            created_ms,
         });
         // Keep cells in exec order.
         self.cells.sort_by_key(|c| c.exec_id);
@@ -287,6 +311,21 @@ impl Notebook {
 
     pub fn cell_by_exec(&self, exec_id: u64) -> Option<&Cell> {
         self.cells.iter().find(|c| c.exec_id == exec_id)
+    }
+
+    /// Smallest `exec_id` among cells created at-or-after `ms` (unix ms;
+    /// legacy cells with `created_ms == 0` fall back to
+    /// `created_unix * 1000`). `0` (unknown/legacy) -> None, mirroring the
+    /// TUI's retry-window lookup this helper replaces.
+    pub fn first_exec_at_or_after(&self, ms: u64) -> Option<u64> {
+        if ms == 0 {
+            return None;
+        }
+        self.cells
+            .iter()
+            .filter(|c| cell_created_ms(c) >= ms)
+            .map(|c| c.exec_id)
+            .min()
     }
 
     pub fn search_notebook(&self, query: &str) -> Vec<Cell> {
@@ -830,6 +869,28 @@ mod tests {
         // the stale cell's own output is replaced, write cell stays visible
         assert!(!view.contains("old content"));
         assert_eq!(read_id + 1, write_id);
+    }
+    #[test]
+    fn created_ms_set_and_first_exec_at_or_after() {
+        let (mut nb, _d) = tmp_nb("createdms");
+        let a = nb.append_tool("shell", Some("r".into()), "one", "o1");
+        let b = nb.append_tool("shell", Some("r".into()), "two", "o2");
+        let ca = nb.cell_by_exec(a).unwrap();
+        assert!(ca.created_ms > 0, "created_ms must be set by record()");
+        assert_eq!(ca.created_unix, ca.created_ms / 1000);
+        assert!(ca.created_ms >= ca.created_unix.saturating_mul(1000));
+        // Deterministic windows over the in-memory stamps.
+        nb.cells[0].created_ms = 1_000;
+        nb.cells[1].created_ms = 2_000;
+        assert_eq!(nb.first_exec_at_or_after(0), None);
+        assert_eq!(nb.first_exec_at_or_after(1_000), Some(a));
+        assert_eq!(nb.first_exec_at_or_after(1_500), Some(b));
+        assert_eq!(nb.first_exec_at_or_after(2_001), None);
+        // Legacy fallback: created_ms == 0 uses created_unix * 1000.
+        nb.cells[0].created_ms = 0;
+        nb.cells[0].created_unix = 5;
+        assert_eq!(nb.first_exec_at_or_after(4_000), Some(a));
+        assert_eq!(nb.first_exec_at_or_after(5_001), None);
     }
     #[test]
     fn exec_id_raw_salvage_after_corruption() {

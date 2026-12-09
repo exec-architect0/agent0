@@ -85,6 +85,33 @@ pub struct AssistantReply {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage_tokens: Option<usize>,
+    /// Model reasoning/thinking text (OpenAI `reasoning_content`/`reasoning`,
+    /// Anthropic `thinking`, Gemini `thought` parts). Empty when the provider
+    /// returned none. Streaming replies also populate it (accumulated), even
+    /// though streamed deltas were already forwarded as `REASON:` markers.
+    pub reasoning: String,
+}
+
+/// Channel marker for one streamed reasoning delta (TUI consumes markers
+/// out-of-band; they never enter chat history).
+pub(crate) fn reasoning_marker(text: &str) -> String {
+    format!("\u{1}REASON:{text}")
+}
+
+/// Extract reasoning text from a provider value: plain string, or an
+/// object/array carrying `text`/`content` strings (some OpenAI-compatible
+/// gateways nest it). Empty string when absent.
+fn reasoning_text_from_value(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(reasoning_text_from_value).collect(),
+        Value::Object(_) => ["text", "content"]
+            .iter()
+            .filter_map(|k| v.get(*k))
+            .map(reasoning_text_from_value)
+            .collect(),
+        _ => String::new(),
+    }
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -292,10 +319,17 @@ pub fn parse_openai_reply(v: &Value) -> AssistantReply {
         .and_then(|u| u.get("total_tokens"))
         .and_then(|t| t.as_u64())
         .map(|n| n as usize);
+    let reasoning = ["reasoning_content", "reasoning"]
+        .iter()
+        .filter_map(|k| msg.get(*k))
+        .map(reasoning_text_from_value)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
     AssistantReply {
         text,
         tool_calls,
         usage_tokens: usage,
+        reasoning,
     }
 }
 
@@ -303,20 +337,50 @@ pub fn parse_openai_reply(v: &Value) -> AssistantReply {
 #[derive(Debug, Default)]
 pub(crate) struct OpenAiStreamState {
     pub text: String,
+    pub reasoning: String,
     pub usage_tokens: Option<usize>,
     // index -> (id, name, args_string)
     tool_map: std::collections::BTreeMap<usize, (String, String, String)>,
 }
 
-impl OpenAiStreamState {
-    /// Apply one SSE line; returns the content delta to forward, if any.
-    pub(crate) fn apply_line(&mut self, raw_line: &str) -> Option<String> {
-        let line = raw_line.trim();
-        let data = line.strip_prefix("data:")?.trim();
-        if data == "[DONE]" {
-            return None;
+/// OpenAI-compatible reasoning delta (`reasoning_content`, else `reasoning`).
+fn openai_reasoning_delta(delta: &Value) -> Option<String> {
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(v) = delta.get(key) {
+            let text = reasoning_text_from_value(v);
+            if !text.is_empty() {
+                return Some(text);
+            }
         }
-        let v: Value = serde_json::from_str(data).ok()?;
+    }
+    None
+}
+
+impl OpenAiStreamState {
+    /// Apply one SSE line; returns the content delta to forward, if any
+    /// (legacy single-value form; reasoning markers are dropped here —
+    /// use [`Self::apply_line_multi`] to forward them).
+    pub(crate) fn apply_line(&mut self, raw_line: &str) -> Option<String> {
+        self.apply_line_multi(raw_line)
+            .into_iter()
+            .find(|s| !s.starts_with('\u{1}'))
+    }
+
+    /// Apply one SSE line; returns every channel message to forward, in
+    /// order: a `\u{1}REASON:<text>` marker for a reasoning delta and/or the
+    /// plain content delta.
+    pub(crate) fn apply_line_multi(&mut self, raw_line: &str) -> Vec<String> {
+        let line = raw_line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            return Vec::new();
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            return Vec::new();
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return Vec::new();
+        };
         if let Some(u) = v
             .get("usage")
             .and_then(|u| u.get("total_tokens"))
@@ -324,14 +388,21 @@ impl OpenAiStreamState {
         {
             self.usage_tokens = Some(u as usize);
         }
-        let delta = v
+        let Some(delta) = v
             .get("choices")
             .and_then(|c| c.get(0))
-            .and_then(|c| c.get("delta"))?;
-        let mut forwarded: Option<String> = None;
+            .and_then(|c| c.get("delta"))
+        else {
+            return Vec::new();
+        };
+        let mut forwarded: Vec<String> = Vec::new();
+        if let Some(reasoning) = openai_reasoning_delta(delta) {
+            self.reasoning.push_str(&reasoning);
+            forwarded.push(reasoning_marker(&reasoning));
+        }
         if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
             self.text.push_str(content);
-            forwarded = Some(content.to_string());
+            forwarded.push(content.to_string());
         }
         if let Some(arr) = delta.get("tool_calls").and_then(|a| a.as_array()) {
             for tc in arr {
@@ -380,6 +451,7 @@ impl OpenAiStreamState {
             text: self.text,
             tool_calls,
             usage_tokens: self.usage_tokens,
+            reasoning: self.reasoning,
         }
     }
 }
@@ -401,14 +473,14 @@ async fn complete_openai_stream(
         buffer.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buffer.find('\n') {
             let line: String = buffer.drain(..=nl).collect();
-            if let Some(text) = parse_openai_sse_line(&line, &mut state) {
+            for text in state.apply_line_multi(&line) {
                 let _ = tx.send(text).await;
             }
         }
     }
     // Flush a trailing line with no newline (parity with Anthropic/Gemini).
     if !buffer.is_empty() {
-        if let Some(text) = parse_openai_sse_line(&buffer, &mut state) {
+        for text in state.apply_line_multi(&buffer) {
             let _ = tx.send(text).await;
         }
     }
@@ -481,6 +553,7 @@ struct AnthropicBlock {
 #[derive(Debug, Default)]
 pub(crate) struct AnthropicStreamState {
     pub text: String,
+    pub reasoning: String,
     pub input_tokens: Option<usize>,
     pub output_tokens: Option<usize>,
     pub finished: bool,
@@ -488,14 +561,27 @@ pub(crate) struct AnthropicStreamState {
 }
 
 impl AnthropicStreamState {
-    /// Apply one SSE line; returns text_delta payload to forward, if any.
+    /// Apply one SSE line; returns text_delta payload to forward, if any
+    /// (legacy single-value form; reasoning markers are dropped here —
+    /// use [`Self::apply_line_multi`] to forward them).
     pub(crate) fn apply_line(&mut self, raw_line: &str) -> Option<String> {
+        self.apply_line_multi(raw_line)
+            .into_iter()
+            .find(|s| !s.starts_with('\u{1}'))
+    }
+
+    /// Apply one SSE line; returns every channel message to forward: a
+    /// `\u{1}REASON:<text>` marker for `thinking_delta`, else the plain
+    /// text delta.
+    pub(crate) fn apply_line_multi(&mut self, raw_line: &str) -> Vec<String> {
         let line = raw_line.trim();
         let data = line.strip_prefix("data:").map(|d| d.trim()).unwrap_or(line);
         if data.is_empty() || data == "[DONE]" {
-            return None;
+            return Vec::new();
         }
-        let v: Value = serde_json::from_str(data).ok()?;
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return Vec::new();
+        };
         match v.get("type").and_then(|t| t.as_str()) {
             Some("message_start") => {
                 let usage = v
@@ -544,7 +630,19 @@ impl AnthropicStreamState {
                         Some("text_delta") => {
                             let t = delta.get("text").and_then(|t| t.as_str()).unwrap_or("");
                             self.text.push_str(t);
-                            return Some(t.to_string());
+                            return vec![t.to_string()];
+                        }
+                        Some("thinking_delta") => {
+                            let t = delta
+                                .get("thinking")
+                                .and_then(|t| t.as_str())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| delta.get("text").and_then(|t| t.as_str()))
+                                .unwrap_or("");
+                            if !t.is_empty() {
+                                self.reasoning.push_str(t);
+                                return vec![reasoning_marker(t)];
+                            }
                         }
                         Some("input_json_delta") => {
                             let frag = delta
@@ -572,7 +670,7 @@ impl AnthropicStreamState {
             }
             _ => {}
         }
-        None
+        Vec::new()
     }
 
     pub(crate) fn finish(self) -> AssistantReply {
@@ -604,6 +702,7 @@ impl AnthropicStreamState {
             text: self.text,
             tool_calls,
             usage_tokens,
+            reasoning: self.reasoning,
         }
     }
 }
@@ -635,13 +734,13 @@ async fn complete_anthropic_stream(
         buffer.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buffer.find('\n') {
             let line: String = buffer.drain(..=nl).collect();
-            if let Some(text) = parse_anthropic_sse_line(&line, &mut state) {
+            for text in state.apply_line_multi(&line) {
                 let _ = tx.send(text).await;
             }
         }
     }
     if !buffer.is_empty() {
-        if let Some(text) = parse_anthropic_sse_line(&buffer, &mut state) {
+        for text in state.apply_line_multi(&buffer) {
             let _ = tx.send(text).await;
         }
     }
@@ -687,12 +786,25 @@ async fn complete_anthropic(
         return complete_anthropic_stream(resp, tx).await;
     }
     let v: Value = resp.json().await.context("parse Anthropic response")?;
+    Ok(parse_anthropic_reply(&v))
+}
+
+/// Pure Anthropic non-streaming reply parser (`thinking` blocks -> reasoning).
+pub fn parse_anthropic_reply(v: &Value) -> AssistantReply {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     if let Some(blocks) = v.get("content").and_then(|c| c.as_array()) {
         for b in blocks {
             match b.get("type").and_then(|t| t.as_str()) {
                 Some("text") => text.push_str(b.get("text").and_then(|t| t.as_str()).unwrap_or("")),
+                Some("thinking") => reasoning.push_str(
+                    b.get("thinking")
+                        .and_then(|t| t.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| b.get("text").and_then(|t| t.as_str()))
+                        .unwrap_or(""),
+                ),
                 Some("tool_use") => tool_calls.push(ToolCall {
                     id: b
                         .get("id")
@@ -720,11 +832,12 @@ async fn complete_anthropic(
                 .and_then(|t| t.as_u64()),
         )
         .map(|(a, b)| (a + b) as usize);
-    Ok(AssistantReply {
+    AssistantReply {
         text,
         tool_calls,
         usage_tokens: usage,
-    })
+        reasoning,
+    }
 }
 
 // ---------------- Gemini ----------------
@@ -774,6 +887,7 @@ fn gemini_convert(messages: &[ChatMessage]) -> (String, Vec<Value>) {
 #[derive(Debug, Default)]
 pub(crate) struct GeminiStreamState {
     pub text: String,
+    pub reasoning: String,
     pub usage_tokens: Option<usize>,
     calls: Vec<(String, Value)>,
 }
@@ -803,6 +917,14 @@ impl GeminiStreamState {
             .and_then(|p| p.as_array())
         {
             for part in parts {
+                // `thought` parts are reasoning, not main text: accumulate
+                // them separately (Runner forwards one post-complete marker).
+                if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                    if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                        self.reasoning.push_str(t);
+                    }
+                    continue;
+                }
                 if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
                     self.text.push_str(t);
                     delta_text.push_str(t);
@@ -849,6 +971,7 @@ impl GeminiStreamState {
             text: self.text,
             tool_calls,
             usage_tokens: self.usage_tokens,
+            reasoning: self.reasoning,
         }
     }
 }
@@ -918,6 +1041,7 @@ async fn complete_gemini(
     }
     let v: Value = resp.json().await.context("parse Gemini response")?;
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     if let Some(parts) = v
         .get("candidates")
@@ -927,6 +1051,12 @@ async fn complete_gemini(
         .and_then(|p| p.as_array())
     {
         for part in parts {
+            if part.get("thought").and_then(|t| t.as_bool()) == Some(true) {
+                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                    reasoning.push_str(t);
+                }
+                continue;
+            }
             if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
                 text.push_str(t);
             }
@@ -948,6 +1078,7 @@ async fn complete_gemini(
         text,
         tool_calls,
         usage_tokens: None,
+        reasoning,
     })
 }
 
@@ -1078,6 +1209,58 @@ mod tests {
         assert_eq!(r.tool_calls[0].id, "call_1");
         assert_eq!(r.tool_calls[0].name, "shell");
         assert_eq!(r.tool_calls[0].arguments["command"], "ls");
+    }
+    #[test]
+    fn openai_reasoning_delta_emits_marker_and_accumulates() {
+        let mut st = OpenAiStreamState::default();
+        let out = st.apply_line_multi(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}",
+        );
+        assert_eq!(out, vec![reasoning_marker("think ")]);
+        assert_eq!(st.reasoning, "think ");
+        assert!(st.text.is_empty());
+        // Legacy `reasoning` field name works too, and content still flows.
+        let out = st.apply_line_multi(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"more\",\"content\":\"hi\"}}]}",
+        );
+        assert_eq!(out, vec![reasoning_marker("more"), "hi".to_string()]);
+        // Single-value legacy form drops the marker, keeps the content.
+        let mut st2 = OpenAiStreamState::default();
+        assert_eq!(
+            st2.apply_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"x\"}}]}"),
+            None
+        );
+        let r = st.finish();
+        assert_eq!(r.reasoning, "think more");
+        assert_eq!(r.text, "hi");
+        // Non-streaming reply parser surfaces reasoning_content.
+        let v = json!({"choices":[{"message":{"content":"hi","reasoning_content":"because"}}]});
+        let r = parse_openai_reply(&v);
+        assert_eq!(r.reasoning, "because");
+        assert_eq!(r.text, "hi");
+    }
+    #[test]
+    fn anthropic_thinking_delta_emits_marker_and_accumulates() {
+        let mut st = AnthropicStreamState::default();
+        let out = st.apply_line_multi(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ponder \"}}",
+        );
+        assert_eq!(out, vec![reasoning_marker("ponder ")]);
+        assert_eq!(st.reasoning, "ponder ");
+        assert!(st.text.is_empty());
+        let out = st.apply_line_multi(
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ans\"}}",
+        );
+        assert_eq!(out, vec!["ans".to_string()]);
+        let r = st.finish();
+        assert_eq!(r.reasoning, "ponder ");
+        assert_eq!(r.text, "ans");
+        // Non-streaming reply parser surfaces thinking blocks.
+        let v =
+            json!({"content":[{"type":"thinking","thinking":"deep"},{"type":"text","text":"hi"}]});
+        let r = parse_anthropic_reply(&v);
+        assert_eq!(r.reasoning, "deep");
+        assert_eq!(r.text, "hi");
     }
     #[test]
     fn reasoning_controls_openai_and_anthropic() {

@@ -194,7 +194,46 @@ pub fn group_num(gid: &str) -> u32 {
     })
 }
 
+/// 1-based per-level ordinal of `gid`: its position among the groups in
+/// `reg.groups` whose parent agent is at the same level as `gid`'s parent,
+/// sorted by `(group_num(gid), gid)`. This restarts at G1 on every level, so
+/// a group whose global id ends in e.g. 94 is G1/G2/... within its level
+/// instead of G94. A group's parent level is `reg.agents[parent].level`,
+/// falling back to `fallback_parent_level` (the calling agent's
+/// `level - 1`) when the parent record is missing. A `gid` with no group
+/// record is ranked as a synthetic member of its fallback bucket so the
+/// missing-record branch in `naming_of` still gets a stable ordinal.
+fn per_level_group_ordinal(reg: &Registry, gid: &str, fallback_parent_level: u32) -> u32 {
+    let parent_level = |group: &crate::agent::JobGroup| {
+        reg.agents
+            .get(&group.parent_agent)
+            .map(|a| a.level)
+            .unwrap_or(fallback_parent_level)
+    };
+    let target_parent_level = reg
+        .groups
+        .get(gid)
+        .map(|g| parent_level(g))
+        .unwrap_or(fallback_parent_level);
+    let mut gids: Vec<&str> = reg
+        .groups
+        .iter()
+        .filter(|(_, g)| parent_level(g) == target_parent_level)
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !gids.contains(&gid) {
+        gids.push(gid);
+    }
+    gids.sort_by(|a, b| group_num(a).cmp(&group_num(b)).then_with(|| a.cmp(b)));
+    gids.iter()
+        .position(|g| *g == gid)
+        .map(|p| u32::try_from(p).unwrap_or(u32::MAX).saturating_add(1))
+        .unwrap_or(1)
+}
+
 /// `(level, groupnum, idx)` for an agent, or `None` for an unknown id.
+/// `groupnum` is the per-level ordinal from [`per_level_group_ordinal`]
+/// (0 for the root and for plain, non-group agents).
 fn naming_of(reg: &Registry, agent_id: &str) -> Option<(u32, u32, u32)> {
     let agent = reg.agents.get(agent_id)?;
     let level = agent.level;
@@ -203,7 +242,9 @@ fn naming_of(reg: &Registry, agent_id: &str) -> Option<(u32, u32, u32)> {
         return Some((level, 0, 0));
     }
     if let Some(gid) = &agent.job_group {
-        let groupnum = group_num(gid);
+        // Per-level ordinal (G1, G2, ... within this parent level), not the
+        // global `group_num(gid)` counter embedded in the id.
+        let groupnum = per_level_group_ordinal(reg, gid, level.saturating_sub(1));
         let mut siblings: Vec<&crate::agent::AgentState> = reg
             .agents
             .values()
@@ -316,8 +357,9 @@ pub fn display_label(reg: &Registry, agent_id: &str) -> String {
     }
 }
 
-/// Full display label: `"L{lvl}G{groupnum}A{idx}"` (main root is `"L0G0A0"`;
-/// an unknown id is `"L?G?A?"`).
+/// Full display label: `"L{lvl}G{groupnum}A{idx}"`, where `groupnum` is the
+/// per-level group ordinal (so it restarts at G1 on every level; main root is
+/// `"L0G0A0"` and plain agents use G0; an unknown id is `"L?G?A?"`).
 pub fn display_full(reg: &Registry, agent_id: &str) -> String {
     match naming_of(reg, agent_id) {
         Some((lvl, gnum, idx)) => format!("L{lvl}G{gnum}A{idx}"),
@@ -892,13 +934,41 @@ fn agent_box_w(label: &str) -> i32 {
     (2 + 1 + n + 1).max(7)
 }
 
-/// Labels derivable from entries alone (no registry): root/lead `A0`, group
-/// peers by role index (adjusted when the lead is `peers[0]`), plain children
-/// `A{1+pos}` among plain siblings in creation-proxy order.
-fn compute_labels(agents: &[&SubtreeEntry]) -> HashMap<String, String> {
+/// Labels derivable from entries alone (no registry), all keyed by agent id
+/// except `group_ordinals`, which is keyed by raw gid.
+struct ComputedLabels {
+    /// Short labels: root/lead `A0`, group peers by role index (adjusted
+    /// when the lead is `peers[0]`), plain children `A{1+pos}`.
+    short: HashMap<String, String>,
+    /// Full labels `L{depth}G{ordinal}A{idx}` (root is `L0G0A0`, plain
+    /// agents use G0), mirroring `display_full`.
+    full: HashMap<String, String>,
+    /// Per-depth group ordinals: gid -> 1-based ordinal among the boundary
+    /// gids at that boundary's depth, sorted by `(group_num(gid), gid)`.
+    group_ordinals: HashMap<String, u32>,
+}
+
+/// Compute short/full labels and per-depth group ordinals from entries
+/// alone. Boundary entries sit at `parent_depth + 1`, so grouping their
+/// gids by `depth` and sorting by `(group_num(gid), gid)` gives the same
+/// per-level ordinal as the registry-based `naming_of`: G1, G2, ... restart
+/// on every depth instead of leaking the global counter out of the gid
+/// (e.g. G94/G105). Agent gids with no boundary entry are ranked among
+/// their own depth (merged with that depth's boundary gids) so they still
+/// get a per-level ordinal rather than the global `group_num`.
+fn compute_labels(entries: &[SubtreeEntry]) -> ComputedLabels {
+    // Dedupe agents first-wins by id, as both layout callers do.
+    let mut seen_agents: HashSet<&str> = HashSet::new();
+    let mut agents: Vec<&SubtreeEntry> = Vec::new();
+    for e in entries {
+        if e.role != GraphRole::Boundary && seen_agents.insert(e.id.as_str()) {
+            agents.push(e);
+        }
+    }
+
     let mut by_gid: HashMap<&str, Vec<&SubtreeEntry>> = HashMap::new();
     let mut plain_by_parent: HashMap<&str, Vec<&SubtreeEntry>> = HashMap::new();
-    for e in agents {
+    for e in agents.iter().copied() {
         if let Some(gid) = e.job_group.as_deref() {
             by_gid.entry(gid).or_default().push(e);
         }
@@ -912,8 +982,8 @@ fn compute_labels(agents: &[&SubtreeEntry]) -> HashMap<String, String> {
         sibs.sort_by(|a, b| creation_key(a).cmp(&creation_key(b)));
     }
 
-    let mut labels: HashMap<String, String> = HashMap::new();
-    for e in agents {
+    let mut short: HashMap<String, String> = HashMap::new();
+    for e in agents.iter().copied() {
         let label = if e.role == GraphRole::Root {
             "A0".to_string()
         } else if let Some(gid) = e.job_group.as_deref() {
@@ -964,9 +1034,68 @@ fn compute_labels(agents: &[&SubtreeEntry]) -> HashMap<String, String> {
         } else {
             "A0".to_string()
         };
-        labels.insert(e.id.clone(), label);
+        short.insert(e.id.clone(), label);
     }
-    labels
+
+    // Per-depth group ordinals from boundary entries (depth = parent+1).
+    let mut gids_by_depth: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    let mut boundary_gids: HashSet<String> = HashSet::new();
+    for e in entries.iter().filter(|e| e.role == GraphRole::Boundary) {
+        let gid = gid_ref(e).to_string();
+        boundary_gids.insert(gid.clone());
+        gids_by_depth.entry(e.depth).or_default().insert(gid);
+    }
+    for e in agents.iter().copied() {
+        if let Some(gid) = e.job_group.as_deref() {
+            if !boundary_gids.contains(gid) {
+                gids_by_depth
+                    .entry(e.depth)
+                    .or_default()
+                    .insert(gid.to_string());
+            }
+        }
+    }
+    let mut group_ordinals: HashMap<String, u32> = HashMap::new();
+    for gids in gids_by_depth.values() {
+        let mut sorted: Vec<&str> = gids.iter().map(String::as_str).collect();
+        sorted.sort_by(|a, b| group_num(a).cmp(&group_num(b)).then_with(|| a.cmp(b)));
+        for (i, gid) in sorted.iter().enumerate() {
+            group_ordinals.insert(
+                (*gid).to_string(),
+                u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+            );
+        }
+    }
+
+    let mut full: HashMap<String, String> = HashMap::new();
+    for e in agents.iter().copied() {
+        let label = short
+            .get(e.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| "A0".to_string());
+        let full_label = if e.role == GraphRole::Root {
+            "L0G0A0".to_string()
+        } else {
+            let idx: u32 = label
+                .strip_prefix('A')
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let gnum = e
+                .job_group
+                .as_deref()
+                .and_then(|gid| group_ordinals.get(gid))
+                .copied()
+                .unwrap_or(0);
+            format!("L{}G{gnum}A{idx}", e.depth)
+        };
+        full.insert(e.id.clone(), full_label);
+    }
+
+    ComputedLabels {
+        short,
+        full,
+        group_ordinals,
+    }
 }
 
 struct Frag {
@@ -1008,7 +1137,9 @@ impl<'a> LayoutBuilder<'a> {
         boundaries.sort_by(|a, b| a.id.cmp(&b.id));
         let boundary_gids: HashSet<&str> = boundaries.iter().map(|b| gid_ref(b)).collect();
         let agent_refs: Vec<&SubtreeEntry> = agents.values().copied().collect();
-        let labels = compute_labels(&agent_refs);
+        // layout_graph2 boxes carry short labels only; full/ordinals are
+        // computed here too (same entry-based pass layout_graph3 uses).
+        let labels = compute_labels(entries).short;
         // Root: explicit Root role, else a depth-0 parentless agent.
         let mut roots: Vec<&SubtreeEntry> = agent_refs
             .iter()
@@ -1493,7 +1624,8 @@ pub struct AgentSlot {
 /// One simple group box in the flat v3 layout. The integrator draws the
 /// `G{num}` title (plus worker count) on the top border row; there is no
 /// title row inside the box. `gid` is the raw job-group id (also the id used
-/// for the group in `GraphLayout3::edges`).
+/// for the group in `GraphLayout3::edges`); `num` is the per-depth ordinal
+/// of that gid (restarting at G1 on every depth), not `group_num(gid)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSlot {
     pub gid: String,
@@ -1529,20 +1661,38 @@ fn slot_label(labels: &HashMap<String, String>, id: &str) -> String {
     labels.get(id).cloned().unwrap_or_else(|| "A0".to_string())
 }
 
-fn full_label_for(entry: &SubtreeEntry, label: &str) -> String {
-    let idx: u32 = label
-        .strip_prefix('A')
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let gnum = entry.job_group.as_deref().map(group_num).unwrap_or(0);
-    format!("L{}G{gnum}A{idx}", entry.depth)
+fn full_label_for(
+    entry: &SubtreeEntry,
+    label: &str,
+    full_labels: &HashMap<String, String>,
+) -> String {
+    // Primary source is `compute_labels`' per-depth ordinal map (root
+    // `L0G0A0`, plain G0); the fallback only covers an entry that was not
+    // in the slice passed to `compute_labels`, which layout callers avoid.
+    match full_labels.get(entry.id.as_str()) {
+        Some(full) => full.clone(),
+        None if entry.role == GraphRole::Root => "L0G0A0".to_string(),
+        None => {
+            let idx: u32 = label
+                .strip_prefix('A')
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            format!("L{}G0A{idx}", entry.depth)
+        }
+    }
 }
 
-fn make_slot(entry: &SubtreeEntry, labels: &HashMap<String, String>, x: i32, y: i32) -> AgentSlot {
+fn make_slot(
+    entry: &SubtreeEntry,
+    labels: &HashMap<String, String>,
+    full_labels: &HashMap<String, String>,
+    x: i32,
+    y: i32,
+) -> AgentSlot {
     let label = slot_label(labels, &entry.id);
     AgentSlot {
         w: agent_slot_w(&label),
-        full: full_label_for(entry, &label),
+        full: full_label_for(entry, &label, full_labels),
         id: entry.id.clone(),
         label,
         role: entry.role,
@@ -1602,8 +1752,11 @@ pub fn layout_graph3(entries: &[SubtreeEntry]) -> GraphLayout3 {
             by_id.entry(e.id.as_str()).or_insert(e);
         }
     }
-    let agent_refs: Vec<&SubtreeEntry> = by_id.values().copied().collect();
-    let labels = compute_labels(&agent_refs);
+    let ComputedLabels {
+        short: labels,
+        full: full_labels,
+        group_ordinals,
+    } = compute_labels(entries);
     let boundary_gids: HashSet<&str> = boundary_by_id.values().map(|b| gid_ref(b)).collect();
 
     let mut boundaries: Vec<&SubtreeEntry> = boundary_by_id.values().copied().collect();
@@ -1729,7 +1882,7 @@ pub fn layout_graph3(entries: &[SubtreeEntry]) -> GraphLayout3 {
             .collect();
         plain.sort_by(|a, b| a.id.cmp(&b.id));
         for e in plain {
-            let slot = make_slot(e, &labels, cursor, y);
+            let slot = make_slot(e, &labels, &full_labels, cursor, y);
             cursor = cursor.saturating_add(slot.w).saturating_add(V3_SLOT_GAP_X);
             slots.insert(slot.id.clone(), slot);
         }
@@ -1739,21 +1892,23 @@ pub fn layout_graph3(entries: &[SubtreeEntry]) -> GraphLayout3 {
                 let lead_w = agent_slot_w(&slot_label(&labels, &plan.lead_id));
                 let lead_x = gx.saturating_add((plan.w - lead_w) / 2);
                 if let Some(entry) = by_id.get(plan.lead_id.as_str()) {
-                    let slot = make_slot(entry, &labels, lead_x, y.saturating_add(1));
+                    let slot = make_slot(entry, &labels, &full_labels, lead_x, y.saturating_add(1));
                     slots.insert(slot.id.clone(), slot);
                 }
             }
             let mut px = gx.saturating_add(V3_GROUP_PAD_X);
             for pid in &plan.peer_ids {
                 if let Some(entry) = by_id.get(pid.as_str()) {
-                    let slot = make_slot(entry, &labels, px, y.saturating_add(5));
+                    let slot = make_slot(entry, &labels, &full_labels, px, y.saturating_add(5));
                     px = px.saturating_add(slot.w).saturating_add(V3_PEER_GAP_X);
                     slots.insert(slot.id.clone(), slot);
                 }
             }
             layout.groups.push(GroupSlot {
                 gid: plan.gid.clone(),
-                num: group_num(&plan.gid),
+                // Per-depth ordinal (G1, G2, ... at this boundary depth),
+                // not the global counter embedded in the gid.
+                num: group_ordinals.get(&plan.gid).copied().unwrap_or(0),
                 state: plan.state,
                 rect: Rect2 {
                     x: gx,
@@ -2389,11 +2544,13 @@ mod tests {
         assert_eq!(display_label(&reg, "main"), "A0");
         assert_eq!(display_full(&reg, "main"), "L0G0A0");
         assert_eq!(display_label(&reg, "mon"), "A0");
-        assert_eq!(display_full(&reg, "mon"), "L1G3A0");
+        // Per-level ordinal: group-3 is the only group whose parent is at
+        // level 0, so it is G1 here (not the global G3 from its gid).
+        assert_eq!(display_full(&reg, "mon"), "L1G1A0");
         assert_eq!(display_label(&reg, "p1"), "A1");
-        assert_eq!(display_full(&reg, "p1"), "L1G3A1");
+        assert_eq!(display_full(&reg, "p1"), "L1G1A1");
         assert_eq!(display_label(&reg, "p2"), "A2");
-        assert_eq!(display_full(&reg, "p2"), "L1G3A2");
+        assert_eq!(display_full(&reg, "p2"), "L1G1A2");
         // agent-3 created earlier -> A1; agent-9 later -> A2 (group members excluded).
         assert_eq!(display_label(&reg, "agent-3"), "A1");
         assert_eq!(display_full(&reg, "agent-3"), "L1G0A1");
@@ -2411,7 +2568,8 @@ mod tests {
         reg_agent(&mut reg, "solo", 1, Some("main"), Some("group-7"), false, 2);
         add_group(&mut reg, "group-7", "main", None, &["solo"]);
         assert_eq!(display_label(&reg, "solo"), "A0");
-        assert_eq!(display_full(&reg, "solo"), "L1G7A0");
+        // solo's full label is asserted below, after group-1 is added: the
+        // per-level ordinal depends on which same-level groups exist.
 
         // Nested: p1 (in group-1) delegates group-2; members are level 2.
         reg_agent(&mut reg, "mon1", 1, Some("main"), Some("group-1"), true, 3);
@@ -2421,10 +2579,88 @@ mod tests {
         reg_agent(&mut reg, "np1", 2, Some("p1"), Some("group-2"), false, 6);
         reg_agent(&mut reg, "np2", 2, Some("p1"), Some("group-2"), false, 7);
         add_group(&mut reg, "group-2", "p1", Some("mon2"), &["np1", "np2"]);
-        assert_eq!(display_full(&reg, "mon2"), "L2G2A0");
-        assert_eq!(display_full(&reg, "np1"), "L2G2A1");
-        assert_eq!(display_full(&reg, "np2"), "L2G2A2");
+        // group-2 is the only group whose parent (p1) is at level 1, so the
+        // ordinal restarts at G1 on this level (not the global G2).
+        assert_eq!(display_full(&reg, "mon2"), "L2G1A0");
+        assert_eq!(display_full(&reg, "np1"), "L2G1A1");
+        assert_eq!(display_full(&reg, "np2"), "L2G1A2");
         assert_eq!(display_label(&reg, "p1"), "A1");
+        assert_eq!(display_full(&reg, "p1"), "L1G1A1");
+        // Per-level ordinal: at parent level 0 the groups sorted by
+        // (group_num, gid) are group-1 (G1) then group-7 (G2) -- not G7.
+        assert_eq!(display_full(&reg, "solo"), "L1G2A0");
+    }
+
+    #[test]
+    fn naming_per_level_group_ordinals_restart() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        // Two groups at the same level (both delegated by main, level 0):
+        // per-level ordinals are G1/G2 regardless of the global numbers
+        // embedded in the gids (94 and 105).
+        reg_agent(
+            &mut reg,
+            "mon94",
+            1,
+            Some("main"),
+            Some("group-94"),
+            true,
+            2,
+        );
+        reg_agent(&mut reg, "p94", 1, Some("main"), Some("group-94"), false, 3);
+        add_group(&mut reg, "group-94", "main", Some("mon94"), &["p94"]);
+        reg_agent(
+            &mut reg,
+            "mon105",
+            1,
+            Some("main"),
+            Some("group-105"),
+            true,
+            4,
+        );
+        reg_agent(
+            &mut reg,
+            "p105",
+            1,
+            Some("main"),
+            Some("group-105"),
+            false,
+            5,
+        );
+        add_group(&mut reg, "group-105", "main", Some("mon105"), &["p105"]);
+        // A group at the next level (delegated by p105, level 1) restarts
+        // at G1 even though its gid number is 999.
+        reg_agent(
+            &mut reg,
+            "mon999",
+            2,
+            Some("p105"),
+            Some("group-999"),
+            true,
+            6,
+        );
+        reg_agent(
+            &mut reg,
+            "p999",
+            2,
+            Some("p105"),
+            Some("group-999"),
+            false,
+            7,
+        );
+        add_group(&mut reg, "group-999", "p105", Some("mon999"), &["p999"]);
+        // Plain (non-group) agents keep their A{1+pos} labels with G0.
+        reg_agent(&mut reg, "plain1", 1, Some("main"), None, false, 8);
+
+        assert_eq!(display_full(&reg, "mon94"), "L1G1A0");
+        assert_eq!(display_full(&reg, "p94"), "L1G1A1");
+        assert_eq!(display_label(&reg, "mon105"), "A0");
+        assert_eq!(display_full(&reg, "mon105"), "L1G2A0");
+        assert_eq!(display_full(&reg, "p105"), "L1G2A1");
+        assert_eq!(display_full(&reg, "mon999"), "L2G1A0");
+        assert_eq!(display_full(&reg, "p999"), "L2G1A1");
+        assert_eq!(display_label(&reg, "plain1"), "A1");
+        assert_eq!(display_full(&reg, "plain1"), "L1G0A1");
     }
 
     #[test]
@@ -2751,6 +2987,9 @@ mod tests {
                 );
             }
         }
+        // No duplicate agent slots, and every group member appears exactly
+        // once across all groups (claimed by a single group, one slot).
+        let mut seen_members: HashSet<String> = HashSet::new();
         for g in &layout.groups {
             assert!(!g.lead_id.is_empty() || g.member_ids.is_empty());
             if g.member_ids.len() > 1 {
@@ -2759,7 +2998,24 @@ mod tests {
                 assert_eq!(g.rect.h, 5, "group {} height lead only", g.gid);
             }
             for mid in &g.member_ids {
+                assert!(
+                    seen_members.insert(mid.clone()),
+                    "member {} claimed by more than one group",
+                    mid
+                );
+                assert_eq!(
+                    layout.agents.iter().filter(|a| a.id == *mid).count(),
+                    1,
+                    "member {} must have exactly one slot",
+                    mid
+                );
                 let s = slot_by_id(layout, mid);
+                assert!(
+                    s.x >= g.rect.x && s.x + s.w <= g.rect.x + g.rect.w,
+                    "member {} outside x-range of group {}",
+                    mid,
+                    g.gid
+                );
                 assert!(
                     s.x >= g.rect.x
                         && s.y >= g.rect.y
@@ -2848,7 +3104,8 @@ mod tests {
         assert_layout3_invariants(&layout);
 
         let group = group_by_gid(&layout, "group-3");
-        assert_eq!(group.num, 3);
+        // Per-depth ordinal: sole group at depth 1, so G1 (not global G3).
+        assert_eq!(group.num, 1);
         assert_eq!(group.state, JobGroupState::Running);
         assert_eq!(group.lead_id, "mon");
         assert_eq!(group.member_ids, vec!["mon", "p1", "p2"]);
@@ -2865,16 +3122,16 @@ mod tests {
         let lead = slot_by_id(&layout, "mon");
         assert_eq!((lead.x, lead.y), (6, 6));
         assert_eq!(lead.label, "A0");
-        assert_eq!(lead.full, "L1G3A0");
+        assert_eq!(lead.full, "L1G1A0");
         let p1 = slot_by_id(&layout, "p1");
         let p2 = slot_by_id(&layout, "p2");
         assert_eq!(
             (p1.x, p1.y, p1.label.as_str(), p1.full.as_str()),
-            (2, 10, "A1", "L1G3A1")
+            (2, 10, "A1", "L1G1A1")
         );
         assert_eq!(
             (p2.x, p2.y, p2.label.as_str(), p2.full.as_str()),
-            (10, 10, "A2", "L1G3A2")
+            (10, 10, "A2", "L1G1A2")
         );
 
         assert_eq!(
@@ -2924,6 +3181,13 @@ mod tests {
         assert_eq!(slot_by_id(&layout, "np1").depth, 2);
         assert_eq!(slot_by_id(&layout, "mon2").label, "A0");
         assert_eq!(slot_by_id(&layout, "np1").label, "A1");
+        // Per-depth ordinals restart: sole group at depth 1 and sole group
+        // at depth 2 are both G1 in GroupSlot.num and in AgentSlot.full.
+        assert_eq!(outer.num, 1);
+        assert_eq!(inner.num, 1);
+        assert_eq!(slot_by_id(&layout, "mon1").full, "L1G1A0");
+        assert_eq!(slot_by_id(&layout, "mon2").full, "L2G1A0");
+        assert_eq!(slot_by_id(&layout, "np1").full, "L2G1A1");
         // Plain agents at a depth come before groups at that depth.
         assert_eq!(slot_by_id(&layout, "pplain").x, 0);
         assert_eq!(inner.rect.x, 9);
@@ -3004,8 +3268,13 @@ mod tests {
         assert_eq!(gids, vec!["group-10", "group-2"]);
         let first = group_by_gid(&layout, "group-10");
         let second = group_by_gid(&layout, "group-2");
-        assert_eq!(first.num, 10);
-        assert_eq!(second.num, 2);
+        // Placement order above is lexicographic by gid, but GroupSlot.num
+        // is the per-depth ordinal sorted by (group_num, gid): group-2 is
+        // G1 and group-10 is G2 at this depth (not global 2/10).
+        assert_eq!(first.num, 2);
+        assert_eq!(second.num, 1);
+        assert_eq!(slot_by_id(&layout, "mon10").full, "L1G2A0");
+        assert_eq!(slot_by_id(&layout, "mon2").full, "L1G1A0");
         assert_eq!(first.rect.x, 0);
         assert_eq!(second.rect.x, first.rect.x + first.rect.w + 3);
         assert_eq!(first.rect.y, second.rect.y);
@@ -3067,9 +3336,11 @@ mod tests {
         assert_eq!(group.lead_id, "solo");
         assert_eq!(group.member_ids, vec!["solo"]);
         assert_eq!(group.rect.h, 5);
+        // Sole group at depth 1: per-depth ordinal G1 (not global G5).
+        assert_eq!(group.num, 1);
         let solo = slot_by_id(&layout, "solo");
         assert_eq!(solo.label, "A0");
-        assert_eq!(solo.full, "L1G5A0");
+        assert_eq!(solo.full, "L1G1A0");
         assert_eq!(solo.y, group.rect.y + 1);
         assert!(layout
             .edges
@@ -3077,6 +3348,105 @@ mod tests {
         assert!(layout
             .edges
             .contains(&("main".to_string(), "solo".to_string())));
+    }
+
+    #[test]
+    fn layout3_group_num_per_depth_ordinals_restart() {
+        let mut reg = Registry::default();
+        reg_agent(&mut reg, "main", 0, None, None, false, 1);
+        reg_agent(
+            &mut reg,
+            "mon94",
+            1,
+            Some("main"),
+            Some("group-94"),
+            true,
+            2,
+        );
+        reg_agent(&mut reg, "p94", 1, Some("main"), Some("group-94"), false, 3);
+        add_group(&mut reg, "group-94", "main", Some("mon94"), &["p94"]);
+        reg_agent(
+            &mut reg,
+            "mon105",
+            1,
+            Some("main"),
+            Some("group-105"),
+            true,
+            4,
+        );
+        reg_agent(
+            &mut reg,
+            "p105",
+            1,
+            Some("main"),
+            Some("group-105"),
+            false,
+            5,
+        );
+        add_group(&mut reg, "group-105", "main", Some("mon105"), &["p105"]);
+        reg_agent(
+            &mut reg,
+            "mon999",
+            2,
+            Some("p105"),
+            Some("group-999"),
+            true,
+            6,
+        );
+        reg_agent(
+            &mut reg,
+            "p999",
+            2,
+            Some("p105"),
+            Some("group-999"),
+            false,
+            7,
+        );
+        add_group(&mut reg, "group-999", "p105", Some("mon999"), &["p999"]);
+        reg_agent(&mut reg, "plain1", 1, Some("main"), None, false, 8);
+
+        let entries = chat_subtree(&reg, "main");
+        let layout = layout_graph3(&entries);
+        assert_layout3_invariants(&layout);
+
+        // GroupSlot.num is the per-depth ordinal: group-94/group-105 are
+        // G1/G2 at depth 1 regardless of their global gid numbers, and the
+        // depth-2 group restarts at G1.
+        assert_eq!(group_by_gid(&layout, "group-94").num, 1);
+        assert_eq!(group_by_gid(&layout, "group-105").num, 2);
+        assert_eq!(group_by_gid(&layout, "group-999").num, 1);
+        assert_eq!(slot_by_id(&layout, "mon94").full, "L1G1A0");
+        assert_eq!(slot_by_id(&layout, "p94").full, "L1G1A1");
+        assert_eq!(slot_by_id(&layout, "mon105").full, "L1G2A0");
+        assert_eq!(slot_by_id(&layout, "p105").full, "L1G2A1");
+        assert_eq!(slot_by_id(&layout, "mon999").full, "L2G1A0");
+        assert_eq!(slot_by_id(&layout, "p999").full, "L2G1A1");
+        assert_eq!(slot_by_id(&layout, "plain1").label, "A1");
+        assert_eq!(slot_by_id(&layout, "plain1").full, "L1G0A1");
+
+        // No duplicate agent slots: ids unique, each group member exactly
+        // once, and inside its group rect's x-range.
+        assert_eq!(layout.agents.len(), 8);
+        let mut ids: Vec<&str> = layout.agents.iter().map(|a| a.id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), layout.agents.len(), "duplicate agent slot ids");
+        for g in &layout.groups {
+            for mid in &g.member_ids {
+                assert_eq!(
+                    layout.agents.iter().filter(|a| a.id == *mid).count(),
+                    1,
+                    "member {mid} of {} must appear exactly once",
+                    g.gid
+                );
+                let s = slot_by_id(&layout, mid);
+                assert!(
+                    s.x >= g.rect.x && s.x + s.w <= g.rect.x + g.rect.w,
+                    "member {mid} outside x-range of group {}",
+                    g.gid
+                );
+            }
+        }
     }
 
     #[test]

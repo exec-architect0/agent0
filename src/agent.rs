@@ -9,15 +9,73 @@
 use crate::compaction::{
     boot_messages, build_compaction_prompt, deterministic_handoff, HandoffSummary,
 };
-use crate::config::{now_unix, Config, ProviderConfig};
+use crate::config::{now_unix, Config, Protocol, ProviderConfig};
 use crate::notebook::Notebook;
-use crate::provider::{complete, ChatMessage};
+use crate::provider::{complete, ChatMessage, ToolCall};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Mutex};
+
+// ---------------- Per-agent interrupt registry ----------------
+//
+// Each agent id owns an independent watch channel so interrupting/killing
+// one agent never stops its parent or siblings (the old shared parent
+// receiver made a parent interrupt cascade into every child). Spawn paths
+// subscribe to the child's own channel; kill paths signal it.
+
+static INTERRUPTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>> =
+    std::sync::OnceLock::new();
+
+fn interrupts_map() -> &'static std::sync::Mutex<HashMap<String, watch::Sender<bool>>> {
+    INTERRUPTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn lock_interrupts() -> std::sync::MutexGuard<'static, HashMap<String, watch::Sender<bool>>> {
+    interrupts_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Get (creating on first use) the interrupt sender for `agent_id`.
+/// The entry lives for the process lifetime; `send_modify` semantics in
+/// the signal/clear helpers update the value even with no live receiver.
+pub fn interrupt_sender_for(agent_id: &str) -> watch::Sender<bool> {
+    let mut map = lock_interrupts();
+    map.entry(agent_id.to_string())
+        .or_insert_with(|| watch::channel(false).0)
+        .clone()
+}
+
+/// Signal `agent_id`'s own interrupt channel. Returns true when the agent
+/// was registered (value set to `true` even if no receiver is live yet).
+pub fn signal_agent_interrupt(agent_id: &str) -> bool {
+    let map = lock_interrupts();
+    match map.get(agent_id) {
+        Some(tx) => {
+            tx.send_modify(|v| *v = true);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Signal interrupt channels for every registered id in `ids`;
+/// returns how many were registered (and set).
+pub fn signal_agents_interrupt(ids: &[String]) -> usize {
+    ids.iter().filter(|id| signal_agent_interrupt(id)).count()
+}
+
+/// Clear `agent_id`'s interrupt flag (no-op when unregistered). Does not
+/// remove the entry, so receivers subscribed earlier keep working.
+pub fn clear_agent_interrupt(agent_id: &str) {
+    let map = lock_interrupts();
+    if let Some(tx) = map.get(agent_id) {
+        tx.send_modify(|v| *v = false);
+    }
+}
 
 // ---------------- Registry: agents + job groups ----------------
 
@@ -386,6 +444,9 @@ impl Registry {
         a.status = AgentStatus::Killed;
         a.paused_mid_run = false;
         a.last_activity_unix = now_unix();
+        // Stop the live runner (if any) on its own channel. Central here so
+        // kill_agent, kill_group and revert descendants all signal.
+        signal_agent_interrupt(id);
         true
     }
 
@@ -868,6 +929,46 @@ pub struct MessageBoard {
     pub messages: Vec<BoardMessage>,
 }
 
+/// Monitor an agent-to-agent send must route through, if any: a non-lead
+/// group member (peer, not the monitor) may not message its group delegator
+/// (`parent_agent`) directly, and the delegator may not message a non-lead
+/// peer directly — both go via the group monitor. Returns None for every
+/// other pair (including monitor<->anyone, peer<->peer, and groups without
+/// a monitor, which have nothing to route via).
+fn monitor_route_target(reg: &Registry, from: &str, to: &str) -> Option<String> {
+    let from_agent = reg.agents.get(from)?;
+    let to_agent = reg.agents.get(to)?;
+    // Peer -> delegator parent.
+    if !from_agent.is_monitor {
+        if let Some(gid) = &from_agent.job_group {
+            if let Some(g) = reg.groups.get(gid) {
+                if g.parent_agent == to {
+                    if let Some(m) = &g.monitor {
+                        if m != from {
+                            return Some(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Delegator parent -> peer.
+    if !to_agent.is_monitor {
+        if let Some(gid) = &to_agent.job_group {
+            if let Some(g) = reg.groups.get(gid) {
+                if g.parent_agent == from && g.peers.contains(&to_agent.id) {
+                    if let Some(m) = &g.monitor {
+                        if m != to {
+                            return Some(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 impl MessageBoard {
     pub fn load() -> Self {
         let p = board_path();
@@ -892,8 +993,22 @@ impl MessageBoard {
         Ok(())
     }
 
-    /// Allowed: parent<->child, peers in same job group, anyone->own group monitor.
+    /// Allowed: parent<->child, peers in same job group, anyone->own group
+    /// monitor — except a non-lead peer and its group delegator (the group's
+    /// `parent_agent`) may NOT message each other directly; both directions
+    /// route via the group monitor (see [`monitor_route_target`]). A group
+    /// without a monitor has no route target, so direct parent<->peer stays
+    /// allowed there.
     pub fn can_message(&self, from: &str, to: &str, reg: &Registry) -> bool {
+        if monitor_route_target(reg, from, to).is_some() {
+            return false;
+        }
+        Self::can_message_legacy(from, to, reg)
+    }
+
+    /// Pre-scoping relation (parent<->child or same job group) underlying
+    /// [`Self::can_message`] once monitor routing is excluded.
+    fn can_message_legacy(from: &str, to: &str, reg: &Registry) -> bool {
         let (Some(a), Some(b)) = (reg.agents.get(from), reg.agents.get(to)) else {
             return false;
         };
@@ -907,6 +1022,21 @@ impl MessageBoard {
     /// queued to the sender's group monitor (or parent) with `routed_via` set.
     /// Returns the effective recipient id.
     pub fn send(&mut self, from: &str, to: &str, body: &str, reg: &Registry) -> Result<String> {
+        self.send_inner(from, to, body, reg, false)
+    }
+
+    /// `send` implementation. With `bypass_monitor_route` (system
+    /// `[user] ...` notifications only), the peer<->delegator scoping is
+    /// skipped so the intended parent/monitor recipients are reached
+    /// directly; agent-to-agent mail always goes through [`Self::send`].
+    fn send_inner(
+        &mut self,
+        from: &str,
+        to: &str,
+        body: &str,
+        reg: &Registry,
+        bypass_monitor_route: bool,
+    ) -> Result<String> {
         // 11h: unknown target is a hard error BEFORE any reroute (callers
         // resolve lead/parent aliases first; direct callers pass real ids).
         if !reg.agents.contains_key(to) {
@@ -914,7 +1044,20 @@ impl MessageBoard {
         }
         let effective_to;
         let mut routed_via: Option<String> = None;
-        if self.can_message(from, to, reg) {
+        // Peer<->delegator scoping first: both directions go via the group
+        // monitor (parent-as-sender has no monitor_of(parent), so the
+        // generic fallback below would wrongly climb to the grandparent).
+        let monitor_route = if bypass_monitor_route {
+            None
+        } else {
+            monitor_route_target(reg, from, to)
+        };
+        if bypass_monitor_route {
+            effective_to = to.to_string();
+        } else if let Some(monitor) = monitor_route {
+            routed_via = Some(monitor.clone());
+            effective_to = monitor;
+        } else if self.can_message(from, to, reg) {
             effective_to = to.to_string();
         } else {
             // 11h monitor self-trap: a monitor routing cross-group goes via
@@ -1051,7 +1194,13 @@ pub fn notify_user_action(
         if sender == *recipient {
             continue;
         }
-        if board.send(&sender, recipient, &body, reg).is_ok() {
+        // System notification: bypass peer<->delegator monitor routing so
+        // the parent is reached directly (the monitor is a separate
+        // recipient in this same notification).
+        if board
+            .send_inner(&sender, recipient, &body, reg, true)
+            .is_ok()
+        {
             queued += 1;
         }
     }
@@ -1208,6 +1357,7 @@ pub fn revert_from(
             if cand == agent_id || killed_set.contains(&cand) {
                 continue;
             }
+            // kill_agent_in_place signals the agent's own interrupt channel.
             if ancestor_chain_contains(reg, &cand, &killed_set) && reg.kill_agent_in_place(&cand) {
                 killed_descendants.push(cand);
             }
@@ -1226,7 +1376,10 @@ pub fn revert_from(
     );
     for recipient in &recipients {
         if recipient != agent_id {
-            let _ = board.send(agent_id, recipient, &body, reg);
+            // System notification (see notify_user_action): direct to the
+            // snapshot parent/monitor recipients, bypassing agent-to-agent
+            // monitor routing.
+            let _ = board.send_inner(agent_id, recipient, &body, reg, true);
         }
     }
 
@@ -1262,6 +1415,28 @@ pub struct RunOutcome {
     pub history: Vec<ChatMessage>,
     pub compacted: bool,
     pub usage_tokens: usize,
+}
+
+/// One-line summary for a `\u{1}TOOL:` channel marker: the call's
+/// command/path-like argument (command, path, pattern, task, to — first
+/// non-empty wins), flattened to one line and truncated to 80 chars.
+/// Markers go only to the streaming channel, never into history/notebook.
+fn tool_marker_summary(call: &ToolCall) -> String {
+    let raw = ["command", "path", "pattern", "task", "to"]
+        .iter()
+        .find_map(|k| {
+            call.arguments
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| call.arguments.to_string());
+    let one_line: String = raw
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    one_line.chars().take(80).collect()
 }
 
 impl Runner {
@@ -1323,6 +1498,8 @@ impl Runner {
                 ));
             }
         }
+        // Tool/reasoning markers ride this clone only (never history).
+        let marker_tx = tx.clone();
         history.push(ChatMessage::user(user_input));
         self.mirror(crate::session::SessionEvent::TurnStart);
         self.mirror(crate::session::SessionEvent::UserMessage {
@@ -1461,6 +1638,19 @@ impl Runner {
             if let Some(u) = reply.usage_tokens {
                 last_provider_usage = u;
             }
+            // Reasoning marker, once, before tool dispatch. OpenAI/Anthropic
+            // streaming already forwarded per-delta `REASON:` markers on
+            // this channel, so re-sending the accumulated text would
+            // duplicate it; the post-complete marker covers providers whose
+            // streaming does not emit markers (Gemini thought parts). With
+            // no channel (non-streaming call) there is nowhere to send.
+            if self.provider.protocol == Protocol::Gemini && !reply.reasoning.trim().is_empty() {
+                if let Some(mtx) = &marker_tx {
+                    let _ = mtx
+                        .send(crate::provider::reasoning_marker(&reply.reasoning))
+                        .await;
+                }
+            }
             self.mirror(crate::session::SessionEvent::AssistantMessage {
                 text: reply.text.clone(),
                 tool_calls: reply.tool_calls.clone(),
@@ -1525,7 +1715,26 @@ impl Runner {
                     name: call.name.clone(),
                     arguments: call.arguments.clone(),
                 });
+                if let Some(mtx) = &marker_tx {
+                    let _ = mtx
+                        .send(format!(
+                            "\u{1}TOOL:{}:{}",
+                            call.name,
+                            tool_marker_summary(call)
+                        ))
+                        .await;
+                }
                 let outcome = crate::tools::dispatch(self, call).await;
+                if let Some(mtx) = &marker_tx {
+                    let status_word = if outcome.text.starts_with("ERROR") {
+                        "error"
+                    } else {
+                        "done"
+                    };
+                    let _ = mtx
+                        .send(format!("\u{2}TOOL:{}:{}", call.name, status_word))
+                        .await;
+                }
                 let mut tool_text = outcome.text.clone();
                 // Run-then-deliver: queued board messages ride the next tool result.
                 let delivered = {
@@ -1826,7 +2035,11 @@ pub async fn watchdog_loop(
 /// Wake a sleeping/paused Monitor/Lead with a REAL runner (audit fix:
 /// previously escalate/watchdog only flipped status + queued a message
 /// nobody consumed). Returns true if a runner was spawned. No-op if the
-/// monitor is already running (double-spawn guard).
+/// monitor is already running (double-spawn guard). The `interrupt`
+/// parameter is retained for API compatibility (callers pass their own
+/// receiver); the monitor runner always uses its OWN registry channel
+/// (see [`interrupt_sender_for`]), so signalling the monitor never stops
+/// the delegator and vice versa.
 #[allow(clippy::too_many_arguments)]
 pub async fn wake_monitor_runner(
     registry: Arc<Mutex<Registry>>,
@@ -1870,6 +2083,8 @@ pub async fn wake_monitor_runner(
         "{task}\n\nYou are the Monitor/Lead. Wake reason: {reason}\n{pending_section}Board messages addressed to you are delivered with your tool results — actively check the board, inspect peer notebooks (read_slice/search_notebook via raw_log tools won't reach peers; use board_send to peers/parent instead), resolve conflicts or boundary questions, then finish your turn. You will sleep again afterwards.",
         pending_section = if pending_text.is_empty() { String::new() } else { format!("Pending board messages:\n{pending_text}\n") }
     );
+    let _ = &interrupt; // retained for API compat; monitor uses its own channel
+    let monitor_rx = interrupt_sender_for(monitor_id).subscribe();
     let spawned = spawn_subagent(
         monitor_id,
         &prompt,
@@ -1878,7 +2093,7 @@ pub async fn wake_monitor_runner(
         config,
         registry.clone(),
         board.clone(),
-        interrupt,
+        monitor_rx,
         system_prompt,
         monitor_id.to_string(),
     );
@@ -1903,6 +2118,263 @@ pub async fn wake_monitor_runner(
             false
         }
     }
+}
+
+/// Request for [`delegate_flow`]: one goal, either split by the Monitor at
+/// runtime (`peer_tasks` empty, `agents` peers) or pre-split by the caller
+/// (`peer_tasks` non-empty, used verbatim as the assignments).
+pub struct DelegateRequest {
+    pub goal: String,
+    pub agents: usize,
+    pub peer_tasks: Vec<String>,
+    pub disjoint_paths: Vec<String>,
+    pub worktree_isolated: bool,
+}
+
+/// Full delegate flow (tools.rs `delegate` arm delegates here; see wiring
+/// note in the return report):
+///
+/// 1. Create the job group (monitor only when >= 2 peers, per
+///    `create_job_group`). New path (`peer_tasks` empty): placeholder peer
+///    task = goal for `max(1, agents)` peers. Legacy path: `peer_tasks`
+///    are the assignments (`agents` ignored).
+/// 2. Update the monitor's task with a roster (goal, agent count, peer
+///    display labels + ids + slices), then wake ONLY the monitor and await
+///    its alignment run (poll until `SleepingMonitor`/non-Running, 120s).
+/// 3. Collect board mail queued for each peer (the monitor's assignments,
+///    sent via board_send to each peer's display label/id), then spawn
+///    the peers with the legacy prefix plus any collected assignment.
+/// 4. Return a summary containing the raw group id, monitor/peers
+///    `display_full` labels, and the assignments-sent count.
+///
+/// Peer<->parent mail routes via the monitor (see `monitor_route_target`),
+/// including in the legacy path.
+pub async fn delegate_flow(
+    runner: &Runner,
+    req: DelegateRequest,
+) -> std::result::Result<String, String> {
+    let DelegateRequest {
+        goal,
+        agents,
+        peer_tasks,
+        disjoint_paths,
+        worktree_isolated,
+    } = req;
+    let effective_tasks: Vec<String> = if peer_tasks.is_empty() {
+        vec![goal.clone(); agents.max(1)]
+    } else {
+        peer_tasks
+    };
+    let peer_count = effective_tasks.len();
+    let (gid, monitor_id, peers) = {
+        let mut reg = runner.registry.lock().await;
+        match reg.create_job_group(
+            &runner.agent_id,
+            &goal,
+            &effective_tasks,
+            &disjoint_paths,
+            worktree_isolated,
+            &runner.cwd,
+        ) {
+            Ok(created) => created,
+            Err(e) => return Err(format!("delegate: {e:#}")),
+        }
+    };
+
+    // Monitor alignment FIRST (before any peer spawns): roster in its task,
+    // assignment prompt as the wake reason, then await the run.
+    let mut alignment_note = String::new();
+    let mut wake_note = String::new();
+    if let Some(mid) = &monitor_id {
+        {
+            let mut reg = runner.registry.lock().await;
+            let mut roster = format!(
+                "You are the Monitor/Lead (message board coordinator) for job group {gid}. Goal: {goal}\nAgents: {peer_count}\nPeers:\n"
+            );
+            for (i, pid) in peers.iter().enumerate() {
+                let label = crate::ui_graph::display_label(&reg, pid);
+                let full = crate::ui_graph::display_full(&reg, pid);
+                let slice = disjoint_paths
+                    .get(i)
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| reg.agents.get(pid).and_then(|a| a.worktree.clone()))
+                    .or_else(|| reg.agents.get(pid).map(|a| a.cwd.clone()))
+                    .unwrap_or_else(|| runner.cwd.display().to_string());
+                roster.push_str(&format!(
+                    "- {full} ({label}, {pid}): {} (slice: {slice})\n",
+                    effective_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
+                ));
+            }
+            roster.push_str(
+                "Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label/id. Confirm boundaries/disjoint paths, then finish and sleep.",
+            );
+            if let Some(m) = reg.agents.get_mut(mid) {
+                m.task = roster;
+                m.last_activity_unix = now_unix();
+            }
+            let _ = reg.save();
+        }
+        let assignment_prompt = format!(
+            "You are the Monitor/Lead (message board coordinator) for group {gid}. Goal: {goal}. Agents: {peer_count}. Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label/id. Then finish and sleep."
+        );
+        let woken = wake_monitor_runner(
+            runner.registry.clone(),
+            runner.board.clone(),
+            runner.provider.clone(),
+            runner.config.clone(),
+            runner.interrupt.clone(),
+            runner.system_prompt.clone(),
+            mid,
+            &assignment_prompt,
+        )
+        .await;
+        if !woken {
+            wake_note = "\nmonitor alignment wake did not spawn a runner; peers starting anyway"
+                .to_string();
+        }
+        // Await alignment: poll every 250ms up to 120s until the monitor is
+        // back to SleepingMonitor (or otherwise no longer Running).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let done = {
+                let reg = runner.registry.lock().await;
+                match reg.agents.get(mid) {
+                    Some(a) => a.status != AgentStatus::Running,
+                    None => true,
+                }
+            };
+            if done {
+                break;
+            }
+            if *runner.interrupt.borrow() {
+                alignment_note = "\nalignment interrupted, peers starting anyway".to_string();
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                alignment_note =
+                    "\nalignment timed out after 120s, peers starting anyway".to_string();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+
+    // Collect assignments the monitor queued for each peer (still pending;
+    // marked delivered once the peer that carries them has spawned).
+    let mut bodies_by_peer: Vec<Vec<String>> = Vec::new();
+    {
+        let board = runner.board.lock().await;
+        for pid in &peers {
+            let bodies: Vec<String> = board
+                .pending_for(pid)
+                .iter()
+                .map(|m| format!("[board from {}] {}", m.from, m.body))
+                .collect();
+            bodies_by_peer.push(bodies);
+        }
+    }
+
+    // Display labels for the summary (stable once the group exists).
+    let (monitor_full, peer_fulls) = {
+        let reg = runner.registry.lock().await;
+        (
+            monitor_id
+                .as_ref()
+                .map(|id| crate::ui_graph::display_full(&reg, id)),
+            peers
+                .iter()
+                .map(|pid| crate::ui_graph::display_full(&reg, pid))
+                .collect::<Vec<String>>(),
+        )
+    };
+
+    // Spawn peers with the legacy monitor/sibling/slice prefix + assignment.
+    let mut spawned: Vec<String> = Vec::new();
+    let mut spawn_failures: Vec<String> = Vec::new();
+    let mut assignments_sent: usize = 0;
+    for (i, pid) in peers.iter().enumerate() {
+        let agent_cwd = {
+            let reg = runner.registry.lock().await;
+            reg.agents
+                .get(pid)
+                .map(|a| PathBuf::from(&a.cwd))
+                .unwrap_or_else(|| runner.cwd.clone())
+        };
+        let slice = disjoint_paths
+            .get(i)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| agent_cwd.display().to_string());
+        let bodies = &bodies_by_peer[i];
+        let mut prompt = format!(
+            "Monitor: {}. Siblings: {}.\nYour slice: {}.\n\n{}",
+            monitor_id.as_deref().unwrap_or("(none)"),
+            peers.join(", "),
+            slice,
+            effective_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
+        );
+        if !bodies.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nAssignment from Monitor:\n{}\n\nProceed with this assignment (it refines the task above).",
+                bodies.join("\n")
+            ));
+        } else if monitor_id.is_some() {
+            prompt.push_str(
+                "\n\nNo separate Monitor assignment was queued before spawn; proceed with the task above and check the board or message your Monitor if blocked.",
+            );
+        }
+        match spawn_subagent(
+            &runner.agent_id,
+            &prompt,
+            agent_cwd,
+            runner.provider.clone(),
+            runner.config.clone(),
+            runner.registry.clone(),
+            runner.board.clone(),
+            runner.interrupt.clone(),
+            runner.system_prompt.clone(),
+            pid.clone(),
+        ) {
+            Ok(_) => {
+                spawned.push(pid.clone());
+                assignments_sent += bodies.len();
+                if !bodies.is_empty() {
+                    // Assignment is carried in the spawn prompt now; consume
+                    // the board copies so run-then-deliver does not repeat it.
+                    let mut board = runner.board.lock().await;
+                    let _ = board.deliver_pending(pid);
+                }
+            }
+            Err(e) => spawn_failures.push(format!("{pid}: {e:#}")),
+        }
+    }
+
+    let actual_worktree_iso = {
+        let reg = runner.registry.lock().await;
+        reg.groups
+            .get(&gid)
+            .map(|g| g.worktree_isolated)
+            .unwrap_or(worktree_isolated)
+    };
+    let failures_note = if spawn_failures.is_empty() {
+        String::new()
+    } else {
+        format!("\nspawn failures: {}", spawn_failures.join("; "))
+    };
+    Ok(format!(
+        "job group {gid} RUNNING\nmonitor: {}{}\npeers: {}\npeer_labels: {}\nworktree_isolated: {} disjoint_paths: {:?}\nassignments_sent: {}{}{alignment_note}{wake_note}{failures_note}",
+        monitor_id.as_deref().unwrap_or("(none — single agent)"),
+        monitor_full
+            .as_ref()
+            .map(|f| format!(" ({f})"))
+            .unwrap_or_default(),
+        spawned.join(", "),
+        peer_fulls.join(", "),
+        actual_worktree_iso,
+        disjoint_paths,
+        assignments_sent,
+    ))
 }
 
 /// Spawn a sub-agent task in the background with its own notebook.
@@ -1950,6 +2422,16 @@ pub fn spawn_subagent_streaming(
     agent_id: String,
     delta_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
 ) -> Result<String> {
+    // Per-agent interrupt (TUI v7): the `interrupt` parameter is the
+    // PARENT's receiver, retained only for API compatibility with existing
+    // callers (tools/workflow/schedule). The child runner must NOT inherit
+    // it — a parent interrupt would cascade into every child. Subscribe to
+    // this agent's own registry channel instead, cleared so a re-woken
+    // agent (monitor re-wake, wake_agent resume) starts un-signalled.
+    let _ = &interrupt;
+    let own_sender = interrupt_sender_for(&agent_id);
+    own_sender.send_modify(|v| *v = false);
+    let own_rx = own_sender.subscribe();
     let nb = Notebook::open(&agent_id, &notebook_root())?;
     let runner = Arc::new(Runner {
         agent_id: agent_id.clone(),
@@ -1959,7 +2441,7 @@ pub fn spawn_subagent_streaming(
         board: board.clone(),
         registry: registry.clone(),
         config,
-        interrupt,
+        interrupt: own_rx,
         system_prompt,
         max_steps: 30,
     });
@@ -2144,11 +2626,12 @@ pub fn spawn_subagent_streaming(
                         if a.status == AgentStatus::Running {
                             a.status = AgentStatus::SleepingMonitor;
                         }
-                    } else if !matches!(
-                        a.status,
-                        AgentStatus::Paused | AgentStatus::Archived | AgentStatus::Killed
-                    ) {
-                        // Preserve PAUSED/ARCHIVED/KILLED control states, not failures.
+                    } else if a.status == AgentStatus::Running {
+                        // Only a still-Running agent becomes Stopped on
+                        // failure. Preserve PAUSED/ARCHIVED/KILLED/COMPLETED
+                        // control states — in particular a killed agent
+                        // (whose interrupt we signalled) must stay Killed,
+                        // never be overwritten to Stopped.
                         a.status = AgentStatus::Stopped;
                     }
                 }
@@ -2161,6 +2644,9 @@ pub fn spawn_subagent_streaming(
                 eprintln!("[subagent {pid}] stopped: {e:#}");
             }
         }
+        // Runner finished: leave this agent's channel un-signalled for a
+        // possible later re-wake (spawn also clears on subscribe).
+        clear_agent_interrupt(&pid);
     });
     let _ = parent_id;
     Ok(agent_id)
@@ -2242,9 +2728,9 @@ mod tests {
         let board = MessageBoard::default();
         // peer <-> peer allowed
         assert!(board.can_message(&peers[0], &peers[1], &reg));
-        // parent <-> child allowed
-        assert!(board.can_message(&main, &peers[0], &reg));
-        assert!(board.can_message(&peers[0], &main, &reg));
+        // delegator parent <-> non-lead peer NOT direct (routes via monitor)
+        assert!(!board.can_message(&main, &peers[0], &reg));
+        assert!(!board.can_message(&peers[0], &main, &reg));
         // peer -> monitor allowed (same group)
         assert!(board.can_message(&peers[0], &monitor, &reg));
         // second main (other root) -> peer NOT allowed directly
@@ -2275,6 +2761,123 @@ mod tests {
         let delivered = board.deliver_pending(&monitor);
         assert!(delivered.contains("cross group hello"));
         assert!(board.deliver_pending(&monitor).is_empty());
+    }
+    #[test]
+    fn board_peer_parent_routes_via_monitor() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (_g, monitor, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let monitor = monitor.unwrap();
+        let mut board = MessageBoard::default();
+        assert!(!board.can_message(&peers[0], &main, &reg));
+        assert!(!board.can_message(&main, &peers[0], &reg));
+        assert!(board.can_message(&peers[0], &monitor, &reg));
+        assert!(board.can_message(&main, &monitor, &reg));
+        assert!(board.can_message(&monitor, &main, &reg));
+
+        // Peer -> delegator parent routes to the monitor.
+        let text = board
+            .send(&peers[0], &main, "need parent input", &reg)
+            .unwrap();
+        assert!(text.contains(&monitor), "{text}");
+        let last = board.messages.last().unwrap();
+        assert_eq!(last.to, monitor);
+        assert_eq!(last.routed_via.as_deref(), Some(monitor.as_str()));
+        assert_eq!(last.original_to.as_deref(), Some(main.as_str()));
+
+        // Delegator parent -> peer routes to the monitor (not grandparent).
+        let text = board
+            .send(&main, &peers[1], "peer instructions", &reg)
+            .unwrap();
+        assert!(text.contains(&monitor), "{text}");
+        let last = board.messages.last().unwrap();
+        assert_eq!(last.to, monitor);
+        assert_eq!(last.routed_via.as_deref(), Some(monitor.as_str()));
+        assert_eq!(last.original_to.as_deref(), Some(peers[1].as_str()));
+
+        // Peer -> monitor stays direct.
+        let text = board.send(&peers[0], &monitor, "status", &reg).unwrap();
+        assert!(text.contains(&monitor), "{text}");
+        let last = board.messages.last().unwrap();
+        assert_eq!(last.to, monitor);
+        assert!(last.routed_via.is_none());
+        assert!(last.original_to.is_none());
+    }
+    #[test]
+    fn interrupt_registry_create_signal_clear() {
+        let suffix = format!("{}-{}", std::process::id(), now_unix());
+        let a = format!("int-a-{suffix}");
+        let b = format!("int-b-{suffix}");
+        let unknown = format!("int-unknown-{suffix}");
+        assert!(!signal_agent_interrupt(&unknown));
+        let tx_a = interrupt_sender_for(&a);
+        let mut rx_a = tx_a.subscribe();
+        assert!(!*rx_a.borrow());
+        // Independent channels per agent.
+        let tx_b = interrupt_sender_for(&b);
+        let mut rx_b = tx_b.subscribe();
+        assert!(signal_agent_interrupt(&a));
+        assert!(*rx_a.borrow());
+        assert!(!*rx_b.borrow());
+        assert_eq!(
+            signal_agents_interrupt(&[a.clone(), b.clone(), unknown.clone()]),
+            2
+        );
+        assert!(*rx_b.borrow());
+        clear_agent_interrupt(&a);
+        assert!(!*rx_a.borrow());
+        // Sender identity is stable per agent id.
+        let rx_a2 = interrupt_sender_for(&a).subscribe();
+        assert!(!*rx_a2.borrow());
+        assert!(signal_agent_interrupt(&b));
+        clear_agent_interrupt(&b);
+    }
+    #[test]
+    fn kill_agent_signals_own_interrupt() {
+        test_home();
+        let suffix = format!("kill{}-{}", std::process::id(), now_unix());
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let template = reg.agents.get(&main).unwrap().clone();
+        let victim = format!("kill-victim-{suffix}");
+        let mut v = template.clone();
+        v.id = victim.clone();
+        v.parent = Some(main.clone());
+        v.status = AgentStatus::Running;
+        reg.agents.insert(victim.clone(), v);
+        let mut rx = interrupt_sender_for(&victim).subscribe();
+        assert!(!*rx.borrow());
+        reg.kill_agent(&victim).unwrap();
+        assert_eq!(reg.agents.get(&victim).unwrap().status, AgentStatus::Killed);
+        assert!(*rx.borrow(), "kill must signal the agent's own channel");
+        clear_agent_interrupt(&victim);
+    }
+    #[test]
+    fn tool_marker_summary_flattens_and_truncates() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({"command": "echo a\necho b", "reason": "x"}),
+        };
+        assert_eq!(tool_marker_summary(&call), "echo a echo b");
+        let call = ToolCall {
+            id: "c2".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "src/main.rs", "reason": "x"}),
+        };
+        assert_eq!(tool_marker_summary(&call), "src/main.rs");
+        let long = "x".repeat(200);
+        let call = ToolCall {
+            id: "c3".into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({"command": long}),
+        };
+        assert_eq!(tool_marker_summary(&call).chars().count(), 80);
     }
     #[test]
     fn job_group_requires_monitor_for_multi_peer() {
