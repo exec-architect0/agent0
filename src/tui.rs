@@ -3865,8 +3865,8 @@ impl App {
         f.render_widget(Paragraph::new(Span::styled("▸", theme::subtle())), toggle);
         let running = self.running_roots();
         let spin = spin_glyph(tick);
-        let mut y = area.y + 2;
-        for &i in &self.visible_chats() {
+        let visible = self.visible_chats();
+        for (y, &i) in (area.y + 2..).zip(visible.iter()) {
             if y >= area.y + area.height {
                 break;
             }
@@ -3895,7 +3895,6 @@ impl App {
                     height: 1,
                 },
             );
-            y += 1;
         }
     }
 
@@ -6583,14 +6582,12 @@ fn write_text_clipped(
         return;
     }
     let right = i32::from(area.x) + i32::from(area.width);
-    let mut cx = x;
-    for ch in text.chars() {
+    for (cx, ch) in (x..).zip(text.chars()) {
         if cx >= i32::from(area.x) && cx < right {
             let cell = &mut buf[(cx as u16, y as u16)];
             cell.set_char(ch);
             cell.set_style(style);
         }
-        cx += 1;
     }
 }
 
@@ -6653,6 +6650,7 @@ fn draw_box_clipped(
 }
 
 /// Record the canvas-clipped intersection of a screen box for hit testing.
+#[allow(clippy::too_many_arguments)]
 fn push_clipped_rect(
     rects: &mut Vec<(Rect, String)>,
     x: i32,
