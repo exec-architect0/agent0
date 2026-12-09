@@ -272,10 +272,19 @@ enum GraphAction {
     GroupRun,
 }
 
+/// Clickable action attached to an assistant message's action strip.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum MsgAction {
+    Retry,
+    Copy,
+}
+
 /// Rendered message transcript cache. Rebuild only when the chat changes.
 struct MsgCache {
     key: (String, usize, usize, usize, usize),
     lines: Vec<Line<'static>>,
+    /// (line index of action strip, index into `ChatSession::messages`).
+    assistant_actions: Vec<(usize, usize)>,
 }
 
 pub struct App {
@@ -345,6 +354,12 @@ pub struct App {
     modal_field_rects: Vec<(usize, Rect)>,
     modal_model_rects: Vec<(usize, Rect)>, // visible positions
     last_model_click: Option<(usize, std::time::Instant)>,
+    // click targets for the message view / empty state / status strip
+    msg_action_rects: Vec<(Rect, MsgAction)>,
+    empty_ask_rect: Option<Rect>,
+    empty_new_rect: Option<Rect>,
+    status_action_rects: Vec<(Rect, &'static str)>,
+    sidebar_more_rect: Option<(Rect, String)>,
     should_quit: bool,
     cwd: std::path::PathBuf,
     reg_cache: Option<(Registry, u64)>,
@@ -441,6 +456,11 @@ impl App {
             modal_field_rects: vec![],
             modal_model_rects: vec![],
             last_model_click: None,
+            msg_action_rects: vec![],
+            empty_ask_rect: None,
+            empty_new_rect: None,
+            status_action_rects: vec![],
+            sidebar_more_rect: None,
             should_quit: false,
             cwd,
             reg_cache: None,
@@ -464,7 +484,7 @@ impl App {
         }
         if !app.config.has_usable_provider() {
             app.provider_open = true;
-            app.modal.msg = "No provider configured yet — paste an API key to get started. Nothing to edit by hand.".into();
+            app.modal.msg = "No provider configured yet - paste an API key to get started.".into();
         }
         if let Some(prov) = app.config.active() {
             let registry = app.registry.clone();
@@ -642,7 +662,10 @@ impl App {
             pinned: false,
             unread: false,
             running: false,
-            messages: vec![DisplayMsg { role: "system".into(), text: format!("New chat. Agent {agent_id} (Level 0). Type a message, /help for commands, Ctrl-G for the agent graph.") }],
+            messages: vec![DisplayMsg {
+                role: "system".into(),
+                text: "New chat. Ask anything, or type / for commands.".into(),
+            }],
             history: vec![],
             agent_id: agent_id.clone(),
             provider_id: prov.as_ref().map(|p| p.id.clone()).unwrap_or_default(),
@@ -921,7 +944,7 @@ impl App {
         self.modal.base_url.clear();
         self.modal.seq += 1;
         self.modal.stage = ModalStage::Working;
-        self.modal.msg = format!("Discovering models from {}…", prov.base_url);
+        self.modal.msg = format!("Discovering models from {}...", prov.base_url);
         let snapshot = self.modal.clone();
         let tx = self.tx.clone();
         self.runtime_handle.spawn(async move {
@@ -1643,7 +1666,7 @@ impl App {
             self.modal.base_url.clone(),
             self.modal.model.clone(),
         );
-        self.modal.msg = "Opening browser sign-in…".into();
+        self.modal.msg = "Opening browser sign-in...".into();
         let tx = self.tx.clone();
         self.runtime_handle.spawn(async move {
             match crate::mcp::oauth_signin(&prov, &preset).await {
@@ -1678,7 +1701,7 @@ impl App {
         };
         self.modal.seq += 1; // invalidate any late result from a prior discovery
         self.modal.stage = ModalStage::Working;
-        self.modal.msg = format!("Discovering models from {}…", prov.base_url);
+        self.modal.msg = format!("Discovering models from {}...", prov.base_url);
         let tx = self.tx.clone();
         let snapshot = self.modal.clone();
         self.runtime_handle.spawn(async move {
@@ -1835,7 +1858,7 @@ impl App {
                             self.modal.discovered_idx = 0;
                             self.modal.stage = ModalStage::Models;
                             self.modal.msg =
-                                "Type to filter · ↑↓ select · Enter activate · Ctrl-A sign in"
+                                "Type to filter - Up/Down select - Enter activate - Ctrl-A sign in"
                                     .into();
                             self.modal.discover_failed = false;
                         }
@@ -2080,6 +2103,43 @@ impl App {
             self.menu_anchor = None;
             if let Some(id) = id {
                 self.apply_menu_action(&id, i);
+            }
+        }
+    }
+
+    /// Retry re-sends the last user prompt; Copy writes the last reply to the
+    /// system clipboard on a best-effort basis.
+    fn apply_msg_action(&mut self, action: MsgAction) {
+        let chat = self.active().clone();
+        match action {
+            MsgAction::Retry => {
+                let prompt = chat
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "user")
+                    .map(|m| m.text.clone());
+                match prompt {
+                    Some(p) => {
+                        self.start_turn(p, true);
+                    }
+                    None => self.set_status("nothing to retry yet"),
+                }
+            }
+            MsgAction::Copy => {
+                let text = chat
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == "assistant")
+                    .map(|m| m.text.clone());
+                match text {
+                    Some(t) if copy_to_clipboard(&t) => {
+                        self.set_status("reply copied to clipboard");
+                    }
+                    Some(_) => self.set_status("copy failed - xclip/pbcopy unavailable"),
+                    None => self.set_status("no assistant reply to copy yet"),
+                }
             }
         }
     }
@@ -2603,7 +2663,7 @@ impl App {
                         self.modal.preset_idx = idx;
                         self.modal.stage = ModalStage::Fields;
                         self.modal.msg = format!(
-                            "#{} — paste your API key (Enter = discover & save).",
+                            "#{} - paste your API key (Enter = discover & save).",
                             self.modal.preset().name
                         );
                         return;
@@ -2669,6 +2729,55 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                let overlay_open = self.palette.is_some()
+                    || self.picker.is_some()
+                    || self.chat_menu.is_some()
+                    || self.cmd_overlay.is_some();
+                if !overlay_open {
+                    for (r, action) in self.msg_action_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            self.apply_msg_action(action);
+                            return;
+                        }
+                    }
+                    if let Some(r) = self.empty_ask_rect {
+                        if rect_contains(r, x, y) {
+                            self.set_status("Type your request in the input below");
+                            return;
+                        }
+                    }
+                    if let Some(r) = self.empty_new_rect {
+                        if rect_contains(r, x, y) {
+                            self.new_chat_inner("New chat");
+                            self.set_status("new chat");
+                            return;
+                        }
+                    }
+                    for (r, id) in self.status_action_rects.clone() {
+                        if rect_contains(r, x, y) {
+                            match id {
+                                "graph" => {
+                                    self.view = View::Graph;
+                                    self.popup_open = false;
+                                }
+                                "commands" => self.open_palette(""),
+                                "help" => self.view = View::Help,
+                                _ => {}
+                            }
+                            return;
+                        }
+                    }
+                    if let Some((r, id)) = self.sidebar_more_rect.clone() {
+                        if rect_contains(r, x, y) {
+                            self.menu_anchor = Some(r);
+                            self.chat_menu = Some(ChatMenu {
+                                chat_id: id,
+                                selected: 0,
+                            });
+                            return;
+                        }
+                    }
+                }
                 if self.palette.is_some() {
                     for (r, idx) in self.palette_rects.clone() {
                         if rect_contains(r, x, y) {
@@ -3041,6 +3150,7 @@ impl App {
         if self.sidebar_collapsed {
             self.sidebar_rects.clear();
             self.sidebar_nav_rects.clear();
+            self.sidebar_more_rect = None;
             self.new_chat_rect = None;
             self.draw_sidebar_rail(f, main[0]);
         } else {
@@ -3210,15 +3320,16 @@ impl App {
     fn draw_sidebar(&mut self, f: &mut Frame, area: Rect, _tick: u64) {
         self.sidebar_rects.clear();
         self.sidebar_nav_rects.clear();
+        self.sidebar_more_rect = None;
         if area.width < 4 || area.height < 8 {
             return;
         }
         let nav = [
-            ("new", "＋ New chat"),
-            ("images", "◇ Images"),
-            ("library", "▤ Library"),
-            ("plugins", "⌘ Plugins"),
-            ("more", "⋯ More"),
+            ("new", "+ New chat"),
+            ("images", "I Images"),
+            ("library", "L Library"),
+            ("plugins", "P Plugins"),
+            ("more", "M More"),
         ];
         for (i, (id, label)) in nav.iter().enumerate() {
             let r = Rect {
@@ -3306,6 +3417,19 @@ impl App {
                 };
                 self.sidebar_rects.push((r, c.id.clone()));
                 f.render_widget(Paragraph::new(Span::styled(row, style)), r);
+                if active && area.width >= 4 {
+                    let chip = Rect {
+                        x: area.x + area.width - 2,
+                        y,
+                        width: 2,
+                        height: 1,
+                    };
+                    f.render_widget(
+                        Paragraph::new(Span::styled("⋯", theme::accent_text())),
+                        chip,
+                    );
+                    self.sidebar_more_rect = Some((chip, c.id.clone()));
+                }
                 y += 1;
                 drawn += 1;
             }
@@ -3324,7 +3448,23 @@ impl App {
     }
 
     fn draw_messages(&mut self, f: &mut Frame, area: Rect) {
+        self.msg_action_rects.clear();
+        self.empty_ask_rect = None;
+        self.empty_new_rect = None;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let chat = self.active();
+        let has_turn = chat
+            .messages
+            .iter()
+            .any(|m| matches!(m.role.as_str(), "user" | "assistant"))
+            || !chat.streaming.is_empty();
+        if !has_turn {
+            // No conversation yet: a centered prompt beats a blank canvas.
+            self.draw_empty_state(f, area);
+            return;
+        }
         let width = area.width as usize;
         let key = (
             chat.id.clone(),
@@ -3343,31 +3483,27 @@ impl App {
             .unwrap_or(true);
         if stale {
             let mut lines: Vec<Line<'static>> = Vec::new();
-            for m in &chat.messages {
-                let eyebrow = match m.role.as_str() {
-                    "user" => "you",
-                    "assistant" => "agent",
-                    _ => "system",
+            let mut assistant_actions: Vec<(usize, usize)> = Vec::new();
+            for (mi, m) in chat.messages.iter().enumerate() {
+                let rail = match m.role.as_str() {
+                    "user" => "YOU",
+                    "assistant" => "AGENT",
+                    _ => "SYSTEM",
                 };
-                lines.push(Line::from(Span::styled(eyebrow, theme::muted())));
-                let wrapped = theme::wrap_text(&m.text, 2, width);
-                for (i, w) in wrapped.into_iter().enumerate() {
-                    if i == 0 {
-                        let prefix = if m.role == "user" { "› " } else { "  " };
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                prefix,
-                                if m.role == "user" {
-                                    theme::accent_text()
-                                } else {
-                                    theme::subtle()
-                                },
-                            ),
-                            Span::styled(w, theme::body()),
-                        ]));
-                    } else {
-                        lines.push(Line::from(Span::styled(w, theme::body())));
-                    }
+                lines.push(Line::from(Span::styled(rail, theme::muted())));
+                // wrap_text indents every emitted line: a hanging indent for the body.
+                for w in theme::wrap_text(&m.text, 2, width) {
+                    lines.push(Line::from(Span::styled(w, theme::body())));
+                }
+                if m.role == "assistant" {
+                    let action_idx = lines.len();
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("[Retry]", theme::accent_text()),
+                        Span::raw("  "),
+                        Span::styled("[Copy]", theme::muted()),
+                    ]));
+                    assistant_actions.push((action_idx, mi));
                 }
                 lines.push(Line::from(""));
             }
@@ -3377,7 +3513,6 @@ impl App {
                 while let Some(w) = iter.next() {
                     if iter.peek().is_none() {
                         lines.push(Line::from(vec![
-                            Span::styled("  ", theme::subtle()),
                             Span::styled(w, theme::body()),
                             Span::styled("▍", theme::accent_text()),
                         ]));
@@ -3386,7 +3521,11 @@ impl App {
                     }
                 }
             }
-            self.msg_cache = Some(MsgCache { key, lines });
+            self.msg_cache = Some(MsgCache {
+                key,
+                lines,
+                assistant_actions,
+            });
         }
         let total = self
             .msg_cache
@@ -3406,6 +3545,94 @@ impl App {
             .map(|c| c.lines.clone())
             .unwrap_or_default();
         f.render_widget(Paragraph::new(lines).scroll((y, 0)), area);
+
+        // Action chips live on virtualized rows: map them back to screen rows.
+        if let Some(cache) = self.msg_cache.as_ref() {
+            for &(line_idx, _mi) in &cache.assistant_actions {
+                let row = line_idx as i32 - y as i32;
+                if row < 0 || row >= area.height as i32 {
+                    continue;
+                }
+                let sy = area.y + row as u16;
+                self.msg_action_rects.push((
+                    Rect {
+                        x: area.x + 2,
+                        y: sy,
+                        width: 7,
+                        height: 1,
+                    },
+                    MsgAction::Retry,
+                ));
+                self.msg_action_rects.push((
+                    Rect {
+                        x: area.x + 11,
+                        y: sy,
+                        width: 6,
+                        height: 1,
+                    },
+                    MsgAction::Copy,
+                ));
+            }
+        }
+    }
+
+    /// Centered two-line empty state with a clickable call to action.
+    fn draw_empty_state(&mut self, f: &mut Frame, area: Rect) {
+        let question = "What do you want to build?";
+        let hint = "Type a message below, or press / for commands";
+        let chips: [(&str, &str); 2] = [("[Ask anything]", "ask"), ("[New chat]", "new")];
+        let chip_row: String = chips.iter().map(|(l, _)| *l).collect::<Vec<_>>().join("  ");
+        let w = question
+            .chars()
+            .count()
+            .max(chip_row.chars().count())
+            .max(hint.chars().count())
+            .min(area.width as usize);
+        let h = 3u16.min(area.height);
+        let box_area = Rect {
+            x: area.x + (area.width - w as u16) / 2,
+            y: area.y + (area.height - h) / 2,
+            width: w as u16,
+            height: h,
+        };
+        let centered_x =
+            |len: usize| -> u16 { box_area.x + (box_area.width.saturating_sub(len as u16)) / 2 };
+        f.render_widget(
+            Paragraph::new(Span::styled(question, theme::body())),
+            Rect {
+                x: centered_x(question.chars().count()),
+                y: box_area.y,
+                width: question.chars().count() as u16,
+                height: 1,
+            },
+        );
+        let mut x = centered_x(chip_row.chars().count());
+        self.empty_ask_rect = None;
+        self.empty_new_rect = None;
+        for (label, id) in chips {
+            let r = Rect {
+                x,
+                y: box_area.y + 1,
+                width: label.chars().count() as u16,
+                height: 1,
+            };
+            f.render_widget(Paragraph::new(Span::styled(label, theme::accent_text())), r);
+            match id {
+                "ask" => self.empty_ask_rect = Some(r),
+                "new" => self.empty_new_rect = Some(r),
+                _ => {}
+            }
+            x += label.chars().count() as u16 + 2;
+        }
+        f.render_widget(
+            Paragraph::new(Span::styled(hint, theme::subtle())),
+            Rect {
+                x: centered_x(hint.chars().count()),
+                y: box_area.y + 2,
+                width: hint.chars().count() as u16,
+                height: 1,
+            },
+        );
     }
 
     fn draw_input(&mut self, f: &mut Frame, area: Rect) {
@@ -3503,17 +3730,48 @@ impl App {
         let pct = (chat.last_usage * 100 / limit).min(999);
         let cells = 8usize;
         let filled = (pct * cells / 100).min(cells);
-        let right_len = 12 + cells + 8;
+        let ctx_label = format!("ctx {pct}% ");
+        let ctx_len = theme::char_len(&ctx_label);
+        let gap = "  ";
+        // Mouse-first affordances: shortcuts remain, but the chips are discoverable.
+        let chips: [(&str, &str); 3] = [
+            ("[graph]", "graph"),
+            ("[commands]", "commands"),
+            ("[help]", "help"),
+        ];
+        let chip_total: usize = chips
+            .iter()
+            .map(|(label, _)| label.chars().count() + 1)
+            .sum();
+        let right_len = ctx_len + cells + theme::char_len(gap) + chip_total;
         let pad = (area.width as usize).saturating_sub(theme::char_len(&left) + right_len);
         let pad = pad.min(area.width as usize);
-        let spans = vec![
+        let mut spans = vec![
             Span::styled(left, theme::muted()),
             Span::raw(" ".repeat(pad)),
-            Span::styled(format!("ctx {pct}% "), theme::subtle()),
+            Span::styled(ctx_label, theme::subtle()),
             Span::styled("━".repeat(filled), theme::accent_text()),
             Span::styled("─".repeat(cells.saturating_sub(filled)), theme::subtle()),
-            Span::styled(" ? help", theme::subtle()),
+            Span::raw(gap.to_string()),
         ];
+        self.status_action_rects.clear();
+        let mut x = area.x
+            + (theme::char_len(&left) + pad) as u16
+            + (ctx_len + cells + theme::char_len(gap)) as u16;
+        for (label, id) in chips {
+            spans.push(Span::styled(label, theme::accent_text()));
+            self.status_action_rects.push((
+                Rect {
+                    x,
+                    y: area.y,
+                    width: label.chars().count() as u16,
+                    height: 1,
+                },
+                id,
+            ));
+            x += label.chars().count() as u16 + 1;
+            spans.push(Span::raw(" "));
+        }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
@@ -3557,16 +3815,45 @@ Press any key / click to close.";
 
     // ---------------- Provider modal ----------------
 
+    /// Content-sized modal height: no 26 blank rows under the useful lines.
+    fn modal_content_height(&self) -> u16 {
+        let base = match self.modal.stage {
+            ModalStage::Presets => {
+                9 + presets().len() as u16 + self.config.providers.len().max(1) as u16
+            }
+            ModalStage::Fields => 14,
+            ModalStage::Models => 28,
+            ModalStage::Working => 6,
+        };
+        let extra = if self.modal.msg.is_empty()
+            || matches!(self.modal.stage, ModalStage::Working | ModalStage::Models)
+        {
+            0
+        } else {
+            2
+        };
+        base + extra
+    }
+
     fn draw_provider_modal(&mut self, f: &mut Frame, tick: u64) {
-        let area = centered(f.area(), 78, 82);
+        let full = f.area();
+        let w = ((full.width as u32 * 78 / 100) as u16)
+            .clamp(48, 100)
+            .min(full.width);
+        let h = self
+            .modal_content_height()
+            .min(30)
+            .min(full.height.saturating_sub(2))
+            .max(4);
+        let area = centered_box(full, w, h);
         f.render_widget(Clear, area);
         let title = format!(
-            " Provider Setup — {} ",
+            " Provider Setup - {} ",
             match self.modal.stage {
                 ModalStage::Presets => "1 choose provider",
                 ModalStage::Fields => "2 paste API key",
                 ModalStage::Models => "3 pick model",
-                ModalStage::Working => "discovering…",
+                ModalStage::Working => "discovering...",
             }
         );
         let block = theme::popup_block(&title);
@@ -3585,7 +3872,7 @@ Press any key / click to close.";
             ModalStage::Presets => {
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 lines.push(Line::from(Span::styled(
-                    "↑↓ select · Enter choose · click a row. No config-file editing.",
+                    "Up/Down select - Enter choose - click a row. No config-file editing.",
                     theme::subtle(),
                 )));
                 lines.push(Line::from(""));
@@ -3613,15 +3900,16 @@ Press any key / click to close.";
                             ));
                         }
                         let active = p.id == self.config.active_provider;
+                        // ASCII-only: fixed columns, no exotic glyphs that a capture can garble.
                         let txt = format!(
-                            " {} {} · {} · {}",
-                            if active { "•" } else { " " },
-                            p.id,
-                            p.model,
+                            " {} {} [{}] {}",
+                            if active { "*" } else { " " },
+                            ascii_truncate(&p.id, 12),
+                            ascii_truncate(&p.model, 20),
                             if active { "active" } else { "" }
                         );
                         lines.push(Line::from(Span::styled(
-                            theme::truncate_silent(&txt, inner.width as usize),
+                            ascii_truncate(&txt, inner.width as usize),
                             if active {
                                 theme::accent_text()
                             } else {
@@ -3647,20 +3935,18 @@ Press any key / click to close.";
                         },
                     ));
                     let sel = i == self.modal.preset_idx;
+                    let name = ascii_truncate(p.name, 18);
+                    let url = ascii_truncate(p.base_url, 34);
                     let txt = format!(
                         "{} {:<18} {:<34} key: {}",
-                        if sel { "›" } else { " " },
-                        p.name,
-                        p.base_url,
+                        if sel { ">" } else { " " },
+                        name,
+                        url,
                         p.key_env
                     );
                     lines.push(Line::from(Span::styled(
-                        theme::truncate_silent(&txt, inner.width as usize),
-                        if sel {
-                            theme::selected_row()
-                        } else {
-                            theme::muted()
-                        },
+                        ascii_truncate(&txt, inner.width as usize),
+                        if sel { chip_style() } else { theme::muted() },
                     )));
                 }
                 self.render_modal_lines(f, inner, lines, tick);
@@ -3669,7 +3955,7 @@ Press any key / click to close.";
                 let p = self.modal.preset();
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 lines.push(Line::from(Span::styled(
-                    format!("{} · {}", p.name, p.base_url),
+                    format!("{} - {}", p.name, p.base_url),
                     theme::accent_text(),
                 )));
                 lines.push(Line::from(Span::styled(
@@ -3710,23 +3996,41 @@ Press any key / click to close.";
                         ));
                     }
                     let active = i == self.modal.field;
-                    let txt = format!(
-                        "{} {label:<20} {}",
-                        if active { "›" } else { " " },
-                        theme::truncate_silent(val, inner.width.saturating_sub(24) as usize)
-                    );
-                    lines.push(Line::from(Span::styled(
-                        txt,
-                        if active {
-                            theme::body()
-                        } else {
-                            theme::muted()
-                        },
-                    )));
+                    let mut spans = vec![
+                        Span::styled(
+                            if active { ">" } else { " " },
+                            if active {
+                                theme::accent_text()
+                            } else {
+                                theme::muted()
+                            },
+                        ),
+                        Span::styled(
+                            format!("{label:<20}"),
+                            if active {
+                                theme::body()
+                            } else {
+                                theme::muted()
+                            },
+                        ),
+                        Span::styled(
+                            ascii_truncate(val, inner.width.saturating_sub(24) as usize),
+                            if active {
+                                theme::body()
+                            } else {
+                                theme::muted()
+                            },
+                        ),
+                    ];
+                    // Visible ember caret on the masked key field.
+                    if active {
+                        spans.push(Span::styled("▍", theme::accent_text()));
+                    }
+                    lines.push(Line::from(spans));
                 }
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    "Enter: discover & save · Tab: next field · Esc: back",
+                    "Enter: discover & save - Tab: next field - Esc: back",
                     theme::subtle(),
                 )));
                 let btn_y = inner.y + (lines.len() as u16) + 1;
@@ -3746,7 +4050,7 @@ Press any key / click to close.";
                         },
                         id.into(),
                     ));
-                    let mut spans = vec![Span::styled(label, theme::accent_text())];
+                    let mut spans = vec![Span::styled(label, chip_style())];
                     if p.oauth.is_some() {
                         let sign = "[Sign in with browser]";
                         self.modal_button_rects.push((
@@ -3758,7 +4062,7 @@ Press any key / click to close.";
                             },
                             "signin".into(),
                         ));
-                        spans.push(Span::styled(format!("  {sign}"), theme::accent_text()));
+                        spans.push(Span::styled(format!("  {sign}"), chip_style()));
                     }
                     lines.push(Line::from(""));
                     lines.push(Line::from(spans));
@@ -3793,13 +4097,13 @@ Press any key / click to close.";
                     Rect {
                         x: inner.x,
                         y,
-                        width: 9,
+                        width: 10,
                         height: 1,
                     },
                     "cancel".into(),
                 ));
             }
-            lines.push(Line::from(Span::styled("[Cancel]", theme::muted())));
+            lines.push(Line::from(Span::styled(" [Cancel] ", chip_style())));
         }
         if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
             lines.push(Line::from(""));
@@ -3817,26 +4121,50 @@ Press any key / click to close.";
             .split(inner);
         let left = panes[0];
         let right = panes[1];
-        if left.height == 0 || left.width == 0 {
+        if left.height < 4 || left.width == 0 {
             return;
         }
 
+        // Fixed columns: MODEL / CTX / PRICE, right-aligned to fixed widths.
+        let price_w = (left.width as usize / 6).clamp(7, 10);
+        let ctx_w = (left.width as usize / 6).clamp(5, 9);
+        let name_w = (left.width as usize)
+            .saturating_sub(price_w + ctx_w + 2)
+            .max(8);
+        let header = format!(
+            "{:<name_w$} {:>ctx_w$} {:>price_w$}",
+            "MODEL",
+            "CTX",
+            "PRICE",
+            name_w = name_w,
+            ctx_w = ctx_w,
+            price_w = price_w
+        );
+
         let sections = self.model_sections();
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let (filter_text, filter_style) = if self.modal.filter.is_empty() {
+            ("Type to filter...".to_string(), theme::subtle())
+        } else {
+            (self.modal.filter.clone(), theme::body())
+        };
         lines.push(Line::from(vec![
-            Span::styled("› ", theme::accent_text()),
-            Span::styled(self.modal.filter.clone(), theme::body()),
+            Span::styled("> ", theme::accent_text()),
+            Span::styled(filter_text, filter_style),
         ]));
         lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(header, theme::muted())));
+        lines.push(Line::from(""));
 
-        let max_rows = left.height.saturating_sub(3) as usize;
+        let reserved = lines.len() as u16 + 2; // footer + one gap row
+        let max_rows = left.height.saturating_sub(reserved) as usize;
         let mut drawn = 0usize;
         for (label, members) in &sections {
             if drawn >= max_rows {
                 break;
             }
             lines.push(Line::from(Span::styled(
-                format!("── {label}"),
+                format!("-- {label}"),
                 theme::subtle(),
             )));
             drawn += 1;
@@ -3862,111 +4190,149 @@ Press any key / click to close.";
                     ));
                 }
                 let selected = pos == self.modal.discovered_idx;
-                let left_txt = format!(
-                    "{} {} · {}",
-                    if selected { "›" } else { " " },
-                    theme::truncate_silent(&m.name, 26),
-                    theme::truncate_silent(&m.provider, 12)
-                );
-                let right_txt = format!(
-                    "{} {}",
-                    theme::shorten_context(m.context_length.unwrap_or(0)),
-                    theme::format_price(m.prompt_price)
-                );
-                let room = left
-                    .width
-                    .saturating_sub(theme::char_len(&left_txt) as u16 + 2)
-                    as usize;
-                let txt = format!(
+                let nm = format!(
                     "{}{}",
-                    left_txt,
-                    if room > theme::char_len(&right_txt) {
-                        format!("{:>width$}", right_txt, width = room)
-                    } else {
-                        String::new()
-                    }
+                    if selected { ">" } else { " " },
+                    ascii_truncate(&m.name, name_w.saturating_sub(1))
+                );
+                let ctx = theme::shorten_context(m.context_length.unwrap_or(0));
+                let price = price_label(m);
+                let row = format!(
+                    "{:<name_w$} {:>ctx_w$} {:>price_w$}",
+                    nm,
+                    ctx,
+                    price,
+                    name_w = name_w,
+                    ctx_w = ctx_w,
+                    price_w = price_w
                 );
                 let style = if selected {
-                    theme::selected_row()
+                    chip_style()
                 } else if m.deprecated {
                     theme::subtle()
                 } else {
                     theme::body()
                 };
-                lines.push(Line::from(Span::styled(
-                    theme::truncate_silent(&txt, left.width as usize),
-                    style,
-                )));
+                lines.push(Line::from(Span::styled(row, style)));
                 drawn += 1;
             }
         }
+        if drawn == 0 {
+            lines.push(Line::from(Span::styled(
+                "No models match this filter.",
+                theme::subtle(),
+            )));
+        }
         f.render_widget(Paragraph::new(lines), left);
 
+        // A dim left divider is the only inner border; the outer popup owns the
+        // rounded accent language. Surface fill keeps the inspector readable.
         let detail_block = Block::default()
             .borders(Borders::LEFT)
-            .border_style(theme::border_style())
-            .style(Style::default().bg(Palette::bg()));
+            .border_type(BorderType::Plain)
+            .border_style(theme::border_dim_style())
+            .style(Style::default().bg(Palette::surface()));
         let detail = detail_block.inner(right);
         f.render_widget(detail_block, right);
+        if detail.width == 0 {
+            return;
+        }
+        let doc_w = detail.width.saturating_sub(2) as usize;
         let mut dlines: Vec<Line<'static>> = Vec::new();
         if let Some(m) = self.modal.selected_model().cloned() {
             dlines.push(Line::from(Span::styled(
                 m.name.clone(),
                 theme::accent_text(),
             )));
-            for l in theme::wrap_text(&m.id, 1, detail.width.saturating_sub(1) as usize) {
-                dlines.push(Line::from(Span::styled(l, theme::body())));
+            for l in theme::wrap_text(&m.id, 2, doc_w) {
+                dlines.push(Line::from(Span::styled(l, theme::muted())));
             }
             dlines.push(Line::from(""));
-            dlines.push(Line::from(Span::styled(
-                format!("provider   {}", m.provider),
-                theme::muted(),
-            )));
-            dlines.push(Line::from(Span::styled(
-                format!(
-                    "context    {} / max {}",
-                    theme::shorten_context(m.context_length.unwrap_or(0)),
-                    theme::shorten_context(m.max_output.unwrap_or(0))
+            let ctx = if m.context_length.unwrap_or(0) == 0 {
+                "(no limit)".to_string()
+            } else {
+                theme::shorten_context(m.context_length.unwrap_or(0))
+            };
+            let max_out = if m.max_output.unwrap_or(0) == 0 {
+                "(no limit)".to_string()
+            } else {
+                theme::shorten_context(m.max_output.unwrap_or(0))
+            };
+            let kind = match m.price_kind {
+                PriceKind::Free => "free",
+                PriceKind::Fixed => "fixed",
+                PriceKind::Dynamic => "dynamic",
+                PriceKind::Unknown => "unknown",
+            };
+            for (label, value) in [
+                (
+                    "Provider",
+                    ascii_truncate(&m.provider, doc_w.saturating_sub(10)),
                 ),
-                theme::muted(),
-            )));
-            dlines.push(Line::from(Span::styled(
-                format!(
-                    "pricing    in {} · out {} ({})",
-                    theme::format_price(m.prompt_price),
-                    theme::format_price(m.completion_price),
-                    match m.price_kind {
-                        PriceKind::Free => "free",
-                        PriceKind::Fixed => "fixed",
-                        PriceKind::Dynamic => "dynamic",
-                        PriceKind::Unknown => "unknown",
-                    }
+                ("Context", ctx),
+                ("Max out", max_out),
+                ("Price in", price_label(&m)),
+                (
+                    "Price out",
+                    if m.price_kind == PriceKind::Free {
+                        "Free".to_string()
+                    } else {
+                        theme::format_price(m.completion_price)
+                    },
                 ),
-                theme::muted(),
-            )));
+                ("Kind", kind.to_string()),
+            ] {
+                dlines.push(Line::from(Span::styled(
+                    format!("  {label:<9} {value}"),
+                    theme::muted(),
+                )));
+            }
             if m.deprecated {
-                dlines.push(Line::from(Span::styled("deprecated", theme::warn_text())));
+                dlines.push(Line::from(Span::styled("  DEPRECATED", theme::warn_text())));
             }
             dlines.push(Line::from(""));
-            for l in theme::wrap_text(
-                if m.description.is_empty() {
-                    "(no description)"
-                } else {
-                    &m.description
-                },
-                1,
-                detail.width.saturating_sub(1) as usize,
-            ) {
+            let desc = if m.description.trim().is_empty() {
+                "No description available for this model."
+            } else {
+                &m.description
+            };
+            for l in theme::wrap_text(desc, 2, doc_w) {
                 dlines.push(Line::from(Span::styled(l, theme::body())));
             }
             dlines.push(Line::from(""));
             dlines.push(Line::from(Span::styled(
-                format!("key: {}", self.modal.preset().key_env),
+                format!("  {:<9} {}", "Key", self.modal.preset().key_env),
                 theme::subtle(),
             )));
+            dlines.push(Line::from(""));
+            if self.modal.preset().oauth.is_some() {
+                let label = "[Sign in]";
+                let sy = detail.y + dlines.len() as u16;
+                if sy < detail.y + detail.height {
+                    self.modal_button_rects.push((
+                        Rect {
+                            x: detail.x + 2,
+                            y: sy,
+                            width: label.chars().count() as u16,
+                            height: 1,
+                        },
+                        "signin".into(),
+                    ));
+                    dlines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(label, chip_style()),
+                        Span::raw("  Ctrl-A"),
+                    ]));
+                }
+            } else {
+                dlines.push(Line::from(Span::styled(
+                    "  Browser sign-in not available",
+                    theme::subtle(),
+                )));
+            }
         } else {
             dlines.push(Line::from(Span::styled(
-                "Type to filter · ↑↓ to select.",
+                "Type to filter, then select a model.",
                 theme::subtle(),
             )));
         }
@@ -3981,7 +4347,7 @@ Press any key / click to close.";
             };
             f.render_widget(
                 Paragraph::new(Span::styled(
-                    "↑↓ select · Enter activate · Ctrl-A sign in · Esc back",
+                    "Up/Down select - Enter activate - Ctrl-A sign in - Esc back - click a model to activate",
                     theme::subtle(),
                 )),
                 footer,
@@ -4452,9 +4818,11 @@ Press any key / click to close.";
         let Some(input) = self.input_rect else {
             return;
         };
-        let h = (overlay.matches.len() as u16 + 2).clamp(3, 9);
-        let w = input.width.clamp(16, 60);
-        let y = input.y.saturating_sub(h);
+        let shown = overlay.matches.len().min(7);
+        let h = (shown as u16 + 5).clamp(5, 12);
+        let w = input.width.clamp(24, 64);
+        // One row of breathing room above the input's single top hairline.
+        let y = input.y.saturating_sub(h + 1);
         let area = Rect {
             x: input.x,
             y,
@@ -4468,6 +4836,9 @@ Press any key / click to close.";
         if inner.height == 0 {
             return;
         }
+        let desc_col = 18usize.min(inner.width as usize);
+        let desc_w = (inner.width as usize).saturating_sub(desc_col);
+        let limit = inner.height.saturating_sub(2) as usize; // gap + footer
         let mut lines: Vec<Line<'static>> = Vec::new();
         if overlay.matches.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -4475,12 +4846,7 @@ Press any key / click to close.";
                 theme::subtle(),
             )));
         }
-        for (pos, &idx) in overlay
-            .matches
-            .iter()
-            .take(inner.height.saturating_sub(1) as usize)
-            .enumerate()
-        {
+        for (pos, &idx) in overlay.matches.iter().take(limit).enumerate() {
             let cmd = &self.cmds[idx];
             let y = inner.y + lines.len() as u16;
             self.cmd_rects.push((
@@ -4492,32 +4858,37 @@ Press any key / click to close.";
                 },
                 idx,
             ));
-            let left = format!(
-                "{}/{}  {}",
-                if pos == overlay.selected { "›" } else { " " },
-                cmd.name,
-                cmd.hint
-            );
-            let right = format!("— {}", cmd.description);
-            let room = inner
-                .width
-                .saturating_sub(theme::char_len(&left) as u16 + 1) as usize;
-            let txt = if room >= theme::char_len(&right) {
-                format!("{left}{:>width$}", right, width = room)
+            let selected = pos == overlay.selected;
+            let mut spans = vec![
+                Span::styled(if selected { ">" } else { " " }, theme::accent_text()),
+                Span::styled(format!("/{}", cmd.name), theme::accent_text()),
+            ];
+            let mut used = 2 + cmd.name.chars().count(); // rail + slash + name
+            let args = command_args(cmd);
+            if !args.is_empty() {
+                let a = format!(" [{}]", args);
+                used += a.chars().count();
+                spans.push(Span::styled(a, theme::muted()));
+            }
+            spans.push(Span::raw(" ".repeat(desc_col.saturating_sub(used))));
+            let desc = if cmd.description.trim().is_empty() {
+                format!("Run /{}", cmd.name)
             } else {
-                left
+                cmd.description.clone()
             };
-            lines.push(Line::from(Span::styled(
-                theme::truncate_silent(&txt, inner.width as usize),
-                if pos == overlay.selected {
-                    theme::selected_row()
-                } else {
-                    theme::body()
-                },
-            )));
+            spans.push(Span::styled(
+                format!("{:<desc_w$}", ascii_truncate(&desc, desc_w)),
+                theme::muted(),
+            ));
+            lines.push(Line::from(spans).style(if selected {
+                chip_style()
+            } else {
+                Style::default()
+            }));
         }
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "↑↓ · Tab/Enter · Esc",
+            " Up/Down, Tab/Enter, Esc - click to insert",
             theme::subtle(),
         )));
         f.render_widget(Paragraph::new(lines), inner);
@@ -4597,21 +4968,46 @@ Press any key / click to close.";
             return;
         };
         let full = f.area();
-        let w = ((full.width as u32 * 88 / 100) as u16).clamp(24, 72);
-        let h = ((full.height as u32 * 64 / 100) as u16).clamp(7, 20);
-        let area = centered(full, 100, 100);
-        let area = Rect {
-            x: area
-                .x
-                .saturating_add(full.width.saturating_sub(w) / 2)
-                .min(full.x + full.width.saturating_sub(w)),
-            y: area
-                .y
-                .saturating_add(full.height.saturating_sub(h) / 2)
-                .min(full.y + full.height.saturating_sub(h)),
-            width: w,
-            height: h,
-        };
+        if full.width < 24 || full.height < 10 {
+            return;
+        }
+
+        // Group matches first so the panel can be sized to its content.
+        let mut grouped: Vec<(String, Vec<usize>)> = Vec::new();
+        for cat in commands::categories() {
+            let members: Vec<usize> = state
+                .matches
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    self.cmds
+                        .get(idx)
+                        .map(|c| c.category == *cat)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !members.is_empty() {
+                grouped.push((commands::category_label(*cat).to_string(), members));
+            }
+        }
+        let mut display: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut budget = 12usize;
+        for (label, members) in grouped {
+            if budget == 0 {
+                break;
+            }
+            let take = members.len().min(budget);
+            display.push((label, members[..take].to_vec()));
+            budget -= take;
+        }
+        let shown: usize = display.iter().map(|(_, v)| v.len()).sum();
+        // input + blank + section headers + rows + preview + two gaps + footer + 2 borders
+        let need = 8 + display.len() + shown;
+        let w = ((full.width as u32 * 88 / 100) as u16)
+            .clamp(36, 76)
+            .min(full.width);
+        let h = (need as u16).clamp(7, full.height.saturating_sub(2));
+        let area = centered_box(full, w, h);
         f.render_widget(Clear, area);
         let block = theme::popup_block(" Commands ");
         let inner = block.inner(area);
@@ -4619,42 +5015,34 @@ Press any key / click to close.";
         if inner.height < 3 {
             return;
         }
+
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let count = format!("{} matches", state.matches.len());
+        let (query, query_style) = if state.query.is_empty() {
+            ("Type a command...".to_string(), theme::subtle())
+        } else {
+            (state.query.clone(), theme::body())
+        };
+        let q_w = inner.width.saturating_sub(count.chars().count() + 2) as usize;
+        let q = ascii_truncate(&query, q_w);
+        let pad =
+            (inner.width as usize).saturating_sub(2 + q.chars().count() + count.chars().count());
         lines.push(Line::from(vec![
-            Span::styled("› ", theme::accent_text()),
-            Span::styled(state.query.clone(), theme::body()),
+            Span::styled("> ", theme::accent_text()),
+            Span::styled(q, query_style),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(count, theme::subtle()),
         ]));
         lines.push(Line::from(""));
 
-        let limit = (inner.height as usize).saturating_sub(4).min(12);
-        let mut drawn = 0usize;
-        for cat in commands::categories() {
-            if drawn >= limit {
-                break;
-            }
-            let mut section = Vec::new();
-            for &idx in state.matches.iter() {
-                if let Some(cmd) = self.cmds.get(idx) {
-                    if cmd.category == *cat {
-                        section.push(idx);
-                    }
-                }
-            }
-            if section.is_empty() {
-                continue;
-            }
+        for (label, members) in &display {
             lines.push(Line::from(Span::styled(
-                format!("── {}", commands::category_label(*cat)),
+                format!("-- {}", label),
                 theme::subtle(),
             )));
-            drawn += 1;
-            for idx in section {
-                if drawn >= limit {
-                    break;
-                }
+            for &idx in members {
                 let cmd = &self.cmds[idx];
                 let y = inner.y + lines.len() as u16;
-                let pos = state.matches.iter().position(|m| *m == idx).unwrap_or(0);
                 self.palette_rects.push((
                     Rect {
                         x: inner.x,
@@ -4664,44 +5052,63 @@ Press any key / click to close.";
                     },
                     idx,
                 ));
-                let left = format!(
-                    "{} {:<22}",
-                    if pos == state.selected { "›" } else { " " },
-                    theme::truncate_silent(&cmd.name, 22)
+                let pos = state.matches.iter().position(|m| *m == idx).unwrap_or(0);
+                let selected = pos == state.selected;
+                let name = format!("{}/{}", if selected { ">" } else { " " }, cmd.name);
+                let left = format!("{:<24}", ascii_truncate(&name, 24));
+                let desc = if cmd.description.trim().is_empty() {
+                    format!("Run /{}", cmd.name)
+                } else {
+                    cmd.description.clone()
+                };
+                let right_w = inner.width.saturating_sub(25) as usize;
+                lines.push(
+                    Line::from(vec![
+                        Span::styled(left, theme::accent_text()),
+                        Span::styled(
+                            format!("{:<right_w$}", ascii_truncate(&desc, right_w)),
+                            theme::muted(),
+                        ),
+                    ])
+                    .style(if selected {
+                        chip_style()
+                    } else {
+                        Style::default()
+                    }),
                 );
-                let right = theme::truncate_silent(
-                    &cmd.description,
-                    inner.width.saturating_sub(26) as usize,
-                );
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        left,
-                        if pos == state.selected {
-                            theme::accent_text()
-                        } else {
-                            theme::body()
-                        },
-                    ),
-                    Span::styled(
-                        format!(" {right}"),
-                        if pos == state.selected {
-                            theme::selected_row()
-                        } else {
-                            theme::muted()
-                        },
-                    ),
-                ]));
-                drawn += 1;
             }
         }
-        if drawn == 0 {
+        if shown == 0 {
             lines.push(Line::from(Span::styled(
                 "no matching commands",
                 theme::subtle(),
             )));
         }
+
+        lines.push(Line::from(""));
+        if let Some(&idx) = state.matches.get(state.selected) {
+            let cmd = &self.cmds[idx];
+            let desc = if cmd.description.trim().is_empty() {
+                format!("Run /{}", cmd.name)
+            } else {
+                cmd.description.clone()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  Preview: {}",
+                    ascii_truncate(&desc, inner.width.saturating_sub(12) as usize)
+                ),
+                theme::subtle(),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  Preview: no command selected",
+                theme::subtle(),
+            )));
+        }
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "↑↓ move · Enter run · Esc close",
+            " Up/Down move - Enter run - Esc close - click to run",
             theme::subtle(),
         )));
         f.render_widget(Paragraph::new(lines), inner);
@@ -4915,14 +5322,96 @@ fn truncate_title(s: &str) -> String {
 
 fn mask(s: &str) -> String {
     if s.is_empty() {
-        "(paste here — typed/pasted key is masked)".to_string()
+        "(paste key here)".to_string()
     } else {
         format!(
             "{} ({} chars)",
-            "•".repeat(s.chars().count().min(24)),
+            "*".repeat(s.chars().count().min(24)),
             s.chars().count()
         )
     }
+}
+
+/// Ember-on-accent-soft chip: selected rows and clickable controls.
+fn chip_style() -> Style {
+    Style::default()
+        .fg(Palette::accent())
+        .bg(Palette::accent_soft())
+}
+
+/// ASCII-safe truncation ("..." rather than an ellipsis glyph) for surfaces
+/// where a capture harness may garble non-ASCII punctuation.
+fn ascii_truncate(s: &str, max: usize) -> String {
+    if theme::char_len(s) <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    if max <= 3 {
+        return ".".repeat(max);
+    }
+    let mut out: String = s.chars().take(max - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Arguments shown after the command name in the slash popup. The catalog's
+/// `hint` is `/name [args]`; only the trailing arguments belong in this column.
+fn command_args(cmd: &CommandEntry) -> String {
+    let hint = cmd.hint.trim().trim_start_matches('/');
+    match hint.find(char::is_whitespace) {
+        Some(i) => hint[i..].trim().to_string(),
+        None => String::new(),
+    }
+}
+
+fn price_label(m: &ModelInfo) -> String {
+    if m.price_kind == PriceKind::Free {
+        "Free".to_string()
+    } else {
+        theme::format_price(m.prompt_price)
+    }
+}
+
+fn centered_box(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+/// Best-effort clipboard write. Tries the common X11 and macOS helpers and
+/// reports whether any of them accepted the text.
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write as _;
+    for (program, args) in [
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("pbcopy", &[][..]),
+    ] {
+        let Ok(mut child) = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_ok() {
+                drop(stdin); // close the pipe so the helper can flush
+                let _ = child.wait();
+                return true;
+            }
+        }
+        let _ = child.kill();
+    }
+    false
 }
 
 fn sorted_chat_indices(chats: &[ChatSession]) -> Vec<usize> {
