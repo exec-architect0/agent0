@@ -869,10 +869,12 @@ impl App {
                 c.title = truncate_title(&prompt);
             }
             c.messages.push(DisplayMsg::new("user", prompt.clone()));
-            self.msg_version = self.msg_version.wrapping_add(1);
             c.running = true;
             c.streaming.clear();
             c.unread = false;
+        }
+        if echo {
+            self.msg_version = self.msg_version.wrapping_add(1);
         }
         let scratch = !echo;
         let interrupt = self.interrupt_for(&chat.id);
@@ -3563,9 +3565,9 @@ impl App {
                         // position within 400ms) opens the popup.
                         let now = std::time::Instant::now();
                         let double = matches!(
-                            self.graph_last_click,
-                            Some((prev, _, t)) if prev == id
-                                && now.duration_since(t) <= Duration::from_millis(400)
+                            &self.graph_last_click,
+                            Some((ref prev, _, t)) if prev == &id
+                                && now.duration_since(*t) <= Duration::from_millis(400)
                         );
                         self.graph_last_click = Some((id.clone(), (x, y), now));
                         self.graph_selected = Some(id);
@@ -4462,10 +4464,11 @@ impl App {
                 Span::styled(w.clone(), theme::body()),
             ]));
         }
+        let model_rows_u16 = u16::try_from(model_rows).unwrap_or(u16::MAX);
         f.render_widget(
             Paragraph::new(lines),
             Rect {
-                height: model_rows,
+                height: model_rows_u16,
                 ..inner
             },
         );
@@ -4505,7 +4508,7 @@ impl App {
                 .saturating_add(2)
                 .saturating_add(cur_col.min(text_w.saturating_sub(1)) as u16);
             let cy = inner.y + (cur_row - start) as u16;
-            if cx < inner.x + inner.width && cy < inner.y + model_rows {
+            if cx < inner.x + inner.width && cy < inner.y + model_rows_u16 {
                 f.buffer_mut().set_style(
                     Rect {
                         x: cx,
@@ -6873,7 +6876,7 @@ fn wrap_with_cursor(text: &str, cursor: usize, width: usize) -> (Vec<String>, (u
     {
         let off = (cursor - p.char_start).min(p.len);
         // Trailing whitespace after the last word maps to the line end.
-        let line_len = lines.get(p.row).map(theme::char_len).unwrap_or(0);
+        let line_len = lines.get(p.row).map(|s| theme::char_len(s)).unwrap_or(0);
         let col = (p.col + off).min(line_len);
         return (lines, (p.row, col));
     }
