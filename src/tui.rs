@@ -279,6 +279,32 @@ enum MsgAction {
     Copy,
 }
 
+/// Clickable action in a mouse-first footer. Footers always lead with these
+/// chips; key hints are a muted second-class citizen on the same line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum FooterAction {
+    ChoosePreset,
+    Discover,
+    SaveDefault,
+    SignIn,
+    Cancel,
+    SelectModel,
+    Back,
+    Run,
+    Close,
+    Insert,
+    Dismiss,
+    ApplyPicker,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    GraphBack,
+    GraphPause,
+    GraphStop,
+    GraphWake,
+    GraphArchive,
+}
+
 /// Rendered message transcript cache. Rebuild only when the chat changes.
 struct MsgCache {
     key: (String, usize, usize, usize, usize),
@@ -304,6 +330,8 @@ pub struct App {
     // graph
     graph_offset: (i32, i32),
     graph_zoom: u8,
+    /// Recompute the viewport-centered default offset on the next graph draw.
+    graph_center_pending: bool,
     graph_selected: Option<String>,
     graph_last_mouse: Option<(u16, u16)>,
     popup_open: bool,
@@ -360,6 +388,8 @@ pub struct App {
     empty_new_rect: Option<Rect>,
     status_action_rects: Vec<(Rect, &'static str)>,
     sidebar_more_rect: Option<(Rect, String)>,
+    /// Footer chips recorded by the most recent draw, in screen coordinates.
+    footer_rects: Vec<(Rect, FooterAction)>,
     should_quit: bool,
     cwd: std::path::PathBuf,
     reg_cache: Option<(Registry, u64)>,
@@ -411,6 +441,7 @@ impl App {
             modal: ProviderModal::new(),
             graph_offset: (0, 0),
             graph_zoom: 1,
+            graph_center_pending: true,
             graph_selected: None,
             graph_last_mouse: None,
             popup_open: false,
@@ -461,6 +492,7 @@ impl App {
             empty_new_rect: None,
             status_action_rects: vec![],
             sidebar_more_rect: None,
+            footer_rects: vec![],
             should_quit: false,
             cwd,
             reg_cache: None,
@@ -598,6 +630,13 @@ impl App {
             self.activate_chat(&next);
         }
         self.save_chats();
+    }
+
+    /// Destructive menu action: interrupt, drop the chat, persist. The menu
+    /// rect for this row is recorded in `menu_rects` by `draw_chat_menu`.
+    fn delete_chat(&mut self, chat_id: &str) {
+        self.close_chat(chat_id);
+        self.set_status("chat deleted");
     }
 
     fn archive_chat(&mut self, chat_id: &str) {
@@ -1349,7 +1388,7 @@ impl App {
             }
 
             // Agents
-            "graph" => self.view = View::Graph,
+            "graph" => self.enter_graph(),
             "agents" => {
                 let reg = self.graph_registry();
                 let mut options: Vec<String> = reg.agents.keys().cloned().collect();
@@ -1488,6 +1527,15 @@ impl App {
 
     /// Cached registry snapshot for the graph (refresh ~2s), avoiding
     /// per-frame disk IO in draw (audit fix).
+    /// Single entry point into the graph: every path re-centers on next draw.
+    fn enter_graph(&mut self) {
+        self.view = View::Graph;
+        self.popup_open = false;
+        self.graph_zoom = 1;
+        self.graph_offset = (0, 0);
+        self.graph_center_pending = true;
+    }
+
     fn graph_registry(&mut self) -> Registry {
         let fresh = self
             .reg_cache
@@ -1620,6 +1668,166 @@ impl App {
         });
     }
 
+    /// Footer chips for graph controls reuse the keyboard semantics, including
+    /// group variants when a job group is selected.
+    fn footer_graph_action(&mut self, action: FooterAction) {
+        let is_group = self
+            .graph_selected
+            .as_deref()
+            .map(|s| s.starts_with("group:"))
+            .unwrap_or(false);
+        let action = match (is_group, action) {
+            (true, FooterAction::GraphPause) => GraphAction::GroupRun,
+            (true, FooterAction::GraphStop) => GraphAction::GroupStop,
+            (true, FooterAction::GraphArchive) => GraphAction::GroupArchive,
+            (false, FooterAction::GraphPause) => GraphAction::Pause,
+            (false, FooterAction::GraphStop) => GraphAction::Stop,
+            (false, FooterAction::GraphWake) => GraphAction::Wake,
+            (false, FooterAction::GraphArchive) => GraphAction::Archive,
+            _ => return,
+        };
+        self.graph_action(action);
+        self.reg_cache = None;
+    }
+
+    /// Dispatch a click on a recorded footer chip. Single router for every
+    /// popup/modal/palette so mouse and keyboard share the same semantics.
+    fn apply_footer_action(&mut self, action: FooterAction) {
+        match action {
+            FooterAction::ChoosePreset => {
+                self.modal.stage = ModalStage::Fields;
+                self.modal.field = 0;
+                self.modal.msg.clear();
+            }
+            FooterAction::Discover => self.start_discovery(),
+            FooterAction::SaveDefault => self.save_with_default_model(),
+            FooterAction::SignIn => self.start_oauth_signin(),
+            FooterAction::Cancel => {
+                if self.config.has_usable_provider() {
+                    self.provider_open = false;
+                }
+            }
+            FooterAction::SelectModel => self.activate_selected_model(),
+            FooterAction::Back => {
+                self.modal.stage = ModalStage::Fields;
+                self.modal.msg.clear();
+            }
+            FooterAction::Run => {
+                let idx = self
+                    .palette
+                    .as_ref()
+                    .and_then(|p| p.matches.get(p.selected).copied());
+                if let Some(idx) = idx {
+                    self.accept_command(idx, false);
+                } else {
+                    self.palette = None;
+                }
+            }
+            FooterAction::Close => {
+                if self.view == View::Help {
+                    self.view = View::Chat;
+                } else if self.popup_open {
+                    self.popup_open = false;
+                } else {
+                    self.palette = None;
+                }
+            }
+            FooterAction::Insert => {
+                let idx = self
+                    .cmd_overlay
+                    .as_ref()
+                    .and_then(|o| o.matches.get(o.selected).copied());
+                if let Some(idx) = idx {
+                    self.accept_command(idx, true);
+                }
+            }
+            FooterAction::Dismiss => {
+                self.cmd_overlay = None;
+                self.picker = None;
+                self.palette = None;
+                self.chat_menu = None;
+                self.menu_anchor = None;
+                self.popup_open = false;
+            }
+            FooterAction::ApplyPicker => self.apply_picker(),
+            FooterAction::ZoomIn => {
+                self.graph_zoom = self.graph_zoom.saturating_add(1).min(3);
+            }
+            FooterAction::ZoomOut => {
+                self.graph_zoom = self.graph_zoom.saturating_sub(1).max(1);
+            }
+            FooterAction::Fit => self.graph_fit(),
+            FooterAction::GraphBack => self.graph_back(),
+            a @ (FooterAction::GraphPause
+            | FooterAction::GraphStop
+            | FooterAction::GraphWake
+            | FooterAction::GraphArchive) => self.footer_graph_action(a),
+        }
+    }
+
+    /// Build one footer line: clickable chips first (recorded in
+    /// `footer_rects` for mouse dispatch), then a muted key hint. Callers
+    /// clear `footer_rects` at the start of the owning overlay's draw so
+    /// only the topmost overlay's chips survive the frame.
+    fn footer_line(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_x: u16,
+        chips: &[(&str, FooterAction)],
+        hint: &str,
+    ) -> Line<'static> {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut cx = x;
+        for (label, action) in chips {
+            let w = (theme::char_len(label) as u16).saturating_add(1);
+            if cx.saturating_add(w) > max_x {
+                break;
+            }
+            self.footer_rects.push((
+                Rect {
+                    x: cx,
+                    y,
+                    width: w,
+                    height: 1,
+                },
+                *action,
+            ));
+            spans.push(Span::styled(format!("{label} "), chip_style()));
+            cx = cx.saturating_add(w);
+        }
+        if !hint.is_empty() && cx < max_x {
+            let avail = (max_x - cx) as usize;
+            let h = truncate_words(hint, avail);
+            if !h.is_empty() {
+                spans.push(Span::styled(h, theme::subtle()));
+            }
+        }
+        Line::from(spans)
+    }
+
+    /// Render a footer line directly into `area` (single-row footers that
+    /// sit at a fixed rect rather than inside a `Vec<Line>`).
+    fn draw_footer_line(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        chips: &[(&str, FooterAction)],
+        hint: &str,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let line = self.footer_line(
+            area.x,
+            area.y,
+            area.x.saturating_add(area.width),
+            chips,
+            hint,
+        );
+        f.render_widget(Paragraph::new(line), area);
+    }
+
     fn modal_clear_for_preset(&mut self) {
         self.modal.api_key.clear();
         self.modal.base_url.clear();
@@ -1745,6 +1953,32 @@ impl App {
         });
         self.set_status(format!("provider {} ready", self.config.active_provider));
         self.save_chats();
+    }
+
+    /// Save using the typed model or the preset default. Never logs the key.
+    fn save_with_default_model(&mut self) {
+        let p = self.modal.preset();
+        let model = if self.modal.model.trim().is_empty() {
+            p.default_model.to_string()
+        } else {
+            self.modal.model.trim().to_string()
+        };
+        self.finish_provider_setup(model);
+    }
+
+    /// Activate the highlighted discovered model, falling back to the typed
+    /// model / preset default (same rule as Enter in the model picker).
+    fn activate_selected_model(&mut self) {
+        let model = self
+            .modal
+            .selected_model()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        if model.is_empty() {
+            self.save_with_default_model();
+        } else {
+            self.finish_provider_setup(model);
+        }
     }
 
     // ---------------- Events ----------------
@@ -2047,8 +2281,7 @@ impl App {
             }
             PickerAction::Agents => {
                 self.graph_selected = Some(value);
-                self.view = View::Graph;
-                self.popup_open = false;
+                self.enter_graph();
                 self.reg_cache = None;
             }
         }
@@ -2167,7 +2400,7 @@ impl App {
             }
             4 => self.set_status("Move to project is not available in this build"),
             5 => self.archive_chat(chat_id),
-            6 => self.close_chat(chat_id),
+            6 => self.delete_chat(chat_id),
             _ => {}
         }
     }
@@ -2270,8 +2503,7 @@ impl App {
             return;
         }
         if Self::graph_toggle_key(code, mods, self.input.is_empty()) {
-            self.view = View::Graph;
-            self.popup_open = false;
+            self.enter_graph();
             return;
         }
         if self.input.is_empty() && (code == KeyCode::Char('?') || code == KeyCode::F(1)) {
@@ -2444,6 +2676,8 @@ impl App {
         self.graph_offset = (0, 0);
         self.graph_zoom =
             ui_graph::fit_zoom(layout.extent, (w.saturating_sub(4), h.saturating_sub(4)));
+        // Re-center on the next draw using the fitted zoom.
+        self.graph_center_pending = true;
     }
 
     fn handle_popup_key(&mut self, code: KeyCode, mods: KeyModifiers) {
@@ -2618,6 +2852,26 @@ impl App {
 
     fn handle_mouse(&mut self, me: crossterm::event::MouseEvent) {
         let (x, y) = (me.column, me.row);
+        // Mouse-first footers: when an overlay (or the graph view, whose
+        // footer carries zoom/fit/back chips) is open, footer chips win
+        // over every other hit test. `footer_rects` holds only the topmost
+        // overlay's chips from the most recent draw.
+        let overlay_open = self.provider_open
+            || self.palette.is_some()
+            || self.picker.is_some()
+            || self.cmd_overlay.is_some()
+            || self.chat_menu.is_some()
+            || self.popup_open
+            || self.view == View::Graph
+            || self.view == View::Help;
+        if overlay_open && matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
+            for (r, action) in self.footer_rects.clone().into_iter().rev() {
+                if rect_contains(r, x, y) {
+                    self.apply_footer_action(action);
+                    return;
+                }
+            }
+        }
         if self.provider_open {
             if matches!(me.kind, MouseEventKind::Down(MouseButton::Left)) {
                 for (provider_id, r) in self.modal_configured_rects.clone() {
@@ -2756,10 +3010,7 @@ impl App {
                     for (r, id) in self.status_action_rects.clone() {
                         if rect_contains(r, x, y) {
                             match id {
-                                "graph" => {
-                                    self.view = View::Graph;
-                                    self.popup_open = false;
-                                }
+                                "graph" => self.enter_graph(),
                                 "commands" => self.open_palette(""),
                                 "help" => self.view = View::Help,
                                 _ => {}
@@ -3113,6 +3364,9 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame, tick: u64) {
         theme::apply_base(f);
+        // Footer chips are re-recorded every frame by the visible overlays;
+        // clear first so a closed overlay can never leave stale click targets.
+        self.footer_rects.clear();
         match self.view {
             View::Graph => self.draw_graph(f, tick),
             View::Help => {
@@ -3777,6 +4031,9 @@ impl App {
 
     fn draw_help(&mut self, f: &mut Frame) {
         let area = centered(f.area(), 74, 72);
+        // Help is topmost: its [Close] chip replaces any footer chips
+        // recorded by the chat layer drawn underneath.
+        self.footer_rects.clear();
         f.render_widget(Clear, area);
         let block = theme::popup_block(" Help ");
         let inner = block.inner(area);
@@ -3800,29 +4057,54 @@ Graph: drag / HJKL / arrows pan · +/- zoom · f fit · 0 reset
        popup: 1/2/3 tabs · P pause · S stop · W wake · A archive
 
 Only one ember accent marks active things. Status lives on the
-bottom line. Notebook tools are on-demand; raw log is immutable.
-Press any key / click to close.";
+bottom line. Notebook tools are on-demand; raw log is immutable.";
+        let body = Rect {
+            height: inner.height.saturating_sub(1),
+            ..inner
+        };
         f.render_widget(
             Paragraph::new(
-                theme::wrap_text(text, 1, inner.width as usize)
+                theme::wrap_text(text, 1, body.width as usize)
                     .into_iter()
                     .map(|l| Line::from(Span::styled(l, theme::body())))
                     .collect::<Vec<_>>(),
             ),
-            inner,
+            body,
         );
+        if inner.height > 1 {
+            let footer = Rect {
+                x: inner.x,
+                y: inner.y + inner.height - 1,
+                width: inner.width,
+                height: 1,
+            };
+            self.draw_footer_line(
+                f,
+                footer,
+                &[("[Close]", FooterAction::Close)],
+                "Press any key / click to close",
+            );
+        }
     }
 
     // ---------------- Provider modal ----------------
 
     /// Content-sized modal height: no 26 blank rows under the useful lines.
+    /// The model picker is capped at 22 rows total.
     fn modal_content_height(&self) -> u16 {
         let base = match self.modal.stage {
             ModalStage::Presets => {
                 9 + presets().len() as u16 + self.config.providers.len().max(1) as u16
             }
-            ModalStage::Fields => 14,
-            ModalStage::Models => 28,
+            ModalStage::Fields => 11,
+            ModalStage::Models => {
+                let rows = self.modal.visible.len().min(12) as u16;
+                let sections = self.model_sections().len() as u16;
+                // 2 borders + filter/blank/header/blank (4) + rows + section
+                // headers + gap/footer (2); never exceed 22 rows, never
+                // shrink below a usable picker.
+                (8 + rows + sections).clamp(12, 22)
+            }
             ModalStage::Working => 6,
         };
         let extra = if self.modal.msg.is_empty()
@@ -3864,6 +4146,9 @@ Press any key / click to close.";
         self.modal_configured_rects.clear();
         self.modal_field_rects.clear();
         self.modal_model_rects.clear();
+        // Topmost overlay this frame: its footer chips replace any recorded
+        // by the chat/graph layers drawn underneath.
+        self.footer_rects.clear();
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -3872,7 +4157,7 @@ Press any key / click to close.";
             ModalStage::Presets => {
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 lines.push(Line::from(Span::styled(
-                    "Up/Down select - Enter choose - click a row. No config-file editing.",
+                    "Click a provider row, or choose a preset below. No config-file editing.",
                     theme::subtle(),
                 )));
                 lines.push(Line::from(""));
@@ -3900,16 +4185,18 @@ Press any key / click to close.";
                             ));
                         }
                         let active = p.id == self.config.active_provider;
-                        // ASCII-only: fixed columns, no exotic glyphs that a capture can garble.
+                        // Fixed columns (id 12 / model 20) so the bracketed
+                        // model and trailing label can never collide with
+                        // the id; truncation is at word boundaries.
                         let txt = format!(
-                            " {} {} [{}] {}",
+                            " {} {:<12} [{:<20}] {}",
                             if active { "*" } else { " " },
-                            ascii_truncate(&p.id, 12),
-                            ascii_truncate(&p.model, 20),
+                            truncate_words(&p.id, 12),
+                            truncate_words(&p.model, 20),
                             if active { "active" } else { "" }
                         );
                         lines.push(Line::from(Span::styled(
-                            ascii_truncate(&txt, inner.width as usize),
+                            truncate_words(&txt, inner.width as usize),
                             if active {
                                 theme::accent_text()
                             } else {
@@ -3935,8 +4222,11 @@ Press any key / click to close.";
                         },
                     ));
                     let sel = i == self.modal.preset_idx;
-                    let name = ascii_truncate(p.name, 18);
-                    let url = ascii_truncate(p.base_url, 34);
+                    // Fixed-width name (18) / URL (34) columns: the key-env
+                    // label starts at a fixed column and can never collide
+                    // with a long URL. Word-boundary truncation with `…`.
+                    let name = truncate_words(p.name, 18);
+                    let url = truncate_words(p.base_url, 34);
                     let txt = format!(
                         "{} {:<18} {:<34} key: {}",
                         if sel { ">" } else { " " },
@@ -3945,6 +4235,9 @@ Press any key / click to close.";
                         p.key_env
                     );
                     lines.push(Line::from(Span::styled(
+                        // Last-resort clip only: the fixed name/URL fields
+                        // above already truncated at word boundaries, and a
+                        // word cut here would drop the key-env column.
                         ascii_truncate(&txt, inner.width as usize),
                         if sel { chip_style() } else { theme::muted() },
                     )));
@@ -4014,7 +4307,7 @@ Press any key / click to close.";
                             },
                         ),
                         Span::styled(
-                            ascii_truncate(val, inner.width.saturating_sub(24) as usize),
+                            truncate_words(val, inner.width.saturating_sub(24) as usize),
                             if active {
                                 theme::body()
                             } else {
@@ -4028,45 +4321,10 @@ Press any key / click to close.";
                     }
                     lines.push(Line::from(spans));
                 }
+                // The action row is the mouse-first footer appended by
+                // `render_modal_lines`: [Discover] [Save with default]
+                // [Sign in] [Cancel] chips lead, key hints trail muted.
                 lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "Enter: discover & save - Tab: next field - Esc: back",
-                    theme::subtle(),
-                )));
-                let btn_y = inner.y + (lines.len() as u16) + 1;
-                if btn_y < inner.y + inner.height {
-                    let (label, id) = if self.modal.discover_failed {
-                        ("[Save with default model]", "save")
-                    } else {
-                        ("[Discover models & save]", "discover")
-                    };
-                    let bw = theme::char_len(label) as u16 + 1;
-                    self.modal_button_rects.push((
-                        Rect {
-                            x: inner.x,
-                            y: btn_y,
-                            width: bw,
-                            height: 1,
-                        },
-                        id.into(),
-                    ));
-                    let mut spans = vec![Span::styled(label, chip_style())];
-                    if p.oauth.is_some() {
-                        let sign = "[Sign in with browser]";
-                        self.modal_button_rects.push((
-                            Rect {
-                                x: inner.x + bw + 1,
-                                y: btn_y,
-                                width: theme::char_len(sign) as u16 + 1,
-                                height: 1,
-                            },
-                            "signin".into(),
-                        ));
-                        spans.push(Span::styled(format!("  {sign}"), chip_style()));
-                    }
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(spans));
-                }
                 self.render_modal_lines(f, inner, lines, tick);
             }
             ModalStage::Models => self.draw_model_picker(f, inner),
@@ -4076,7 +4334,7 @@ Press any key / click to close.";
                         format!("{} {}", spinner(tick), self.modal.msg),
                         theme::accent_text(),
                     )),
-                    Line::from(Span::styled("Esc cancels back to fields.", theme::subtle())),
+                    Line::from(""),
                 ];
                 self.render_modal_lines(f, inner, lines, tick);
             }
@@ -4090,20 +4348,46 @@ Press any key / click to close.";
         mut lines: Vec<Line<'static>>,
         _tick: u64,
     ) {
-        if self.config.has_usable_provider() {
-            let y = inner.y + lines.len() as u16;
-            if y < inner.y + inner.height {
-                self.modal_button_rects.push((
-                    Rect {
-                        x: inner.x,
-                        y,
-                        width: 10,
-                        height: 1,
-                    },
-                    "cancel".into(),
-                ));
-            }
-            lines.push(Line::from(Span::styled(" [Cancel] ", chip_style())));
+        // Mouse-first footer: clickable chips lead the line (recorded in
+        // `footer_rects`, dispatched via `apply_footer_action`); key hints
+        // trail muted on the same line. No stage footer is hint-only.
+        let (chips, hint): (Vec<(&str, FooterAction)>, &str) = match self.modal.stage {
+            ModalStage::Presets => (
+                vec![
+                    ("[Choose preset]", FooterAction::ChoosePreset),
+                    ("[Cancel]", FooterAction::Cancel),
+                ],
+                "Enter choose · click a row",
+            ),
+            ModalStage::Fields => (
+                vec![
+                    ("[Discover]", FooterAction::Discover),
+                    ("[Save with default]", FooterAction::SaveDefault),
+                    ("[Sign in]", FooterAction::SignIn),
+                    ("[Cancel]", FooterAction::Cancel),
+                ],
+                "Enter discover · Tab next field",
+            ),
+            ModalStage::Models => (
+                vec![
+                    ("[Select model]", FooterAction::SelectModel),
+                    ("[Back]", FooterAction::Back),
+                    ("[Sign in]", FooterAction::SignIn),
+                ],
+                "Enter activate · Esc back",
+            ),
+            ModalStage::Working => (vec![("[Back]", FooterAction::Back)], "Esc back to fields"),
+        };
+        let y = inner.y + lines.len() as u16;
+        if y < inner.y + inner.height {
+            let line = self.footer_line(
+                inner.x,
+                y,
+                inner.x.saturating_add(inner.width),
+                &chips,
+                hint,
+            );
+            lines.push(line);
         }
         if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
             lines.push(Line::from(""));
@@ -4193,7 +4477,7 @@ Press any key / click to close.";
                 let nm = format!(
                     "{}{}",
                     if selected { ">" } else { " " },
-                    ascii_truncate(&m.name, name_w.saturating_sub(1))
+                    truncate_words(&m.name, name_w.saturating_sub(1))
                 );
                 let ctx = theme::shorten_context(m.context_length.unwrap_or(0));
                 let price = price_label(m);
@@ -4267,7 +4551,7 @@ Press any key / click to close.";
             for (label, value) in [
                 (
                     "Provider",
-                    ascii_truncate(&m.provider, doc_w.saturating_sub(10)),
+                    truncate_words(&m.provider, doc_w.saturating_sub(10)),
                 ),
                 ("Context", ctx),
                 ("Max out", max_out),
@@ -4345,12 +4629,16 @@ Press any key / click to close.";
                 width: inner.width,
                 height: 1,
             };
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    "Up/Down select - Enter activate - Ctrl-A sign in - Esc back - click a model to activate",
-                    theme::subtle(),
-                )),
+            // Mouse-first footer chips lead; key hints trail muted.
+            self.draw_footer_line(
+                f,
                 footer,
+                &[
+                    ("[Select model]", FooterAction::SelectModel),
+                    ("[Back]", FooterAction::Back),
+                    ("[Sign in]", FooterAction::SignIn),
+                ],
+                "Enter activate · Ctrl-A sign in · Esc back",
             );
         }
     }
@@ -4396,6 +4684,7 @@ Press any key / click to close.";
         self.node_rects.clear();
         self.button_rects.clear();
         self.popup_tab_rects.clear();
+        self.footer_rects.clear();
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -4416,6 +4705,24 @@ Press any key / click to close.";
                 .or_else(|| layout.nodes.first())
                 .map(|n| n.entry.id.clone());
             self.popup_scroll = 0;
+        }
+        // First draw after entering/fitting the graph: center the layout
+        // extent in the canvas. `screen_pos` maps `(p - offset) * zoom +
+        // origin`, so centering the scaled extent needs
+        // `offset = (scaled - canvas) / (2 * zoom)` per axis (canvas =
+        // frame minus the two-cell margins, footer row excluded on Y).
+        if self.graph_center_pending {
+            let zoom_i = (self.graph_zoom.clamp(1, 3)) as i32;
+            let canvas_w = area.width.saturating_sub(4) as i32;
+            let canvas_h = area.height.saturating_sub(5) as i32;
+            let scaled_w = layout.extent.0.saturating_mul(zoom_i);
+            let scaled_h = layout.extent.1.saturating_mul(zoom_i);
+            self.graph_offset = (
+                (scaled_w - canvas_w) / (2 * zoom_i),
+                (scaled_h - canvas_h) / (2 * zoom_i),
+            );
+            self.graph_center_pending = false;
+            self.clamp_graph_offset();
         }
         let origin = (
             area.x.saturating_add(2) as i16,
@@ -4562,13 +4869,21 @@ Press any key / click to close.";
             width: area.width,
             height: 1,
         };
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("● group boundary", theme::border_style()),
-                Span::styled(" · current chat only", theme::subtle()),
-                Span::styled(" · Esc back · +/- zoom · f fit", theme::subtle()),
-            ])),
+        // Mouse-first footer: zoom/fit/back chips lead, hints trail muted.
+        self.draw_footer_line(
+            f,
             footer,
+            &[
+                ("[Back]", FooterAction::GraphBack),
+                ("[Zoom -]", FooterAction::ZoomOut),
+                ("[Zoom +]", FooterAction::ZoomIn),
+                ("[Fit]", FooterAction::Fit),
+                ("[Pause]", FooterAction::GraphPause),
+                ("[Stop]", FooterAction::GraphStop),
+                ("[Wake]", FooterAction::GraphWake),
+                ("[Archive]", FooterAction::GraphArchive),
+            ],
+            "drag pan · click a node · ● group boundary · current chat only",
         );
         if self.popup_open {
             self.draw_node_popup(f, &reg, tick);
@@ -4578,6 +4893,8 @@ Press any key / click to close.";
     fn draw_node_popup(&mut self, f: &mut Frame, reg: &Registry, tick: u64) {
         let area = centered(f.area(), 72, 70);
         self.popup_rect = Some(area);
+        // Popup is topmost this frame: its footer chips replace the graph's.
+        self.footer_rects.clear();
         f.render_widget(Clear, area);
         let title = format!(
             " Agent — {} ",
@@ -4650,19 +4967,19 @@ Press any key / click to close.";
                         .map(|n| n.raw_log_path())
                         .unwrap_or_else(|| notebook_root().join(&id).join("raw_log.jsonl"));
                     let mut raw = std::fs::read_to_string(path).unwrap_or_default();
-                    cap_tail(&mut raw, 2000);
-                    if !text.is_empty() && !raw.is_empty() {
+                    cap_tail(&mut raw, 8000);
+                    // Human-readable log: `[exec N]` sections with the raw
+                    // output unescaped, never a JSON dump with literal `\n`.
+                    let human = humanize_raw_log(&raw);
+                    if !text.is_empty() && !human.is_empty() {
                         text.push_str("\n\n");
                     }
-                    text.push_str(&raw);
+                    text.push_str(&human);
                 }
                 if text.trim().is_empty() {
                     text = "No live stream or raw log yet for this agent.".to_string();
                 }
-                let lines: Vec<Line<'static>> = theme::wrap_text(&text, 1, content.width as usize)
-                    .into_iter()
-                    .map(|l| Line::from(Span::styled(l, theme::body())))
-                    .collect();
+                let lines: Vec<Line<'static>> = popup_display_lines(&text, content.width as usize);
                 f.render_widget(
                     Paragraph::new(lines).scroll((self.popup_scroll, 0)),
                     content,
@@ -4685,10 +5002,7 @@ Press any key / click to close.";
                     .map(|c| c.2.clone())
                     .unwrap_or_default();
                 let lines: Vec<Line<'static>> =
-                    theme::wrap_text(&cached, 1, content.width as usize)
-                        .into_iter()
-                        .map(|l| Line::from(Span::styled(l, theme::body())))
-                        .collect();
+                    popup_display_lines(&cached, content.width as usize);
                 f.render_widget(
                     Paragraph::new(lines).scroll((self.popup_scroll, 0)),
                     content,
@@ -4712,9 +5026,11 @@ Press any key / click to close.";
                             format!("monitor {}", g.monitor.as_deref().unwrap_or("-")),
                             theme::muted(),
                         )));
-                        for l in
-                            theme::wrap_text(&g.task, 1, content.width.saturating_sub(1) as usize)
-                        {
+                        for l in theme::wrap_text(
+                            &unescape_display_text(&g.task),
+                            1,
+                            content.width.saturating_sub(1) as usize,
+                        ) {
                             lines.push(Line::from(Span::styled(l, theme::body())));
                         }
                     }
@@ -4736,8 +5052,11 @@ Press any key / click to close.";
                         format!("cwd {}", a.cwd),
                         theme::muted(),
                     )));
-                    for l in theme::wrap_text(&a.task, 1, content.width.saturating_sub(1) as usize)
-                    {
+                    for l in theme::wrap_text(
+                        &unescape_display_text(&a.task),
+                        1,
+                        content.width.saturating_sub(1) as usize,
+                    ) {
                         lines.push(Line::from(Span::styled(l, theme::body())));
                     }
                 }
@@ -4799,12 +5118,13 @@ Press any key / click to close.";
             width: inner.width,
             height: 1,
         };
-        f.render_widget(
-            Paragraph::new(Span::styled(
-                "1/2/3 tabs · P/S/W/A actions · Esc close",
-                theme::subtle(),
-            )),
+        // Mouse-first footer: [Close] chip leads (the Actions tab keeps its
+        // own Pause/Stop/Wake/Archive buttons above), hints trail muted.
+        self.draw_footer_line(
+            f,
             footer,
+            &[("[Close]", FooterAction::Close)],
+            "1/2/3 tabs · P/S/W/A actions · Esc close",
         );
     }
 
@@ -4818,6 +5138,7 @@ Press any key / click to close.";
         let Some(input) = self.input_rect else {
             return;
         };
+        self.footer_rects.clear();
         let shown = overlay.matches.len().min(7);
         let h = (shown as u16 + 5).clamp(5, 12);
         let w = input.width.clamp(24, 64);
@@ -4836,8 +5157,15 @@ Press any key / click to close.";
         if inner.height == 0 {
             return;
         }
-        let desc_col = 18usize.min(inner.width as usize);
-        let desc_w = (inner.width as usize).saturating_sub(desc_col);
+        // Fixed columns: selector (1) + name/args column + 1-space gutter +
+        // description column. The name column is sized from the popup width
+        // (never from the individual command), so a long name truncates
+        // inside its column instead of colliding with the description.
+        let total_w = inner.width as usize;
+        let name_col = (total_w / 3)
+            .clamp(12, 22)
+            .min(total_w.saturating_sub(4).max(6));
+        let desc_w = total_w.saturating_sub(1 + name_col + 1);
         let limit = inner.height.saturating_sub(2) as usize; // gap + footer
         let mut lines: Vec<Line<'static>> = Vec::new();
         if overlay.matches.is_empty() {
@@ -4859,25 +5187,25 @@ Press any key / click to close.";
                 idx,
             ));
             let selected = pos == overlay.selected;
+            let args = command_args(cmd);
+            let left_src = if args.is_empty() {
+                format!("/{}", cmd.name)
+            } else {
+                format!("/{} {}", cmd.name, args)
+            };
+            let left = truncate_words(&left_src, name_col);
             let mut spans = vec![
                 Span::styled(if selected { ">" } else { " " }, theme::accent_text()),
-                Span::styled(format!("/{}", cmd.name), theme::accent_text()),
+                Span::styled(format!("{left:<name_col$}"), theme::accent_text()),
+                Span::raw(" "),
             ];
-            let mut used = 2 + cmd.name.chars().count(); // rail + slash + name
-            let args = command_args(cmd);
-            if !args.is_empty() {
-                let a = format!(" [{}]", args);
-                used += a.chars().count();
-                spans.push(Span::styled(a, theme::muted()));
-            }
-            spans.push(Span::raw(" ".repeat(desc_col.saturating_sub(used))));
             let desc = if cmd.description.trim().is_empty() {
                 format!("Run /{}", cmd.name)
             } else {
                 cmd.description.clone()
             };
             spans.push(Span::styled(
-                format!("{:<desc_w$}", ascii_truncate(&desc, desc_w)),
+                format!("{:<desc_w$}", truncate_words(&desc, desc_w)),
                 theme::muted(),
             ));
             lines.push(Line::from(spans).style(if selected {
@@ -4887,10 +5215,20 @@ Press any key / click to close.";
             }));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " Up/Down, Tab/Enter, Esc - click to insert",
-            theme::subtle(),
-        )));
+        let fy = inner.y + lines.len() as u16;
+        if fy < inner.y + inner.height {
+            let line = self.footer_line(
+                inner.x,
+                fy,
+                inner.x.saturating_add(inner.width),
+                &[
+                    ("[Insert]", FooterAction::Insert),
+                    ("[Dismiss]", FooterAction::Dismiss),
+                ],
+                "Tab/Enter insert · Esc dismiss",
+            );
+            lines.push(line);
+        }
         f.render_widget(Paragraph::new(lines), inner);
     }
 
@@ -4906,7 +5244,9 @@ Press any key / click to close.";
             height: 1,
         });
         let w = 24u16.min(f.area().width.saturating_sub(2).max(12));
-        let h = 8u16.min(f.area().height.saturating_sub(anchor.y).max(5));
+        // Content-sized: 7 labels (incl. Delete) + 2 border rows. The old
+        // fixed 8-row box clipped Delete out of the inner area entirely.
+        let h = 9u16.min(f.area().height.saturating_sub(2).max(5));
         let x = anchor
             .x
             .min(f.area().x + f.area().width.saturating_sub(w + 1));
@@ -4971,6 +5311,7 @@ Press any key / click to close.";
         if full.width < 24 || full.height < 10 {
             return;
         }
+        self.footer_rects.clear();
 
         // Group matches first so the panel can be sized to its content.
         let mut grouped: Vec<(String, Vec<usize>)> = Vec::new();
@@ -4990,23 +5331,38 @@ Press any key / click to close.";
                 grouped.push((commands::category_label(*cat).to_string(), members));
             }
         }
+        // Panel height is content-capped at 14 rows: budget the section
+        // headers + rows so query/blank/preview/gaps/footer (6 rows) plus
+        // the 2 border rows always fit inside that cap.
+        let max_h = 14u16.min(full.height.saturating_sub(2).max(5));
+        let mut budget = (max_h.saturating_sub(2) as usize).saturating_sub(6);
         let mut display: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut budget = 12usize;
         for (label, members) in grouped {
-            if budget == 0 {
+            if budget < 2 {
                 break;
             }
-            let take = members.len().min(budget);
+            let take = members.len().min(budget - 1);
+            if take == 0 {
+                break;
+            }
             display.push((label, members[..take].to_vec()));
-            budget -= take;
+            budget -= take + 1;
         }
         let shown: usize = display.iter().map(|(_, v)| v.len()).sum();
         // input + blank + section headers + rows + preview + two gaps + footer + 2 borders
-        let need = 8 + display.len() + shown;
+        // (+1 for the "no matching commands" row when there are no matches)
+        let need = 8
+            + display.len()
+            + shown
+            + if shown == 0 && state.matches.is_empty() {
+                1
+            } else {
+                0
+            };
         let w = ((full.width as u32 * 88 / 100) as u16)
             .clamp(36, 76)
             .min(full.width);
-        let h = (need as u16).clamp(7, full.height.saturating_sub(2));
+        let h = (need as u16).clamp(5, max_h.max(5));
         let area = centered_box(full, w, h);
         f.render_widget(Clear, area);
         let block = theme::popup_block(" Commands ");
@@ -5055,18 +5411,19 @@ Press any key / click to close.";
                 let pos = state.matches.iter().position(|m| *m == idx).unwrap_or(0);
                 let selected = pos == state.selected;
                 let name = format!("{}/{}", if selected { ">" } else { " " }, cmd.name);
-                let left = format!("{:<24}", ascii_truncate(&name, 24));
+                let left = format!("{:<24}", truncate_words(&name, 24));
                 let desc = if cmd.description.trim().is_empty() {
                     format!("Run /{}", cmd.name)
                 } else {
                     cmd.description.clone()
                 };
-                let right_w = inner.width.saturating_sub(25) as usize;
+                let right_w = inner.width.saturating_sub(26) as usize;
                 lines.push(
                     Line::from(vec![
                         Span::styled(left, theme::accent_text()),
+                        Span::raw(" "),
                         Span::styled(
-                            format!("{:<right_w$}", ascii_truncate(&desc, right_w)),
+                            format!("{:<right_w$}", truncate_words(&desc, right_w)),
                             theme::muted(),
                         ),
                     ])
@@ -5078,7 +5435,7 @@ Press any key / click to close.";
                 );
             }
         }
-        if shown == 0 {
+        if shown == 0 && state.matches.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no matching commands",
                 theme::subtle(),
@@ -5096,7 +5453,7 @@ Press any key / click to close.";
             lines.push(Line::from(Span::styled(
                 format!(
                     "  Preview: {}",
-                    ascii_truncate(&desc, inner.width.saturating_sub(12) as usize)
+                    truncate_words(&desc, inner.width.saturating_sub(12) as usize)
                 ),
                 theme::subtle(),
             )));
@@ -5107,10 +5464,20 @@ Press any key / click to close.";
             )));
         }
         lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            " Up/Down move - Enter run - Esc close - click to run",
-            theme::subtle(),
-        )));
+        let fy = inner.y + lines.len() as u16;
+        if fy < inner.y + inner.height {
+            let line = self.footer_line(
+                inner.x,
+                fy,
+                inner.x.saturating_add(inner.width),
+                &[
+                    ("[Run]", FooterAction::Run),
+                    ("[Close]", FooterAction::Close),
+                ],
+                "Enter run · Esc close · click a row",
+            );
+            lines.push(line);
+        }
         f.render_widget(Paragraph::new(lines), inner);
     }
 
@@ -5119,6 +5486,7 @@ Press any key / click to close.";
         let Some(state) = self.picker.as_ref() else {
             return;
         };
+        self.footer_rects.clear();
         let full = f.area();
         let h = (state.options.len() as u16 + 3).clamp(5, 12);
         let w = 40u16.min(full.width.saturating_sub(4).max(20));
@@ -5150,7 +5518,11 @@ Press any key / click to close.";
             };
             self.picker_rects.push((r, i));
             lines.push(Line::from(Span::styled(
-                format!("{}{}", if i == state.selected { "› " } else { "  " }, opt),
+                format!(
+                    "{}{}",
+                    if i == state.selected { "› " } else { "  " },
+                    truncate_words(opt, inner.width.saturating_sub(2) as usize)
+                ),
                 if i == state.selected {
                     theme::selected_row()
                 } else {
@@ -5159,10 +5531,20 @@ Press any key / click to close.";
             )));
         }
         if inner.height > 1 {
-            lines.push(Line::from(Span::styled(
-                "↑↓ select · Enter apply · Esc close",
-                theme::subtle(),
-            )));
+            let fy = inner.y + lines.len() as u16;
+            if fy < inner.y + inner.height {
+                let line = self.footer_line(
+                    inner.x,
+                    fy,
+                    inner.x.saturating_add(inner.width),
+                    &[
+                        ("[Apply]", FooterAction::ApplyPicker),
+                        ("[Dismiss]", FooterAction::Dismiss),
+                    ],
+                    "Enter apply · Esc close",
+                );
+                lines.push(line);
+            }
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -5353,6 +5735,148 @@ fn ascii_truncate(s: &str, max: usize) -> String {
     }
     let mut out: String = s.chars().take(max - 3).collect();
     out.push_str("...");
+    out
+}
+
+/// Word-boundary truncation: if `s` fits within `max` chars return it as-is;
+/// otherwise take `max - 1` chars, cut back to the last space inside that
+/// head (when there is one), trim, and append a single `…`. The result is
+/// never longer than `max` chars.
+fn truncate_words(s: &str, max: usize) -> String {
+    if theme::char_len(s) <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    if max == 1 {
+        return "…".to_string();
+    }
+    let head: String = s.chars().take(max - 1).collect();
+    let mut out = match head.rfind(' ') {
+        Some(i) if i > 0 => head[..i].trim_end().to_string(),
+        _ => head.clone(),
+    };
+    if out.is_empty() {
+        out = head.trim_start().to_string();
+    }
+    out.push('…');
+    out
+}
+
+/// Turn literal escape sequences (`\n`, `\r\n`, `\t`, `\\`, `\"`) left over
+/// from JSON-encoded log text into real characters, so popup text renders
+/// as lines instead of showing backslash escapes.
+fn unescape_display_text(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            out.push('\\');
+            break;
+        }
+        match chars[i + 1] {
+            'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            't' => {
+                out.push('\t');
+                i += 2;
+            }
+            'r' if i + 3 < chars.len() && chars[i + 2] == '\\' && chars[i + 3] == 'n' => {
+                out.push('\n');
+                i += 4;
+            }
+            'r' => {
+                out.push('\n');
+                i += 2;
+            }
+            '\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            '"' => {
+                out.push('"');
+                i += 2;
+            }
+            '\'' => {
+                out.push('\'');
+                i += 2;
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
+/// Render popup body text: unescape literal `\n`/`\t` sequences, wrap at
+/// word boundaries to `width`, and mute section-header lines (short lines
+/// ending in `:`, `[exec N]` markers, `---` separators).
+fn popup_display_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let clean = unescape_display_text(text);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for logical in clean.split('\n') {
+        let trimmed = logical.trim();
+        let header = trimmed.starts_with("[exec ")
+            || trimmed == "---"
+            || (trimmed.ends_with(':')
+                && theme::char_len(trimmed) <= 48
+                && trimmed.split_whitespace().count() <= 6);
+        let style = if header {
+            theme::muted()
+        } else {
+            theme::body()
+        };
+        for l in theme::wrap_text(logical, 1, width) {
+            out.push(Line::from(Span::styled(l, style)));
+        }
+    }
+    out
+}
+
+/// Human-readable form of `raw_log.jsonl`: each entry contributes its
+/// `raw_unstripped_output` (already unescaped by JSON parsing) under an
+/// `[exec N]` header instead of a raw JSON dump. Unparseable lines fall
+/// back to plain unescaping.
+fn humanize_raw_log(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => {
+                if let Some(text) = v.get("raw_unstripped_output").and_then(|x| x.as_str()) {
+                    if let Some(id) = v.get("exec_id") {
+                        out.push_str(&format!("[exec {id}]\n"));
+                    }
+                    out.push_str(text);
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push_str(&unescape_display_text(line));
+                    out.push('\n');
+                }
+            }
+            Err(_) => {
+                out.push_str(&unescape_display_text(line));
+                out.push('\n');
+            }
+        }
+    }
     out
 }
 
@@ -5596,6 +6120,24 @@ mod tests {
             Some(PopupTab::Actions)
         );
         assert_eq!(popup_tab_from_key(KeyCode::Char('9')), None);
+    }
+
+    #[test]
+    fn truncate_words_behavior() {
+        assert_eq!(truncate_words("short", 10), "short");
+        assert_eq!(truncate_words("hello world foo", 11), "hello…");
+        assert_eq!(truncate_words("abcdefghij", 5), "abcd…");
+        assert_eq!(truncate_words("anything", 0), "");
+        assert_eq!(truncate_words("anything", 1), "…");
+        assert!(theme::char_len(&truncate_words("hello world foo bar", 8)) <= 8);
+    }
+
+    #[test]
+    fn unescape_display_sequences() {
+        assert_eq!(unescape_display_text(r"a\nb"), "a\nb");
+        assert_eq!(unescape_display_text(r"a\r\nb\tc"), "a\nb\tc");
+        assert_eq!(unescape_display_text(r#"a\\b\"c"#), "a\\b\"c");
+        assert_eq!(unescape_display_text("plain"), "plain");
     }
 
     #[test]
