@@ -449,8 +449,16 @@ enum FooterAction {
     ApplyPicker,
 }
 
-/// Rendered message transcript cache. Rebuild only when the chat changes.
+/// Rendered message transcript cache. Rebuild only when content changes:
+/// the key deliberately excludes animation state (spinner phase, live
+/// elapsed seconds), which is patched into the cloned lines per frame by
+/// [`MsgCache::patch_live`] instead of rebuilding the whole transcript.
 struct MsgCache {
+    /// Content-only key: (chat id, msg count, last-msg lens, streaming
+    /// len, width, msg_version, delegate_running, board_running,
+    /// pending key, live-tool key, live-reasoning len, live_expanded,
+    /// expanded-set hash). Pending/live-tool identities change rarely
+    /// (tool start/end), so they belong here; per-tick animation does not.
     key: (
         String,
         usize,
@@ -459,15 +467,21 @@ struct MsgCache {
         usize,
         u64,
         bool,
-        u64,
-        u64,
+        bool,
         String,
+        String,
+        usize,
+        bool,
+        u64,
     ),
     lines: Vec<Line<'static>>,
     /// (line index of action strip, index into `ChatSession::messages`).
     assistant_actions: Vec<(usize, usize)>,
     /// Line-start -> message index, for double-click hit testing.
     ranges: Vec<MsgRange>,
+    /// Line indices whose first span is a spinner glyph to refresh
+    /// per frame (running delegate/board tool rows from the build).
+    spin_lines: Vec<usize>,
     total_lines: usize,
     viewport_h: u16,
     /// First visible virtual line and message-area origin (last draw).
@@ -476,6 +490,71 @@ struct MsgCache {
     area_y: u16,
     /// Virtual line of the live "Thinking…" row, for double-click hit testing.
     live_thinking_line: Option<usize>,
+    /// Virtual line of the live tool spin row (pending/live tool).
+    live_spin_line: Option<usize>,
+    /// `(name, summary)` behind `live_spin_line`, for per-frame re-render.
+    live_spin: Option<(String, String)>,
+}
+
+impl MsgCache {
+    /// Refresh only the animated lines of a cloned `lines` vec in place:
+    /// spinner glyphs, the live tool row, and the Thinking elapsed-seconds
+    /// row. Stable lines are untouched, so the transcript is never
+    /// rebuilt just because the 100 ms animation tick advanced.
+    fn patch_live(
+        &self,
+        lines: &mut [Line<'static>],
+        tick: u64,
+        live_secs: Option<u64>,
+        width: usize,
+    ) {
+        let glyph = spin_glyph(tick);
+        for &idx in &self.spin_lines {
+            if let Some(line) = lines.get_mut(idx) {
+                if let Some(span) = line.spans.first_mut() {
+                    span.content = glyph.into();
+                }
+            }
+        }
+        if let (Some(idx), Some((name, summary))) = (self.live_spin_line, &self.live_spin) {
+            if idx < lines.len() {
+                lines[idx] = live_tool_spin_line(name, summary, tick, width);
+            }
+        }
+        if let (Some(idx), Some(secs)) = (self.live_thinking_line, live_secs) {
+            if idx < lines.len() {
+                lines[idx] = thinking_row(secs, width);
+            }
+        }
+    }
+}
+
+/// Live tool spin row (`<glyph> name: summary`), accent glyph + muted rest.
+fn live_tool_spin_line(name: &str, summary: &str, tick: u64, width: usize) -> Line<'static> {
+    let text = truncate_words(
+        &format!("{} {name}: {summary}", spin_glyph(tick)),
+        width.saturating_sub(1).max(8),
+    );
+    Line::from(vec![
+        Span::styled(
+            text.chars().take(1).collect::<String>(),
+            theme::accent_text(),
+        ),
+        Span::styled(text.chars().skip(1).collect::<String>(), theme::muted()),
+    ])
+}
+
+/// Live "Thinking… Ns" row, padded to `width` on the thought surface.
+fn thinking_row(secs: u64, width: usize) -> Line<'static> {
+    let style = Style::default()
+        .fg(Palette::fg_muted())
+        .bg(Palette::surface());
+    let mut t = format!("\u{203a} Thinking\u{2026} {secs}s");
+    let n = theme::char_len(&t);
+    if n < width {
+        t.push_str(&" ".repeat(width - n));
+    }
+    Line::from(Span::styled(t, style))
 }
 
 pub struct App {
@@ -488,7 +567,6 @@ pub struct App {
     view: View,
     sidebar_collapsed: bool,
     scroll: u16,
-    tick: u64,
     status: String,
     provider_open: bool,
     modal: ProviderModal,
@@ -524,8 +602,11 @@ pub struct App {
     /// Sidebar area from the last draw; wheel events inside it route to
     /// `sidebar_scroll` instead of the message transcript.
     sidebar_area: Option<Rect>,
-    /// Next sidebar draw first scrolls so the active chat is visible.
-    sidebar_ensure_active: bool,
+    /// Active chat id the sidebar window was last scrolled to reveal.
+    /// Ensure-active runs only when this differs from `active_id`, so
+    /// wheel scrolling is never snapped back by a per-frame re-ensure
+    /// (and re-activating the same chat does not fight the wheel either).
+    sidebar_ensured_active: Option<String>,
     hover_pos: Option<(u16, u16)>,
     last_msg_click: Option<(usize, std::time::Instant)>,
     last_live_click: Option<std::time::Instant>,
@@ -584,6 +665,10 @@ pub struct App {
     should_quit: bool,
     cwd: std::path::PathBuf,
     reg_cache: Option<(Registry, u64)>,
+    /// TTL-cached `(chat id, delegate_running, board_running, tick)` for
+    /// the message cache key, computed from the `reg_cache` snapshot by
+    /// reference (no per-frame Registry clone or subtree walk).
+    delegate_cache: Option<(String, bool, bool, u64)>,
     status_set_tick: u64,
     history_idx: Option<usize>,
     history_draft: String,
@@ -624,7 +709,6 @@ impl App {
             view: View::Chat,
             sidebar_collapsed: persisted.sidebar_collapsed,
             scroll: 0,
-            tick: 0,
             status: String::new(),
             provider_open: false,
             modal: ProviderModal::new(),
@@ -653,7 +737,7 @@ impl App {
             sidebar_drag: None,
             sidebar_scroll: 0,
             sidebar_area: None,
-            sidebar_ensure_active: true,
+            sidebar_ensured_active: None,
             hover_pos: None,
             last_msg_click: None,
             last_live_click: None,
@@ -702,6 +786,7 @@ impl App {
             should_quit: false,
             cwd,
             reg_cache: None,
+            delegate_cache: None,
             status_set_tick: 0,
             history_idx: None,
             history_draft: String::new(),
@@ -794,7 +879,7 @@ impl App {
         &mut self.chats[i]
     }
     /// Sidebar/Alt-number order: this directory's chats only, pinned block
-    /// (vec order) then recents (vec order; MRU moves happen in `touch_chat`).
+    /// then recents, each ordered by `last_used_ms` desc.
     fn visible_chats(&self) -> Vec<usize> {
         visible_chat_indices(&self.chats, &self.cwd)
     }
@@ -839,18 +924,6 @@ impl App {
             .entry(chat_id.to_string())
             .or_insert_with(|| watch::channel(false).0);
         let _ = tx.send(value);
-    }
-
-    /// Agent ids of the active chat's subtree (root + descendants via the
-    /// parent chain), excluding synthetic `group:` boundary entries.
-    fn active_subtree_ids(&mut self) -> Vec<String> {
-        let reg = self.graph_registry();
-        let root = self.active().agent_id.clone();
-        ui_graph::chat_subtree(&reg, &root)
-            .into_iter()
-            .filter(|e| e.role != ui_graph::GraphRole::Boundary && !e.id.starts_with("group:"))
-            .map(|e| e.id)
-            .collect()
     }
 
     /// Ctrl-C semantics (chat and graph): a second Ctrl-C within 1500 ms
@@ -910,7 +983,8 @@ impl App {
         // Opening/switching a chat must NOT bump it to the top of
         // recents; only sending a message (`start_turn` echo) touches.
         self.scroll = 0;
-        self.sidebar_ensure_active = true;
+        // Sidebar ensure is driven by the active-id change itself
+        // (`sidebar_ensured_active` in draw_sidebar), not a flag here.
         self.msg_cache = None;
         self.save_chats();
     }
@@ -1029,7 +1103,6 @@ impl App {
         self.chats.push(chat);
         self.touch_chat(&id);
         self.active_id = id.clone();
-        self.sidebar_ensure_active = true;
         self.msg_version = self.msg_version.wrapping_add(1);
         self.msg_cache = None;
         // Register agent in shared registry (async task) with predetermined id.
@@ -1895,7 +1968,9 @@ impl App {
         self.graph_center_pending = true;
     }
 
-    fn graph_registry(&mut self) -> Registry {
+    /// Refresh the registry snapshot only when the 20-tick TTL expired.
+    /// A refresh also drops the derived delegate/board spinner cache.
+    fn refresh_reg_cache(&mut self) {
         // Wall-clock cache age (anim_tick units): event churn must not
         // make the snapshot look older than it is.
         let now = anim_tick();
@@ -1907,8 +1982,53 @@ impl App {
         if !fresh {
             let reg = Registry::load().unwrap_or_default();
             self.reg_cache = Some((reg, now));
+            self.delegate_cache = None;
         }
+    }
+
+    fn graph_registry(&mut self) -> Registry {
+        self.refresh_reg_cache();
         self.reg_cache.as_ref().unwrap().0.clone()
+    }
+
+    /// `(delegate_running, board_running)` for `chats[chat_idx]`, computed
+    /// from the TTL-cached registry snapshot by reference and cached for
+    /// the same 20-tick window: no Registry clone, no disk load, and no
+    /// subtree walk on the per-frame draw path. Explicit `reg_cache`
+    /// invalidations (set to `None` by graph actions) force a recompute.
+    fn delegate_board_running_cached(&mut self, chat_idx: usize) -> (bool, bool) {
+        let now = anim_tick();
+        if self.reg_cache.is_some() {
+            if let Some((id, delegate, board, tick)) = &self.delegate_cache {
+                if id == &self.chats[chat_idx].id && now.saturating_sub(*tick) < 20 {
+                    return (*delegate, *board);
+                }
+            }
+        }
+        self.refresh_reg_cache();
+        let (delegate, board) = match self.reg_cache.as_ref() {
+            Some((reg, _)) => {
+                let root = &self.chats[chat_idx].agent_id;
+                let delegate = ui_graph::chat_subtree(reg, root)
+                    .iter()
+                    .any(|e| e.id != *root && e.status.map(is_spinning_status).unwrap_or(false));
+                let board = self.chats[chat_idx]
+                    .messages
+                    .iter()
+                    .filter(|m| is_tool_row(m))
+                    .any(|m| {
+                        board_target(&m.tool_cmd)
+                            .and_then(|t| reg.agents.get(&t))
+                            .map(|a| is_spinning_status(a.status))
+                            .unwrap_or(false)
+                    });
+                (delegate, board)
+            }
+            None => (false, false),
+        };
+        let id = self.chats[chat_idx].id.clone();
+        self.delegate_cache = Some((id, delegate, board, now));
+        (delegate, board)
     }
 
     fn graph_action(&mut self, action: GraphAction) {
@@ -1990,8 +2110,14 @@ impl App {
                 }
                 match res {
                     Ok(m) => {
-                        // No raw group ids in the UI: `group-12` -> `G12`.
-                        let shown = m.replace(&gid, &format!("G{}", ui_graph::group_num(&gid)));
+                        // No raw ids in the UI: `group-12` -> `G12`, and
+                        // every agent id in the message (e.g. kill lists)
+                        // -> its display label.
+                        let mut shown = m.replace(&gid, &format!("G{}", ui_graph::group_num(&gid)));
+                        let aids: Vec<String> = reg.agents.keys().cloned().collect();
+                        for aid in &aids {
+                            shown = shown.replace(aid, &ui_graph::display_full(&reg, aid));
+                        }
                         let _ = tx.send(AppEvent::Msg(shown));
                     }
                     Err(e) => {
@@ -2785,7 +2911,6 @@ impl App {
                     break;
                 }
             }
-            self.tick = self.tick.wrapping_add(1);
         }
         for c in &mut self.chats {
             c.running = false;
@@ -3937,9 +4062,20 @@ impl App {
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = matches!(me.kind, MouseEventKind::ScrollDown);
-                // Wheel scrolls the chat context menu when it is open
-                // (selection moves; the draw window follows it).
-                if let Some(m) = self.chat_menu.as_mut() {
+                let over_sidebar = self
+                    .sidebar_area
+                    .map(|r| rect_contains(r, x, y))
+                    .unwrap_or(false);
+                if over_sidebar && self.chat_menu.is_none() {
+                    // Wheel anywhere over the sidebar (not just on a chat
+                    // row) scrolls the chat list. Record the active chat
+                    // as ensured so the next draw cannot snap the window
+                    // back before the id-change ensure has even run.
+                    self.sidebar_scroll = sidebar_scroll_after_wheel(self.sidebar_scroll, down);
+                    self.sidebar_ensured_active = Some(self.active_id.clone());
+                } else if let Some(m) = self.chat_menu.as_mut() {
+                    // Wheel scrolls the chat context menu when it is open
+                    // (selection moves; the draw window follows it).
                     if down {
                         if m.selected + 1 < 4 {
                             m.selected += 1;
@@ -3947,22 +4083,11 @@ impl App {
                     } else {
                         m.selected = m.selected.saturating_sub(1);
                     }
-                } else if self
-                    .sidebar_area
-                    .map(|r| rect_contains(r, x, y))
-                    .unwrap_or(false)
-                {
-                    // Wheel over the sidebar scrolls the chat list.
-                    if down {
-                        self.sidebar_scroll = self.sidebar_scroll.saturating_add(2);
-                    } else {
-                        self.sidebar_scroll = self.sidebar_scroll.saturating_sub(2);
-                    }
                 } else {
                     // Messages: wheel down moves toward the latest
                     // (scroll = offset-from-bottom decreases), wheel up
                     // toward older messages (it increases).
-                    self.scroll = apply_wheel_scroll(self.scroll, down);
+                    self.scroll = scroll_after_wheel(self.scroll, down);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -4048,30 +4173,29 @@ impl App {
                     // Live Thinking row: double-click expands the captured
                     // reasoning (single click just records the gesture so
                     // the row never toggles the message underneath).
-                    if let Some(cache) = self.msg_cache.as_ref() {
-                        if let Some(line) = cache.live_thinking_line {
-                            let top = cache.top_line;
-                            let row = line.wrapping_sub(top);
-                            let on_row = line >= top
+                    let live_row_hit = self.msg_cache.as_ref().is_some_and(|cache| {
+                        cache.live_thinking_line.is_some_and(|line| {
+                            let row = line.wrapping_sub(cache.top_line);
+                            line >= cache.top_line
                                 && row < cache.viewport_h as usize
                                 && y == cache.area_y + row as u16
-                                && x >= cache.area_x;
-                            if on_row {
-                                let now = std::time::Instant::now();
-                                let double = matches!(
-                                    self.last_live_click,
-                                    Some(t) if now.duration_since(t) <= Duration::from_millis(400)
-                                );
-                                self.last_live_click = Some(now);
-                                if double {
-                                    let c = self.active_mut();
-                                    c.live_expanded = !c.live_expanded;
-                                    self.msg_version = self.msg_version.wrapping_add(1);
-                                    self.msg_cache = None;
-                                }
-                                return;
-                            }
+                                && x >= cache.area_x
+                        })
+                    });
+                    if live_row_hit {
+                        let now = std::time::Instant::now();
+                        let double = matches!(
+                            self.last_live_click,
+                            Some(t) if now.duration_since(t) <= Duration::from_millis(400)
+                        );
+                        self.last_live_click = Some(now);
+                        if double {
+                            let cur = self.active().live_expanded;
+                            self.active_mut().live_expanded = !cur;
+                            self.msg_version = self.msg_version.wrapping_add(1);
+                            self.msg_cache = None;
                         }
+                        return;
                     }
                     // Message rows: double-click a user message opens
                     // Message Actions; thought rows toggle on click;
@@ -4734,10 +4858,10 @@ impl App {
                     .collect();
                 if !seg.is_empty() {
                     all_rows.push(None);
-                    all_rows.extend(seg.iter().map(Some));
+                    all_rows.extend(seg.iter().copied().map(Some));
                 }
             }
-            if self.sidebar_ensure_active {
+            if self.sidebar_ensured_active.as_deref() != Some(self.active_id.as_str()) {
                 if let Some(pos) = all_rows.iter().position(|r| {
                     r.map(|i| self.chats[i].id == self.active_id)
                         .unwrap_or(false)
@@ -4749,7 +4873,7 @@ impl App {
                         all_rows.len(),
                     );
                 }
-                self.sidebar_ensure_active = false;
+                self.sidebar_ensured_active = Some(self.active_id.clone());
             }
             self.sidebar_scroll =
                 sidebar_scroll_clamp(self.sidebar_scroll, all_rows.len(), capacity);
@@ -4928,167 +5052,177 @@ impl App {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let chat = self.active().clone();
-        let has_turn = chat
-            .messages
-            .iter()
-            .any(|m| matches!(m.role.as_str(), "user" | "assistant" | "tool" | "error"))
-            || !chat.streaming.is_empty();
+        // Borrowed scalar snapshot: the per-frame draw path must never
+        // deep-clone the whole ChatSession (messages + history included).
+        let width = area.width as usize;
+        let at = anim_tick();
+        let idx = self.active_idx();
+        let (has_turn, running, turn_started_ms, streaming_empty, live_tool_is_none) = {
+            let chat = &self.chats[idx];
+            (
+                chat.messages
+                    .iter()
+                    .any(|m| matches!(m.role.as_str(), "user" | "assistant" | "tool" | "error"))
+                    || !chat.streaming.is_empty(),
+                chat.running,
+                chat.turn_started_ms,
+                chat.streaming.is_empty(),
+                chat.live_tool.is_none(),
+            )
+        };
         if !has_turn {
             // No conversation yet: a centered prompt beats a blank canvas.
             self.draw_empty_state(f, area);
             return;
         }
-        let width = area.width as usize;
-        // Delegate/board spinner state from the registry snapshot.
-        let reg = self.graph_registry();
-        let delegate_running = {
-            let entries = ui_graph::chat_subtree(&reg, &chat.agent_id);
-            entries
-                .iter()
-                .any(|e| e.id != chat.agent_id && e.status.map(is_spinning_status).unwrap_or(false))
-        };
-        let at = anim_tick();
-        let spin_phase = if chat.running || delegate_running {
-            at / 3 % 4
-        } else {
-            0
-        };
+        // Delegate/board spinner identity from the TTL-cached registry
+        // snapshot (rarely flips); animation phase/elapsed are NOT in
+        // the key — they are patched per frame below.
+        let (delegate_running, board_running) = self.delegate_board_running_cached(idx);
         // Live rows this frame: a dangling tool call in history spins;
         // otherwise, while the provider call is in flight and no
         // assistant text has streamed yet, a Thinking row ticks up.
-        let pending = pending_tool_call(&chat.history);
-        let live_secs = if chat.running
-            && chat.streaming.is_empty()
-            && chat.live_tool.is_none()
-            && chat.turn_started_ms > 0
-        {
-            now_ms_local().saturating_sub(chat.turn_started_ms) / 1000
-        } else {
-            0
+        let pending = pending_tool_call(&self.chats[idx].history);
+        let key = {
+            let chat = &self.chats[idx];
+            let pending_key = pending
+                .as_ref()
+                .map(|(n, s)| format!("{n}:{s}"))
+                .unwrap_or_default();
+            let live_tool_key = chat
+                .live_tool
+                .as_ref()
+                .map(|(n, s)| format!("{n}:{s}"))
+                .unwrap_or_default();
+            (
+                chat.id.clone(),
+                chat.messages.len(),
+                chat.messages
+                    .last()
+                    .map(|m| theme::char_len(&m.text) + theme::char_len(&m.tool_out))
+                    .unwrap_or(0),
+                theme::char_len(&chat.streaming),
+                width,
+                self.msg_version,
+                delegate_running,
+                board_running,
+                pending_key,
+                live_tool_key,
+                theme::char_len(&chat.live_reasoning),
+                chat.live_expanded,
+                expanded_hash(&chat.messages),
+            )
         };
-        let pending_key = pending
-            .as_ref()
-            .map(|(n, s)| format!("{n}:{s}"))
-            .unwrap_or_default();
-        let live_tool_key = chat
-            .live_tool
-            .as_ref()
-            .map(|(n, s)| format!("{n}:{s}"))
-            .unwrap_or_default();
-        let key = (
-            chat.id.clone(),
-            chat.messages.len(),
-            chat.messages
-                .last()
-                .map(|m| theme::char_len(&m.text) + theme::char_len(&m.tool_out))
-                .unwrap_or(0),
-            theme::char_len(&chat.streaming),
-            width,
-            self.msg_version,
-            delegate_running,
-            spin_phase,
-            live_secs,
-            pending_key,
-            live_tool_key,
-            theme::char_len(&chat.live_reasoning),
-            chat.live_expanded,
-        );
         let stale = self
             .msg_cache
             .as_ref()
             .map(|c| c.key != key)
             .unwrap_or(true);
         if stale {
-            let thought_style = Style::default()
-                .fg(Palette::fg_muted())
-                .bg(Palette::surface());
-            let pad = |text: &str, style: Style| -> Line<'static> {
-                let mut t = text.to_string();
-                let n = theme::char_len(&t);
-                if n < width {
-                    t.push_str(&" ".repeat(width - n));
-                }
-                Line::from(Span::styled(t, style))
-            };
-            let expanded_set: HashSet<usize> = chat
-                .messages
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.expanded)
-                .map(|(i, _)| i)
-                .collect();
-            let rendered = render_messages(
-                &chat.messages,
-                width,
-                at,
-                &expanded_set,
-                Some(&reg),
-                delegate_running,
-            );
-            let mut lines = rendered.lines;
-            let assistant_actions = rendered.assistant_actions;
-            let ranges = rendered.ranges;
-            // Live rows: a live tool marker spins first; a dangling
-            // history tool call spins next; otherwise, while the
-            // provider call is in flight and no assistant text has
-            // streamed, the Thinking row ticks up (double-click in
-            // the mouse handler expands captured live reasoning).
-            let mut live_thinking_line: Option<usize> = None;
-            if chat.running {
-                let spin_row = |name: &str, summary: &str| -> Line<'static> {
-                    let text = truncate_words(
-                        &format!("{} {name}: {summary}", spin_glyph(at)),
-                        width.saturating_sub(1).max(8),
-                    );
-                    Line::from(vec![
-                        Span::styled(
-                            text.chars().take(1).collect::<String>(),
-                            theme::accent_text(),
-                        ),
-                        Span::styled(text.chars().skip(1).collect::<String>(), theme::muted()),
-                    ])
-                };
-                if let Some((name, summary)) = &chat.live_tool {
-                    lines.push(spin_row(name, summary));
-                    lines.push(Line::from(""));
-                } else if let Some((name, summary)) = &pending {
-                    lines.push(spin_row(name, summary));
-                    lines.push(Line::from(""));
-                } else if chat.streaming.is_empty() && chat.turn_started_ms > 0 {
-                    live_thinking_line = Some(lines.len());
-                    lines.push(pad(
-                        &format!("\u{203a} Thinking\u{2026} {live_secs}s"),
-                        thought_style,
-                    ));
-                    if chat.live_expanded && !chat.live_reasoning.is_empty() {
-                        for w in theme::wrap_text(&chat.live_reasoning, 2, width) {
-                            lines.push(pad(&w, thought_style));
-                        }
+            // Registry snapshot only on a content rebuild, never per frame.
+            let reg = self.graph_registry();
+            let built = {
+                let chat = &self.chats[idx];
+                let thought_style = Style::default()
+                    .fg(Palette::fg_muted())
+                    .bg(Palette::surface());
+                let pad = |text: &str, style: Style| -> Line<'static> {
+                    let mut t = text.to_string();
+                    let n = theme::char_len(&t);
+                    if n < width {
+                        t.push_str(&" ".repeat(width - n));
                     }
-                    lines.push(Line::from(""));
+                    Line::from(Span::styled(t, style))
+                };
+                let expanded_set: HashSet<usize> = chat
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.expanded)
+                    .map(|(i, _)| i)
+                    .collect();
+                let rendered = render_messages(
+                    &chat.messages,
+                    width,
+                    at,
+                    &expanded_set,
+                    Some(&reg),
+                    delegate_running,
+                );
+                let mut lines = rendered.lines;
+                // Live rows: a live tool marker spins first; a dangling
+                // history tool call spins next; otherwise, while the
+                // provider call is in flight and no assistant text has
+                // streamed, the Thinking row ticks up (double-click in
+                // the mouse handler expands captured live reasoning).
+                let mut live_thinking_line: Option<usize> = None;
+                let mut live_spin_line: Option<usize> = None;
+                let mut live_spin: Option<(String, String)> = None;
+                if chat.running {
+                    if let Some((name, summary)) = &chat.live_tool {
+                        live_spin_line = Some(lines.len());
+                        live_spin = Some((name.clone(), summary.clone()));
+                        lines.push(live_tool_spin_line(name, summary, at, width));
+                        lines.push(Line::from(""));
+                    } else if let Some((name, summary)) = &pending {
+                        live_spin_line = Some(lines.len());
+                        live_spin = Some((name.clone(), summary.clone()));
+                        lines.push(live_tool_spin_line(name, summary, at, width));
+                        lines.push(Line::from(""));
+                    } else if chat.streaming.is_empty() && chat.turn_started_ms > 0 {
+                        live_thinking_line = Some(lines.len());
+                        let secs = now_ms_local().saturating_sub(chat.turn_started_ms) / 1000;
+                        lines.push(thinking_row(secs, width));
+                        if chat.live_expanded && !chat.live_reasoning.is_empty() {
+                            for w in theme::wrap_text(&chat.live_reasoning, 2, width) {
+                                lines.push(pad(&w, thought_style));
+                            }
+                        }
+                        lines.push(Line::from(""));
+                    }
                 }
-            }
-            if !chat.streaming.is_empty() {
-                let mut md = md_render_lines(&chat.streaming, width);
-                if let Some(last) = md.last_mut() {
-                    last.spans
-                        .push(Span::styled("\u{258d}", theme::accent_text()));
+                if !chat.streaming.is_empty() {
+                    let mut md = md_render_lines(&chat.streaming, width);
+                    if let Some(last) = md.last_mut() {
+                        last.spans
+                            .push(Span::styled("\u{258d}", theme::accent_text()));
+                    }
+                    lines.extend(md);
                 }
-                lines.extend(md);
-            }
+                (
+                    lines,
+                    rendered.assistant_actions,
+                    rendered.ranges,
+                    rendered.spin_lines,
+                    live_thinking_line,
+                    live_spin_line,
+                    live_spin,
+                )
+            };
+            let (
+                lines,
+                assistant_actions,
+                ranges,
+                spin_lines,
+                live_thinking_line,
+                live_spin_line,
+                live_spin,
+            ) = built;
             let total_lines = lines.len();
             self.msg_cache = Some(MsgCache {
                 key,
                 lines,
                 assistant_actions,
                 ranges,
+                spin_lines,
                 total_lines,
                 viewport_h: area.height,
                 top_line: 0,
                 area_x: area.x,
                 area_y: area.y,
                 live_thinking_line,
+                live_spin_line,
+                live_spin,
             });
         }
         let total = self
@@ -5096,24 +5230,29 @@ impl App {
             .as_ref()
             .map(|c| c.lines.len() as u16)
             .unwrap_or(0);
-        let visible = area.height;
-        let max_scroll = total.saturating_sub(visible);
-        let y = if self.scroll == 0 {
-            max_scroll
-        } else {
-            max_scroll.saturating_sub(self.scroll)
-        };
+        let y = message_top_line(total, area.height, self.scroll);
         if let Some(cache) = self.msg_cache.as_mut() {
             cache.top_line = y as usize;
             cache.area_x = area.x;
             cache.area_y = area.y;
             cache.viewport_h = area.height;
         }
-        let lines = self
+        // Cheap per-frame animation: patch spinner glyphs, the live tool
+        // row, and the Thinking elapsed seconds into the cloned lines.
+        // No transcript rebuild happens just because the tick advanced.
+        let live_secs = if running && streaming_empty && live_tool_is_none && turn_started_ms > 0 {
+            Some(now_ms_local().saturating_sub(turn_started_ms) / 1000)
+        } else {
+            None
+        };
+        let mut lines = self
             .msg_cache
             .as_ref()
             .map(|c| c.lines.clone())
             .unwrap_or_default();
+        if let Some(cache) = self.msg_cache.as_ref() {
+            cache.patch_live(&mut lines, at, live_secs, width);
+        }
         f.render_widget(Paragraph::new(lines).scroll((y, 0)), area);
 
         // Jump-to-latest chip whenever the view is scrolled away from
@@ -5854,7 +5993,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         let header_rows = sections.iter().filter(|(_, m)| !m.is_empty()).count();
         let cap_models = max_rows.saturating_sub(header_rows).max(1);
         self.modal.list_offset = scroll_offset_for(
-            self.modal.discovered_idx,
+            self.modal.effective_idx(),
             self.modal.list_offset,
             cap_models,
             self.modal.visible.len(),
@@ -5952,7 +6091,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         }
         let doc_w = detail.width.saturating_sub(2) as usize;
         let mut dlines: Vec<Line<'static>> = Vec::new();
-        if let Some(m) = self.modal.selected_model().cloned() {
+        if let Some(m) = self.modal.effective_model().cloned() {
             dlines.push(Line::from(Span::styled(
                 m.name.clone(),
                 theme::accent_text(),
@@ -6427,6 +6566,71 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         }
     }
 
+    /// Board thread section for the popup Log tab (top): messages
+    /// involving this agent, or — for a group/orchestrator popup — the
+    /// full thread of its group members. Labels are display names only.
+    fn popup_board_lines(&self, reg: &Registry, id: &str, width: usize) -> Vec<Line<'static>> {
+        let Ok(board) = self.board.try_lock() else {
+            return Vec::new();
+        };
+        let group_members: Option<Vec<String>> =
+            id.strip_prefix("group:")
+                .map(|gid| match reg.groups.get(gid) {
+                    Some(g) => {
+                        let mut v = Vec::new();
+                        if let Some(m) = &g.monitor {
+                            v.push(m.clone());
+                        }
+                        v.extend(g.peers.iter().cloned());
+                        v
+                    }
+                    None => Vec::new(),
+                });
+        let gid_of = id.strip_prefix("group:").map(str::to_string);
+        let filtered: Vec<&crate::agent::BoardMessage> = board
+            .messages
+            .iter()
+            .filter(|m| match &group_members {
+                Some(members) => {
+                    gid_of.as_deref() == m.group.as_deref()
+                        || members.iter().any(|x| x == &m.from || x == &m.to)
+                }
+                None => m.from == id || m.to == id,
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![Line::from(Span::styled("Board", theme::accent_text()))];
+        let tail_start = filtered.len().saturating_sub(20);
+        for m in &filtered[tail_start..] {
+            let arrow = if m.from == id {
+                "\u{2192}"
+            } else if m.to == id {
+                "\u{2190}"
+            } else {
+                "\u{25b8}"
+            };
+            let first = m
+                .body
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let text = format!(
+                "{arrow} {} \u{25b8} {}: {first}",
+                ui_graph::display_label(reg, &m.from),
+                ui_graph::display_label(reg, &m.to),
+            );
+            lines.push(Line::from(Span::styled(
+                truncate_words(&text, width.max(8)),
+                theme::muted(),
+            )));
+        }
+        lines.push(Line::from(""));
+        lines
+    }
+
     fn draw_node_popup(&mut self, f: &mut Frame, reg: &Registry, tick: u64) {
         let area = centered(f.area(), 72, 70);
         self.popup_rect = Some(area);
@@ -6503,19 +6707,31 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         };
         match self.popup_tab {
             PopupTab::Log => {
-                // Chat format, synthesised from the agent's notebook
-                // cells (tool one-liners, Thought rows, system rows),
-                // mirroring the main transcript's row rendering.
-                let mut lines: Vec<Line<'static>> = Vec::new();
+                // Same renderer as the main chat (`render_messages`):
+                // popup rows support the same double-click expansion,
+                // driven by `popup_expanded` state keyed by row index.
+                self.popup_content = Some(content);
+                if self.popup_agent.as_deref() != Some(id.as_str()) {
+                    self.popup_agent = Some(id.clone());
+                    self.popup_expanded.clear();
+                    self.last_popup_click = None;
+                }
+                let width = content.width as usize;
+                let mut lines: Vec<Line<'static>> = self.popup_board_lines(reg, &id, width);
+                self.popup_first_msg_line = lines.len();
                 if id.starts_with("group:") {
+                    self.popup_ranges.clear();
+                    self.popup_msgs.clear();
                     let text = self.live_buffers.get(&id).cloned().unwrap_or_default();
                     if text.trim().is_empty() {
-                        lines.push(Line::from(Span::styled(
-                            "No live stream for this group yet.",
-                            theme::subtle(),
-                        )));
+                        if lines.is_empty() {
+                            lines.push(Line::from(Span::styled(
+                                "No live stream for this group yet.",
+                                theme::subtle(),
+                            )));
+                        }
                     } else {
-                        lines = popup_display_lines(&text, content.width as usize);
+                        lines.extend(popup_display_lines(&text, width));
                     }
                 } else {
                     let cells = Notebook::load_existing(&id, &notebook_root())
@@ -6527,55 +6743,23 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                             rows.push(DisplayMsg::new("assistant", buf.clone()));
                         }
                     }
-                    let width = content.width as usize;
-                    for m in &rows {
-                        if m.thought {
-                            let first = m
-                                .text
-                                .lines()
-                                .find(|l| !l.trim().is_empty())
-                                .unwrap_or("")
-                                .trim();
-                            lines.push(Line::from(Span::styled(
-                                truncate_words(&format!("› Thought · {first}"), width),
-                                Style::default()
-                                    .fg(Palette::fg_muted())
-                                    .bg(Palette::surface()),
-                            )));
-                            for w in theme::wrap_text(&m.text, 2, width) {
-                                lines.push(Line::from(Span::styled(w, theme::muted())));
-                            }
-                        } else if is_tool_row(m) {
-                            let summary = truncate_words(&m.text, width.max(8));
-                            lines.push(Line::from(vec![
-                                Span::styled(
-                                    summary.chars().take(1).collect::<String>(),
-                                    theme::accent_text(),
-                                ),
-                                Span::styled(
-                                    summary.chars().skip(1).collect::<String>(),
-                                    theme::muted(),
-                                ),
-                            ]));
-                            if !m.tool_out.is_empty() {
-                                for w in theme::wrap_text(&m.tool_out, 4, width) {
-                                    lines.push(Line::from(Span::styled(w, theme::muted())));
-                                }
-                            }
-                        } else if m.role == "assistant" {
-                            lines.extend(md_render_lines(&m.text, width));
-                        } else {
-                            for w in theme::wrap_text(&m.text, 2, width) {
-                                lines.push(Line::from(Span::styled(w, theme::muted())));
-                            }
-                        }
-                        lines.push(Line::from(""));
-                    }
-                    if lines.is_empty() {
+                    self.popup_msgs = rows.clone();
+                    let rendered = render_messages(
+                        &rows,
+                        width,
+                        anim_tick(),
+                        &self.popup_expanded,
+                        Some(reg),
+                        false,
+                    );
+                    self.popup_ranges = rendered.ranges;
+                    if rows.is_empty() && lines.is_empty() {
                         lines.push(Line::from(Span::styled(
                             "No notebook cells or live stream yet for this agent.",
                             theme::subtle(),
                         )));
+                    } else {
+                        lines.extend(rendered.lines);
                     }
                 }
                 f.render_widget(
@@ -6690,6 +6874,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         (GraphAction::GroupRun, "▶ Resume R"),
                         (GraphAction::GroupStop, "■ Stop S"),
                         (GraphAction::GroupArchive, "▤ Archive A"),
+                        (GraphAction::Kill, "✕ Kill K"),
                     ]
                 } else {
                     vec![
@@ -6697,6 +6882,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         (GraphAction::Stop, "■ Stop S"),
                         (GraphAction::Wake, "▶ Wake W"),
                         (GraphAction::Archive, "▤ Archive A"),
+                        (GraphAction::Kill, "✕ Kill K"),
                     ]
                 };
                 let btn_y = content.y + content.height.saturating_sub(1);
@@ -6747,7 +6933,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             f,
             footer,
             &[("Close", FooterAction::Close)],
-            "1/2/3 tabs · P/S/W/A actions · Esc close",
+            "1/2/3 tabs · P/S/W/A/K actions · Esc close",
         );
     }
 
@@ -7358,12 +7544,47 @@ fn parse_delta_marker(text: &str) -> DeltaMarker {
 
 /// Message wheel: `scroll` is the offset-from-bottom. Wheel down moves
 /// toward the latest (decreases it); wheel up toward older (increases).
-fn apply_wheel_scroll(scroll: u16, down: bool) -> u16 {
+/// Clamped at 0 (already at the latest) and saturating at the top.
+fn scroll_after_wheel(current: u16, down: bool) -> u16 {
     if down {
-        scroll.saturating_sub(2)
+        current.saturating_sub(2)
     } else {
-        scroll.saturating_add(2)
+        current.saturating_add(2)
     }
+}
+
+/// First visible transcript line for an offset-from-bottom `scroll`:
+/// 0 pins to the latest (`max_scroll`); larger offsets show older lines.
+fn message_top_line(total: u16, visible: u16, scroll: u16) -> u16 {
+    let max_scroll = total.saturating_sub(visible);
+    if scroll == 0 {
+        max_scroll
+    } else {
+        max_scroll.saturating_sub(scroll)
+    }
+}
+
+/// Sidebar wheel: down reveals later chats (offset increases), up earlier.
+fn sidebar_scroll_after_wheel(current: usize, down: bool) -> usize {
+    if down {
+        current.saturating_add(2)
+    } else {
+        current.saturating_sub(2)
+    }
+}
+
+/// Stable hash of the expanded-row set, for the message cache key.
+fn expanded_hash(msgs: &[DisplayMsg]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, m) in msgs.iter().enumerate() {
+        if m.expanded {
+            h ^= (i as u64)
+                .wrapping_add(1)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            h = h.rotate_left(7);
+        }
+    }
+    h
 }
 
 /// The `↓ latest` chip shows exactly when scrolled away from the bottom.
@@ -7429,14 +7650,248 @@ fn board_target(cmd: &str) -> Option<String> {
     }
 }
 
-/// Graph box colors by agent status: Running yellow, Completed green,
-/// everything else grey.
+/// Shared chat-format rendering for the main transcript AND the graph
+/// node popup Log tab — one renderer, identical rows.
+struct MessageRender {
+    lines: Vec<Line<'static>>,
+    /// (line index of action strip, index into msgs) for assistant rows.
+    assistant_actions: Vec<(usize, usize)>,
+    /// Line-start -> message index, for double-click hit testing.
+    ranges: Vec<MsgRange>,
+    /// Tool-row line indices with a spinner prefix at build time; the
+    /// chat draw patches their glyph per frame instead of rebuilding.
+    spin_lines: Vec<usize>,
+}
+
+/// Render `msgs` at `width`. `tick` is the wall-clock anim tick
+/// (spinner phase for running delegate/board tool rows). `expanded`
+/// holds externally-toggled rows (popup state); rows also honor their
+/// own `expanded` flag (chat state). `reg`/`delegate_running` enable
+/// live spinning + board-target display names in the chat view.
+fn render_messages(
+    msgs: &[DisplayMsg],
+    width: usize,
+    tick: u64,
+    expanded: &HashSet<usize>,
+    reg: Option<&Registry>,
+    delegate_running: bool,
+) -> MessageRender {
+    let pad = |text: &str, style: Style| -> Line<'static> {
+        let mut t = text.to_string();
+        let n = theme::char_len(&t);
+        if n < width {
+            t.push_str(&" ".repeat(width - n));
+        }
+        Line::from(Span::styled(t, style))
+    };
+    let user_style = Style::default()
+        .fg(Palette::fg())
+        .bg(Palette::accent_soft());
+    let error_style = Style::default()
+        .fg(Palette::error_fg())
+        .bg(Palette::error_soft());
+    let error_eye = error_style.add_modifier(Modifier::BOLD);
+    let thought_style = Style::default()
+        .fg(Palette::fg_muted())
+        .bg(Palette::surface());
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut assistant_actions: Vec<(usize, usize)> = Vec::new();
+    let mut ranges: Vec<MsgRange> = Vec::new();
+    let mut spin_lines: Vec<usize> = Vec::new();
+    let mut prev_ts_ms: u64 = 0;
+    let mut last_user_ts_ms: u64 = 0;
+    for (mi, m) in msgs.iter().enumerate() {
+        ranges.push(MsgRange {
+            start: lines.len(),
+            msg_idx: mi,
+        });
+        let is_expanded = m.expanded || expanded.contains(&mi);
+        let is_error =
+            m.role == "error" || (m.role == "system" && m.text.trim_start().starts_with("error:"));
+        if is_error {
+            lines.push(pad(" ERROR", error_eye));
+            let body_src = if m.role == "system" {
+                m.text
+                    .trim_start()
+                    .trim_start_matches("error:")
+                    .trim_start()
+            } else {
+                m.text.as_str()
+            };
+            for w in theme::wrap_text(body_src, 2, width) {
+                lines.push(pad(&w, error_style));
+            }
+            if is_expanded && !m.tool_out.is_empty() {
+                for w in theme::wrap_text(&m.tool_out, 2, width) {
+                    lines.push(pad(&w, error_style));
+                }
+            }
+        } else if m.role == "user" {
+            for w in theme::wrap_text(&m.text, 2, width) {
+                lines.push(pad(&w, user_style));
+            }
+        } else if m.thought {
+            let first = m
+                .text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            // Per-turn duration: assistant_ts - user_ts of this turn
+            // (thought rows are stamped with the assistant ts).
+            let base_ts = if last_user_ts_ms > 0 {
+                last_user_ts_ms
+            } else {
+                prev_ts_ms
+            };
+            let dur = if base_ts > 0 && m.ts_ms >= base_ts {
+                Some(format_duration_ms(m.ts_ms - base_ts))
+            } else {
+                None
+            };
+            let header = if is_expanded {
+                match &dur {
+                    Some(d) => format!("\u{2304} Thought \u{b7} {d}"),
+                    None => "\u{2304} Thought".to_string(),
+                }
+            } else {
+                let extra = dur.as_ref().map(|d| theme::char_len(d) + 3).unwrap_or(0);
+                let first_budget = width.saturating_sub(14 + extra).max(4);
+                match &dur {
+                    Some(d) => {
+                        format!(
+                            "\u{203a} Thought \u{b7} {d} \u{b7} {}",
+                            truncate_words(first, first_budget)
+                        )
+                    }
+                    None => format!(
+                        "\u{203a} Thought \u{b7} {}",
+                        truncate_words(first, first_budget)
+                    ),
+                }
+            };
+            lines.push(pad(&header, thought_style));
+            if is_expanded {
+                if let Some(clock) = format_clock_hms(m.ts_ms) {
+                    lines.push(pad(&format!("started {clock}"), thought_style));
+                }
+                // Expanded body: captured reasoning (in tool_out) when
+                // present, else the row text — always markdown-rendered.
+                let body_src = if m.tool_out.trim().is_empty() {
+                    m.text.as_str()
+                } else {
+                    m.tool_out.as_str()
+                };
+                lines.extend(md_render_lines(body_src, width));
+            }
+        } else if is_tool_row(m) {
+            let board_target_running = board_target(&m.tool_cmd)
+                .and_then(|t| reg.and_then(|r| r.agents.get(&t)))
+                .map(|a| is_spinning_status(a.status))
+                .unwrap_or(false);
+            let spinning = (m.tool_name == "delegate" && delegate_running) || board_target_running;
+            let prefix = if spinning {
+                spin_glyph(tick)
+            } else {
+                "\u{21b3}"
+            };
+            let first_out = m.tool_out.lines().next().unwrap_or("").trim();
+            // No raw agent ids in rows: board targets render by their
+            // display name when a registry snapshot is available.
+            let cmd_display = match (reg, board_target(&m.tool_cmd)) {
+                (Some(r), Some(t)) if r.agents.contains_key(&t) => m.tool_cmd.replacen(
+                    &format!("board->{t}:"),
+                    &format!("board->{}:", ui_graph::display_full(r, &t)),
+                    1,
+                ),
+                _ => m.tool_cmd.clone(),
+            };
+            let label = if m.tool_name.is_empty() {
+                m.text.clone()
+            } else if cmd_display.is_empty() && first_out.is_empty() {
+                format!("{} {}", m.tool_name, m.text)
+            } else if first_out.is_empty() {
+                format!("{}: {}", m.tool_name, cmd_display)
+            } else {
+                format!("{}: {} \u{b7} {}", m.tool_name, cmd_display, first_out)
+            };
+            let summary =
+                truncate_words(&format!("{prefix} {label}"), width.saturating_sub(1).max(8));
+            if spinning {
+                spin_lines.push(lines.len());
+            }
+            lines.push(Line::from(vec![
+                Span::styled(
+                    summary.chars().take(1).collect::<String>(),
+                    theme::accent_text(),
+                ),
+                Span::styled(summary.chars().skip(1).collect::<String>(), theme::muted()),
+            ]));
+            if is_expanded && !m.tool_out.is_empty() {
+                for w in theme::wrap_text(&m.tool_out, 4, width) {
+                    lines.push(Line::from(Span::styled(w, theme::muted())));
+                }
+            }
+        } else if m.role == "assistant" {
+            if m.text.trim().is_empty() {
+                for w in theme::wrap_text("agent ran tools \u{2014} see notebook", 2, width) {
+                    lines.push(Line::from(Span::styled(w, theme::muted())));
+                }
+            } else {
+                lines.extend(md_render_lines(&m.text, width));
+                let action_idx = lines.len();
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled("\u{21bb}", theme::accent_text()),
+                    Span::raw("  "),
+                    Span::styled("\u{29c9}", theme::muted()),
+                ]));
+                assistant_actions.push((action_idx, mi));
+            }
+        } else {
+            lines.push(Line::from(Span::styled("SYSTEM", theme::subtle())));
+            for w in theme::wrap_text(&m.text, 2, width) {
+                lines.push(Line::from(Span::styled(w, theme::muted())));
+            }
+        }
+        lines.push(Line::from(""));
+        if m.role == "user" {
+            last_user_ts_ms = m.ts_ms;
+        }
+        prev_ts_ms = m.ts_ms;
+    }
+    MessageRender {
+        lines,
+        assistant_actions,
+        ranges,
+        spin_lines,
+    }
+}
+
+/// Lines-only view of [`render_messages`] (popup Log tab). The chat
+/// and popup both render through the core helper; this wrapper is the
+/// lines-only entry point for callers that need no hit-test metadata.
+#[allow(dead_code)]
+fn message_lines(
+    msgs: &[DisplayMsg],
+    width: usize,
+    tick: u64,
+    expanded: &HashSet<usize>,
+) -> Vec<Line<'static>> {
+    render_messages(msgs, width, tick, expanded, None, false).lines
+}
+
+/// Graph box colors by agent status: Running warn, Completed success,
+/// Stopped error, everything else (incl. SleepingMonitor) subtle.
 fn graph_status_color(s: AgentStatus) -> ratatui::style::Color {
     match s {
-        AgentStatus::Running | AgentStatus::SleepingMonitor => Palette::warn(),
+        AgentStatus::Running => Palette::warn(),
         AgentStatus::Completed => Palette::success(),
         AgentStatus::Stopped => Palette::error(),
-        AgentStatus::Killed | AgentStatus::Paused | AgentStatus::Archived => Palette::fg_subtle(),
+        AgentStatus::Killed
+        | AgentStatus::Paused
+        | AgentStatus::SleepingMonitor
+        | AgentStatus::Archived => Palette::fg_subtle(),
     }
 }
 
@@ -7536,10 +7991,10 @@ fn summarize_tool_args(tool: &str, args: &serde_json::Value) -> String {
     truncate_words(&first_line(&raw), 120)
 }
 
-/// Synthesise Thought + tool DisplayMsgs from a history slice:
-/// assistant-with-tool_calls text becomes a Thought row, each tool call a
+/// Synthesise tool DisplayMsgs from a history slice: each tool call a
 /// one-line tool row whose full output comes from the matching tool
-/// message (filled by tool_call_id).
+/// message (filled by tool_call_id). No per-step Thought rows — the
+/// TurnDone handler synthesises ONE Thought row per user turn.
 fn tool_rows_from_history(history: &[ChatMessage]) -> Vec<DisplayMsg> {
     let mut out_by_id: HashMap<String, String> = HashMap::new();
     for m in history {
@@ -7553,27 +8008,6 @@ fn tool_rows_from_history(history: &[ChatMessage]) -> Vec<DisplayMsg> {
     for m in history {
         if m.role != "assistant" || m.tool_calls.is_empty() {
             continue;
-        }
-        {
-            // Every assistant step gets a Thought header row, even when
-            // it carried tools only: the collapsed summary then names
-            // the tools it called.
-            let thought_text = if m.content.trim().is_empty() {
-                let names: Vec<&str> = m.tool_calls.iter().map(|t| t.name.as_str()).collect();
-                format!("called {}", names.join(", "))
-            } else {
-                m.content.clone()
-            };
-            let mut thought = DisplayMsg::new("assistant", thought_text);
-            thought.thought = true;
-            // History carries no timestamps: stamp at synthesis time (the
-            // TurnDone handler creates the following assistant row at
-            // ~now too), so duration-vs-previous in the header spans the
-            // prompt -> synthesis interval.
-            if thought.ts_ms == 0 {
-                thought.ts_ms = now_ms_local();
-            }
-            rows.push(thought);
         }
         for tc in &m.tool_calls {
             let tool_out = out_by_id.get(&tc.id).cloned().unwrap_or_default();
@@ -8239,7 +8673,7 @@ fn chat_matches_cwd(chat: &ChatSession, cwd: &std::path::Path) -> bool {
 }
 
 /// Directory-scoped sidebar order: non-archived chats in `cwd`, pinned
-/// (vec order) first, then recents (vec order).
+/// (last-used desc) first, then recents (last-used desc).
 fn visible_chat_indices(chats: &[ChatSession], cwd: &std::path::Path) -> Vec<usize> {
     sorted_chat_indices(chats)
         .into_iter()
@@ -8258,7 +8692,9 @@ fn sorted_chat_id(chats: &[ChatSession], n: usize, cwd: &std::path::Path) -> Opt
 
 /// Move `dragged_id` to the vec position of `target_id` (or the end of its
 /// pinned segment when `target_id` is None), clamped so pinned chats stay
-/// in the pinned block and unpinned chats stay after it.
+/// in the pinned block and unpinned chats stay after it. Afterwards
+/// `last_used_ms` is reassigned descending by vec index so the manual
+/// order persists under the last-used sort.
 fn reorder_chat(chats: &mut Vec<ChatSession>, dragged_id: &str, target_id: Option<&str>) {
     let Some(old_pos) = chats.iter().position(|c| c.id == dragged_id) else {
         return;
@@ -8276,6 +8712,16 @@ fn reorder_chat(chats: &mut Vec<ChatSession>, dragged_id: &str, target_id: Optio
     };
     let insert_at = target_pos.clamp(lo, hi.max(lo));
     chats.insert(insert_at.min(chats.len()), chat);
+    let base = chats
+        .iter()
+        .map(|c| c.last_used_ms)
+        .max()
+        .unwrap_or(0)
+        .max(chats.len() as u64);
+    let n = chats.len() as u64;
+    for (i, c) in chats.iter_mut().enumerate() {
+        c.last_used_ms = base + (n - i as u64);
+    }
 }
 
 /// Per-model context limit (same fallback as the compaction gate):
@@ -8735,7 +9181,15 @@ fn copy_to_clipboard(text: &str) -> bool {
 
 fn sorted_chat_indices(chats: &[ChatSession]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..chats.len()).collect();
-    idx.sort_by_key(|&i| (std::cmp::Reverse(chats[i].pinned), i));
+    // Pinned segment first; inside each segment, most-recently-used
+    // first (vec index breaks ties deterministically).
+    idx.sort_by_key(|&i| {
+        (
+            std::cmp::Reverse(chats[i].pinned),
+            std::cmp::Reverse(chats[i].last_used_ms),
+            i,
+        )
+    });
     idx
 }
 
@@ -9243,15 +9697,14 @@ mod tests {
             ChatMessage::assistant("done"),
         ];
         let rows = tool_rows_from_history(&hist);
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].thought);
-        assert!(rows[0].ts_ms > 0);
-        assert_eq!(rows[0].text, "let me look");
-        assert!(!rows[1].thought);
-        assert_eq!(rows[1].tool_name, "shell");
-        assert_eq!(rows[1].tool_cmd, "ls -la");
-        assert!(rows[1].tool_out.contains("file2"));
-        assert!(rows[1].text.starts_with("↳ shell: ls -la · file1"));
+        // No per-step Thought row: the TurnDone handler synthesises ONE
+        // Thought per user turn. Only the tool row comes from history.
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].thought);
+        assert_eq!(rows[0].tool_name, "shell");
+        assert_eq!(rows[0].tool_cmd, "ls -la");
+        assert!(rows[0].tool_out.contains("file2"));
+        assert!(rows[0].text.starts_with("↳ shell: ls -la · file1"));
     }
 
     #[test]
@@ -9297,6 +9750,8 @@ mod tests {
 
     #[test]
     fn stage_dot_spins_only_in_progress() {
+        // TUI spin gating is Running-only: SleepingMonitor maps to
+        // "in progress" in stage_of for labels but reads INACTIVE here.
         for status in [
             AgentStatus::Running,
             AgentStatus::SleepingMonitor,
@@ -9307,17 +9762,200 @@ mod tests {
             AgentStatus::Archived,
         ] {
             let (glyph, _style) = status_stage_dot(status, 12);
-            if stage_of(&status) == "in progress" {
+            assert_eq!(is_spinning_status(status), status == AgentStatus::Running);
+            if status == AgentStatus::Running {
                 assert_eq!(glyph, spin_glyph(12), "{status:?} must spin");
             } else {
                 assert_ne!(glyph, spin_glyph(12), "{status:?} must not spin");
-                assert!(glyph == "●" || glyph == "·", "{status:?} static dot");
             }
         }
+        assert_eq!(status_stage_dot(AgentStatus::Completed, 0).0, "●");
+        assert_eq!(status_stage_dot(AgentStatus::Stopped, 0).0, "●");
+        assert_eq!(status_stage_dot(AgentStatus::Killed, 0).0, "●");
+        assert_eq!(status_stage_dot(AgentStatus::Paused, 0).0, "◌");
+        assert_eq!(status_stage_dot(AgentStatus::SleepingMonitor, 0).0, "◌");
+        assert_eq!(status_stage_dot(AgentStatus::Archived, 0).0, "◌");
         assert_eq!(stage_dot("successful", 0).0, "●");
         assert_eq!(stage_dot("failed", 0).0, "●");
         assert_eq!(stage_dot("killed", 0).0, "●");
         assert_eq!(stage_dot("inactive", 0).0, "·");
+    }
+
+    #[test]
+    fn delta_marker_parsing() {
+        assert_eq!(
+            parse_delta_marker("\u{1}REASON:thinking hard"),
+            DeltaMarker::Reasoning("thinking hard".to_string())
+        );
+        assert_eq!(
+            parse_delta_marker("\u{1}TOOL:shell:ls -la"),
+            DeltaMarker::ToolStart {
+                name: "shell".to_string(),
+                summary: "ls -la".to_string()
+            }
+        );
+        assert_eq!(
+            parse_delta_marker("\u{1}TOOL:shell:"),
+            DeltaMarker::ToolStart {
+                name: "shell".to_string(),
+                summary: String::new()
+            }
+        );
+        assert_eq!(
+            parse_delta_marker("\u{2}TOOL:grep:error"),
+            DeltaMarker::ToolDone {
+                name: "grep".to_string(),
+                status: "error".to_string()
+            }
+        );
+        assert_eq!(parse_delta_marker("plain streamed text"), DeltaMarker::Text);
+        assert_eq!(parse_delta_marker(""), DeltaMarker::Text);
+        // Summary may itself contain colons (split on the first only).
+        assert_eq!(
+            parse_delta_marker("\u{1}TOOL:board_send:board->x7: hi: there"),
+            DeltaMarker::ToolStart {
+                name: "board_send".to_string(),
+                summary: "board->x7: hi: there".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn wheel_scroll_moves_toward_latest_on_down() {
+        // scroll = offset-from-bottom: down decreases, up increases.
+        assert_eq!(scroll_after_wheel(10, true), 8);
+        assert_eq!(scroll_after_wheel(10, false), 12);
+        assert_eq!(scroll_after_wheel(0, true), 0);
+        assert_eq!(scroll_after_wheel(1, true), 0);
+        assert_eq!(scroll_after_wheel(u16::MAX, false), u16::MAX);
+        assert!(!show_latest_chip(0));
+        assert!(show_latest_chip(1));
+        assert!(show_latest_chip(42));
+    }
+
+    #[test]
+    fn sidebar_scroll_clamps_to_window() {
+        assert_eq!(sidebar_scroll_clamp(0, 10, 5), 0);
+        assert_eq!(sidebar_scroll_clamp(3, 10, 5), 3);
+        assert_eq!(sidebar_scroll_clamp(9, 10, 5), 5);
+        assert_eq!(sidebar_scroll_clamp(9, 3, 5), 0);
+        assert_eq!(sidebar_scroll_clamp(9, 0, 5), 0);
+    }
+
+    #[test]
+    fn wheel_down_moves_top_line_toward_latest() {
+        // End-to-end direction: wheel down decreases the offset-from-
+        // bottom, which increases the first visible line toward max.
+        let top = |scroll: u16| message_top_line(100, 20, scroll);
+        assert_eq!(top(0), 80);
+        assert_eq!(top(scroll_after_wheel(0, true)), 80); // clamped at latest
+        assert_eq!(top(scroll_after_wheel(10, true)), top(8));
+        assert!(top(scroll_after_wheel(10, true)) > top(10));
+        assert!(top(scroll_after_wheel(10, false)) < top(10));
+        assert_eq!(sidebar_scroll_after_wheel(4, true), 6);
+        assert_eq!(sidebar_scroll_after_wheel(4, false), 2);
+        assert_eq!(sidebar_scroll_after_wheel(0, false), 0);
+    }
+
+    #[test]
+    fn patch_live_refreshes_animation_without_rebuild() {
+        // Cache built at tick 0; patching at a later tick must advance
+        // spin glyphs + Thinking seconds and leave stable lines alone.
+        let mut cache = MsgCache {
+            key: (
+                String::new(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                false,
+                false,
+                String::new(),
+                String::new(),
+                0,
+                false,
+                0,
+            ),
+            lines: vec![],
+            assistant_actions: vec![],
+            ranges: vec![],
+            spin_lines: vec![0],
+            total_lines: 3,
+            viewport_h: 10,
+            top_line: 0,
+            area_x: 0,
+            area_y: 0,
+            live_thinking_line: Some(1),
+            live_spin_line: Some(2),
+            live_spin: Some(("shell".into(), "ls".into())),
+        };
+        let mut lines = vec![
+            Line::from(vec![Span::raw(spin_glyph(0)), Span::raw(" tool")]),
+            thinking_row(3, 20),
+            live_tool_spin_line("shell", "ls", 0, 20),
+        ];
+        cache.lines = lines.clone();
+        cache.patch_live(&mut lines, 2, Some(9), 20);
+        assert_eq!(lines[0].spans[0].content.as_ref(), spin_glyph(2));
+        assert_eq!(lines[0].spans[1].content.as_ref(), " tool");
+        assert!(
+            lines[1].spans[0].content.contains("9s"),
+            "thinking secs patched: {:?}",
+            lines[1].spans[0].content
+        );
+        assert_eq!(lines[2].spans[0].content.as_ref(), spin_glyph(2));
+        assert!(lines[2].spans[1].content.contains("shell: ls"));
+        // No live rows -> patch is a no-op (idle frames stay free).
+        cache.spin_lines.clear();
+        cache.live_thinking_line = None;
+        cache.live_spin_line = None;
+        let before = lines.clone();
+        cache.patch_live(&mut lines, 4, None, 20);
+        assert_eq!(lines.len(), before.len());
+        assert_eq!(lines[0].spans[0].content, before[0].spans[0].content);
+    }
+
+    #[test]
+    fn expanded_hash_tracks_expanded_set() {
+        let mut a = DisplayMsg::new("tool", "x");
+        let b = DisplayMsg::new("user", "y");
+        let base = expanded_hash(&[a.clone(), b.clone()]);
+        assert_eq!(base, expanded_hash(&[a.clone(), b.clone()]));
+        a.expanded = true;
+        assert_ne!(base, expanded_hash(&[a, b]));
+    }
+
+    #[test]
+    fn sidebar_order_uses_last_used_descending() {
+        let mut a = mk("a", false);
+        a.last_used_ms = 100;
+        let mut b = mk("b", false);
+        b.last_used_ms = 300;
+        let mut c = mk("c", false);
+        c.last_used_ms = 200;
+        let mut p = mk("p", true);
+        p.last_used_ms = 1;
+        let chats = vec![a, b, c, p];
+        let order = sorted_chat_indices(&chats);
+        let ids: Vec<&str> = order.iter().map(|&i| chats[i].id.as_str()).collect();
+        // Pinned first regardless of recency, then recents by last_used.
+        assert_eq!(ids, vec!["p", "b", "c", "a"]);
+    }
+
+    #[test]
+    fn reorder_stamps_last_used_descending() {
+        let mut chats = vec![mk("a", false), mk("b", false), mk("c", false)];
+        reorder_chat(&mut chats, "c", Some("a"));
+        let ids: Vec<&str> = chats.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["c", "a", "b"]);
+        // Stamps descend along the vec so the manual order survives the
+        // last-used sort.
+        assert!(chats[0].last_used_ms > chats[1].last_used_ms);
+        assert!(chats[1].last_used_ms > chats[2].last_used_ms);
+        let order = sorted_chat_indices(&chats);
+        let sorted_ids: Vec<&str> = order.iter().map(|&i| chats[i].id.as_str()).collect();
+        assert_eq!(sorted_ids, vec!["c", "a", "b"]);
     }
 
     #[test]

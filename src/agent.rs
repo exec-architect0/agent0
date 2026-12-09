@@ -2363,7 +2363,7 @@ pub async fn delegate_flow(
         format!("\nspawn failures: {}", spawn_failures.join("; "))
     };
     Ok(format!(
-        "job group {gid} RUNNING\nmonitor: {}{}\npeers: {}\npeer_labels: {}\nworktree_isolated: {} disjoint_paths: {:?}\nassignments_sent: {}{}{alignment_note}{wake_note}{failures_note}",
+        "job group {gid} RUNNING\nmonitor: {}{}\npeers: {}\npeer_labels: {}\nworktree_isolated: {} disjoint_paths: {:?}\nassignments_sent: {}{alignment_note}{wake_note}{failures_note}",
         monitor_id.as_deref().unwrap_or("(none — single agent)"),
         monitor_full
             .as_ref()
@@ -2815,11 +2815,11 @@ mod tests {
         let unknown = format!("int-unknown-{suffix}");
         assert!(!signal_agent_interrupt(&unknown));
         let tx_a = interrupt_sender_for(&a);
-        let mut rx_a = tx_a.subscribe();
+        let rx_a = tx_a.subscribe();
         assert!(!*rx_a.borrow());
         // Independent channels per agent.
         let tx_b = interrupt_sender_for(&b);
-        let mut rx_b = tx_b.subscribe();
+        let rx_b = tx_b.subscribe();
         assert!(signal_agent_interrupt(&a));
         assert!(*rx_a.borrow());
         assert!(!*rx_b.borrow());
@@ -2850,7 +2850,7 @@ mod tests {
         v.parent = Some(main.clone());
         v.status = AgentStatus::Running;
         reg.agents.insert(victim.clone(), v);
-        let mut rx = interrupt_sender_for(&victim).subscribe();
+        let rx = interrupt_sender_for(&victim).subscribe();
         assert!(!*rx.borrow());
         reg.kill_agent(&victim).unwrap();
         assert_eq!(reg.agents.get(&victim).unwrap().status, AgentStatus::Killed);
