@@ -27,6 +27,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -516,7 +517,7 @@ impl App {
         }
         if !app.config.has_usable_provider() {
             app.provider_open = true;
-            app.modal.msg = "No provider configured yet - paste an API key to get started.".into();
+            app.modal.msg = "No provider configured yet - choose a provider to continue.".into();
         }
         if let Some(prov) = app.config.active() {
             let registry = app.registry.clone();
@@ -781,7 +782,8 @@ impl App {
         }
         let Some(provider) = self.provider_for_chat(&chat) else {
             self.provider_open = true;
-            self.modal.msg = "Add a provider first (paste an API key).".into();
+            self.modal.stage = ModalStage::Presets;
+            self.modal.msg = "No provider configured yet - choose a provider to continue.".into();
             return false;
         };
         if echo {
@@ -975,7 +977,7 @@ impl App {
         }
         let Some(prov) = self.config.active() else {
             self.modal.stage = ModalStage::Presets;
-            self.modal.msg = "Add a provider first (/provider).".into();
+            self.modal.msg = "No provider configured yet - choose a provider to continue.".into();
             return;
         };
         self.modal.preset_idx = presets().iter().position(|p| p.id == prov.id).unwrap_or(0);
@@ -998,7 +1000,11 @@ impl App {
     fn open_provider(&mut self) {
         self.provider_open = true;
         self.modal.stage = ModalStage::Presets;
-        self.modal.msg = "Pick a preset; paste a key. Nothing to edit by hand.".into();
+        self.modal.msg = if self.config.has_usable_provider() {
+            String::new()
+        } else {
+            "No provider configured yet - choose a provider to continue.".into()
+        };
     }
 
     /// True when accepting a command should leave an argument prompt in the input.
@@ -1118,12 +1124,12 @@ impl App {
                 } else {
                     c.model.clone()
                 };
+                let segment = provider_model_segment(&self.config, &prov, &model);
                 self.add_system(format!(
-                    "chat {} · agent {} · {}@{} · {} · ctx {} tokens · pinned={} · archived={}",
+                    "chat {} · agent {} · {} · {} · ctx {} tokens · pinned={} · archived={}",
                     c.title,
                     c.agent_id,
-                    model,
-                    if prov.is_empty() { "-" } else { &prov },
+                    segment,
                     if c.running { "running" } else { "idle" },
                     c.last_usage,
                     c.pinned,
@@ -2231,7 +2237,7 @@ impl App {
             }
             KeyCode::Down => {
                 if let Some(p) = self.palette.as_mut() {
-                    if p.selected + 1 < p.matches.len().min(12) {
+                    if p.selected + 1 < p.matches.len() {
                         p.selected += 1;
                     }
                 }
@@ -3745,11 +3751,21 @@ impl App {
                     _ => "SYSTEM",
                 };
                 lines.push(Line::from(Span::styled(rail, theme::muted())));
-                // wrap_text indents every emitted line: a hanging indent for the body.
-                for w in theme::wrap_text(&m.text, 2, width) {
-                    lines.push(Line::from(Span::styled(w, theme::body())));
+                // wrap_text indents every emitted line: a hanging indent for
+                // the body, so wrapped continuations stay aligned.
+                let empty_assistant = m.role == "assistant" && m.text.trim().is_empty();
+                if empty_assistant {
+                    // Tool internals only: one muted line instead of a blank
+                    // body, and no Retry/Copy chips for a contentless turn.
+                    for w in theme::wrap_text("agent ran tools — see notebook", 2, width) {
+                        lines.push(Line::from(Span::styled(w, theme::muted())));
+                    }
+                } else {
+                    for w in theme::wrap_text(&m.text, 2, width) {
+                        lines.push(Line::from(Span::styled(w, theme::body())));
+                    }
                 }
-                if m.role == "assistant" {
+                if m.role == "assistant" && !empty_assistant {
                     let action_idx = lines.len();
                     lines.push(Line::from(vec![
                         Span::raw("  "),
@@ -3974,12 +3990,8 @@ impl App {
         } else {
             "ready".to_string()
         };
-        let left = format!(
-            "{}{state} · {}@{}",
-            spin,
-            if model.is_empty() { "-" } else { &model },
-            if prov.is_empty() { "-" } else { &prov }
-        );
+        let segment = provider_model_segment(&self.config, &prov, &model);
+        let left = format!("{spin}{state} · {segment}");
         let limit = self.config.context_limit_tokens.max(1);
         let pct = (chat.last_usage * 100 / limit).min(999);
         let cells = 8usize;
@@ -4256,8 +4268,16 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                     theme::muted(),
                 )));
                 lines.push(Line::from(""));
-                let fields: [(&str, String); 3] = [
-                    ("API key *", mask(&self.modal.api_key)),
+                // `true` = the value shown is a preset default standing in for
+                // an empty override: it renders muted so typed values (body
+                // when focused) never read as defaults. The API key value is
+                // only ever `mask()` output - bullets plus a char count.
+                let fields: [(&str, String, bool); 3] = [
+                    (
+                        "API key *",
+                        mask(&self.modal.api_key),
+                        self.modal.api_key.is_empty(),
+                    ),
                     (
                         "Base URL",
                         if self.modal.base_url.is_empty() {
@@ -4265,6 +4285,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         } else {
                             self.modal.base_url.clone()
                         },
+                        self.modal.base_url.is_empty(),
                     ),
                     (
                         "Model",
@@ -4273,9 +4294,10 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         } else {
                             self.modal.model.clone()
                         },
+                        self.modal.model.is_empty(),
                     ),
                 ];
-                for (i, (label, val)) in fields.iter().enumerate() {
+                for (i, (label, val, is_default)) in fields.iter().enumerate() {
                     let y = inner.y + lines.len() as u16;
                     if y < inner.y + inner.height {
                         self.modal_field_rects.push((
@@ -4308,7 +4330,9 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         ),
                         Span::styled(
                             truncate_words(val, inner.width.saturating_sub(24) as usize),
-                            if active {
+                            if *is_default {
+                                theme::muted()
+                            } else if active {
                                 theme::body()
                             } else {
                                 theme::muted()
@@ -4357,7 +4381,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                     ("[Choose preset]", FooterAction::ChoosePreset),
                     ("[Cancel]", FooterAction::Cancel),
                 ],
-                "Enter choose · click a row",
+                "Choose a provider to continue — you'll paste your key next",
             ),
             ModalStage::Fields => (
                 vec![
@@ -4378,6 +4402,17 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             ),
             ModalStage::Working => (vec![("[Back]", FooterAction::Back)], "Esc back to fields"),
         };
+        // The stage message sits above the footer chips, never below them:
+        // the chip line is the last line of the modal.
+        if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
+            let needs_gap = lines.last().map(|l| l.width()).unwrap_or(0) > 0;
+            if needs_gap {
+                lines.push(Line::from(""));
+            }
+            for l in theme::wrap_text(&self.modal.msg, 0, inner.width as usize) {
+                lines.push(Line::from(Span::styled(l, theme::warn_text())));
+            }
+        }
         let y = inner.y + lines.len() as u16;
         if y < inner.y + inner.height {
             let line = self.footer_line(
@@ -4388,12 +4423,6 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 hint,
             );
             lines.push(line);
-        }
-        if !self.modal.msg.is_empty() && self.modal.stage != ModalStage::Working {
-            lines.push(Line::from(""));
-            for l in theme::wrap_text(&self.modal.msg, 0, inner.width as usize) {
-                lines.push(Line::from(Span::styled(l, theme::warn_text())));
-            }
         }
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -4732,17 +4761,20 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         let zoom = self.graph_zoom;
         let body_bottom = area.y + area.height.saturating_sub(1);
 
-        // Edges first, clipped cell-by-cell to the canvas.
+        // Plain parent->child edges first, clipped cell-by-cell to the
+        // canvas, in border_dim. Group edges (parent->boundary->lead and
+        // peer->lead) are drawn after the boundary fill below, otherwise
+        // the boundary surface would erase the segments inside it.
+        let by_id: HashMap<&str, &LaidOutNode> = layout
+            .nodes
+            .iter()
+            .map(|n| (n.entry.id.as_str(), n))
+            .collect();
         {
             let buf = f.buffer_mut();
-            let by_id: HashMap<&str, &LaidOutNode> = layout
-                .nodes
-                .iter()
-                .map(|n| (n.entry.id.as_str(), n))
-                .collect();
             for edge in &layout.edges {
-                if edge.kind == EdgeKind::ReportsTo {
-                    continue; // drawn as part of the group, no duplicate line
+                if edge.kind != EdgeKind::Child {
+                    continue;
                 }
                 let (Some(a), Some(b)) =
                     (by_id.get(edge.from.as_str()), by_id.get(edge.to.as_str()))
@@ -4754,14 +4786,10 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 let (sx, sy) = ui_graph::screen_pos(ax, ay, offset, zoom, origin);
                 let (tx, ty) = ui_graph::screen_pos(bx, by, offset, zoom, origin);
                 for y in sy.min(ty)..=sy.max(ty) {
-                    if in_canvas(sx, y, area, body_bottom) {
-                        buf[(sx as u16, y as u16)].set_char('│');
-                    }
+                    edge_cell(buf, sx, y, '│', area, body_bottom);
                 }
                 for x in sx.min(tx)..=sx.max(tx) {
-                    if in_canvas(x, ty, area, body_bottom) {
-                        buf[(x as u16, ty as u16)].set_char('─');
-                    }
+                    edge_cell(buf, x, ty, '─', area, body_bottom);
                 }
             }
         }
@@ -4774,17 +4802,10 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             if !fits(x, y, w, h, area, body_bottom) {
                 continue;
             }
-            let title = format!(
-                " GROUP {} · {} peers{} ",
-                b.state.label(),
-                b.peer_count,
-                if b.has_monitor { " [+mon]" } else { "" }
-            );
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(theme::border_dim_style())
-                .title(theme::truncate_silent(&title, w.saturating_sub(2) as usize))
                 .style(Style::default().bg(Palette::surface()));
             let r = Rect {
                 x: x as u16,
@@ -4793,6 +4814,201 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 height: h as u16,
             };
             f.render_widget(block, r);
+            // Title drawn over the top border in bright fg with the state in
+            // accent - a default-styled Block title on the dark surface was
+            // near-illegible. Overlaying a Paragraph keeps the spans exact.
+            if w > 4 && h >= 1 {
+                let avail = (w - 2) as usize;
+                let state_label = b.state.label();
+                let rest = format!(
+                    " · {} peers{} ",
+                    b.peer_count,
+                    if b.has_monitor { " [+mon]" } else { "" }
+                );
+                let plain_len = theme::char_len(" GROUP ")
+                    + theme::char_len(state_label)
+                    + theme::char_len(&rest);
+                let spans: Vec<Span<'static>> = if plain_len <= avail {
+                    vec![
+                        Span::styled(" GROUP ", Style::default().fg(Palette::fg())),
+                        Span::styled(
+                            state_label.to_string(),
+                            Style::default()
+                                .fg(Palette::accent())
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(rest, Style::default().fg(Palette::fg())),
+                    ]
+                } else {
+                    let plain = format!(" GROUP {state_label}{rest}");
+                    vec![Span::styled(
+                        truncate_words(&plain, avail),
+                        Style::default().fg(Palette::fg()),
+                    )]
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(spans)),
+                    Rect {
+                        x: r.x + 1,
+                        y: r.y,
+                        width: r.width.saturating_sub(2),
+                        height: 1,
+                    },
+                );
+            }
+        }
+
+        // Group-internal connectors, drawn over the boundary surface (and
+        // under the node boxes, which overwrite only their own borders).
+        // Peer->lead: up from the peer's top-center to the gap-row trunk,
+        // across to the lead column, then up into the lead's bottom-center.
+        // Parent->lead: down from the parent's bottom-center to a channel
+        // above the boundary, across to the lead column, then down through
+        // a junction glyph on the boundary top into the lead's top-center.
+        // The lead sits TITLE_ROWS below the boundary top, so the parent
+        // connector's vertical segment fills that title-area row instead of
+        // leaving it blank, and the peer trunk fills the gap row between
+        // the lead and its peers.
+        {
+            let buf = f.buffer_mut();
+            for edge in &layout.edges {
+                match edge.kind {
+                    EdgeKind::ReportsTo => {
+                        let (Some(peer), Some(lead)) =
+                            (by_id.get(edge.from.as_str()), by_id.get(edge.to.as_str()))
+                        else {
+                            continue;
+                        };
+                        let trunk_gy = (peer.y_off - 1).max(lead.y_off + crate::ui_graph::NODE_H);
+                        let peer_top =
+                            ui_graph::screen_pos(peer.cx, peer.y_off, offset, zoom, origin);
+                        let trunk_peer =
+                            ui_graph::screen_pos(peer.cx, trunk_gy, offset, zoom, origin);
+                        let trunk_lead =
+                            ui_graph::screen_pos(lead.cx, trunk_gy, offset, zoom, origin);
+                        let lead_bottom = ui_graph::screen_pos(
+                            lead.cx,
+                            lead.y_off + crate::ui_graph::NODE_H - 1,
+                            offset,
+                            zoom,
+                            origin,
+                        );
+                        for y in trunk_peer.1.min(peer_top.1)..=trunk_peer.1.max(peer_top.1) {
+                            edge_cell(buf, peer_top.0, y, '│', area, body_bottom);
+                        }
+                        for x in trunk_peer.0.min(trunk_lead.0)..=trunk_peer.0.max(trunk_lead.0) {
+                            edge_cell(buf, x, trunk_peer.1, '─', area, body_bottom);
+                        }
+                        for y in trunk_lead.1.min(lead_bottom.1)..=trunk_lead.1.max(lead_bottom.1) {
+                            edge_cell(buf, lead_bottom.0, y, '│', area, body_bottom);
+                        }
+                        let peer_corner = if peer.cx < lead.cx {
+                            '└'
+                        } else if peer.cx > lead.cx {
+                            '┘'
+                        } else {
+                            '│'
+                        };
+                        edge_cell(
+                            buf,
+                            trunk_peer.0,
+                            trunk_peer.1,
+                            peer_corner,
+                            area,
+                            body_bottom,
+                        );
+                        let lead_corner = if peer.cx < lead.cx {
+                            '└'
+                        } else if peer.cx > lead.cx {
+                            '┘'
+                        } else {
+                            '│'
+                        };
+                        edge_cell(
+                            buf,
+                            trunk_lead.0,
+                            trunk_lead.1,
+                            lead_corner,
+                            area,
+                            body_bottom,
+                        );
+                    }
+                    EdgeKind::Delegates => {
+                        let (Some(parent), Some(lead)) =
+                            (by_id.get(edge.from.as_str()), by_id.get(edge.to.as_str()))
+                        else {
+                            continue;
+                        };
+                        let Some(boundary) =
+                            layout.boundaries.iter().find(|b| b.lead_id == edge.to)
+                        else {
+                            continue;
+                        };
+                        let parent_bottom_gy = parent.y_off + crate::ui_graph::NODE_H - 1;
+                        let boundary_top_gy = boundary.rect.y;
+                        if boundary_top_gy <= parent_bottom_gy {
+                            continue;
+                        }
+                        let mut mid_gy = (parent_bottom_gy + boundary_top_gy) / 2;
+                        if mid_gy <= parent_bottom_gy {
+                            mid_gy = parent_bottom_gy + 1;
+                        }
+                        if mid_gy >= boundary_top_gy {
+                            mid_gy = boundary_top_gy - 1;
+                        }
+                        if mid_gy <= parent_bottom_gy || mid_gy >= boundary_top_gy {
+                            continue;
+                        }
+                        let parent_bottom =
+                            ui_graph::screen_pos(parent.cx, parent_bottom_gy, offset, zoom, origin);
+                        let mid_parent =
+                            ui_graph::screen_pos(parent.cx, mid_gy, offset, zoom, origin);
+                        let mid_lead = ui_graph::screen_pos(lead.cx, mid_gy, offset, zoom, origin);
+                        let lead_top =
+                            ui_graph::screen_pos(lead.cx, lead.y_off, offset, zoom, origin);
+                        for y in
+                            parent_bottom.1.min(mid_parent.1)..=parent_bottom.1.max(mid_parent.1)
+                        {
+                            edge_cell(buf, parent_bottom.0, y, '│', area, body_bottom);
+                        }
+                        for x in mid_parent.0.min(mid_lead.0)..=mid_parent.0.max(mid_lead.0) {
+                            edge_cell(buf, x, mid_parent.1, '─', area, body_bottom);
+                        }
+                        for y in mid_lead.1.min(lead_top.1)..=mid_lead.1.max(lead_top.1) {
+                            edge_cell(buf, lead_top.0, y, '│', area, body_bottom);
+                        }
+                        let parent_corner = if lead.cx > parent.cx {
+                            '┌'
+                        } else if lead.cx < parent.cx {
+                            '┐'
+                        } else {
+                            '│'
+                        };
+                        edge_cell(
+                            buf,
+                            mid_parent.0,
+                            mid_parent.1,
+                            parent_corner,
+                            area,
+                            body_bottom,
+                        );
+                        let lead_corner = if parent.cx < lead.cx {
+                            '┘'
+                        } else if parent.cx > lead.cx {
+                            '└'
+                        } else {
+                            '│'
+                        };
+                        edge_cell(buf, mid_lead.0, mid_lead.1, lead_corner, area, body_bottom);
+                        // Junction where the connector crosses the boundary
+                        // top border, aligned with the lead's column.
+                        let junction =
+                            ui_graph::screen_pos(lead.cx, boundary_top_gy, offset, zoom, origin);
+                        edge_cell(buf, junction.0, junction.1, '┼', area, body_bottom);
+                    }
+                    EdgeKind::Child => {}
+                }
+            }
         }
 
         // Nodes: 22x3 single border, status color, role + level title.
@@ -4835,11 +5051,27 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 .title(node_title(&node.entry));
             let inner = block.inner(r);
             f.render_widget(block, r);
-            let body = format!(
-                "{} {}",
-                node.entry.status.map(|s| s.label()).unwrap_or("—"),
-                node.entry.id.chars().take(10).collect::<String>()
-            );
+            // The Lead's `SLEEPING (monitor)` label alone nearly fills the
+            // single body row, so the wrapped id used to fall off the box
+            // and the popup's agent id matched no visible node. Lead bodies
+            // drop the `(monitor)` suffix and carry the id short-form
+            // (8 chars) on that same row.
+            let body = if node.entry.role == GraphRole::Lead {
+                format!(
+                    "{} {}",
+                    node.entry
+                        .status
+                        .map(|s| s.label().trim_end_matches(" (monitor)"))
+                        .unwrap_or("—"),
+                    node.entry.id.chars().take(8).collect::<String>()
+                )
+            } else {
+                format!(
+                    "{} {}",
+                    node.entry.status.map(|s| s.label()).unwrap_or("—"),
+                    node.entry.id.chars().take(10).collect::<String>()
+                )
+            };
             let wrapped = theme::wrap_text(&body, 1, inner.width as usize);
             let lines: Vec<Line<'static>> = wrapped
                 .into_iter()
@@ -4870,21 +5102,25 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             height: 1,
         };
         // Mouse-first footer: zoom/fit/back chips lead, hints trail muted.
-        self.draw_footer_line(
-            f,
-            footer,
-            &[
-                ("[Back]", FooterAction::GraphBack),
-                ("[Zoom -]", FooterAction::ZoomOut),
-                ("[Zoom +]", FooterAction::ZoomIn),
-                ("[Fit]", FooterAction::Fit),
-                ("[Pause]", FooterAction::GraphPause),
-                ("[Stop]", FooterAction::GraphStop),
-                ("[Wake]", FooterAction::GraphWake),
-                ("[Archive]", FooterAction::GraphArchive),
-            ],
-            "drag pan · click a node · ● group boundary · current chat only",
-        );
+        // Suppressed while the node popup is open: the popup owns the
+        // bottom line then, so two chip footers never stack on screen.
+        if !self.popup_open {
+            self.draw_footer_line(
+                f,
+                footer,
+                &[
+                    ("[Back]", FooterAction::GraphBack),
+                    ("[Zoom -]", FooterAction::ZoomOut),
+                    ("[Zoom +]", FooterAction::ZoomIn),
+                    ("[Fit]", FooterAction::Fit),
+                    ("[Pause]", FooterAction::GraphPause),
+                    ("[Stop]", FooterAction::GraphStop),
+                    ("[Wake]", FooterAction::GraphWake),
+                    ("[Archive]", FooterAction::GraphArchive),
+                ],
+                "drag pan · click a node · ● group boundary · current chat only",
+            );
+        }
         if self.popup_open {
             self.draw_node_popup(f, &reg, tick);
         }
@@ -5243,10 +5479,16 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             width: 1,
             height: 1,
         });
-        let w = 24u16.min(f.area().width.saturating_sub(2).max(12));
-        // Content-sized: 7 labels (incl. Delete) + 2 border rows. The old
-        // fixed 8-row box clipped Delete out of the inner area entirely.
-        let h = 9u16.min(f.area().height.saturating_sub(2).max(5));
+        // Wide enough for the one-line hint below to render uncut; the
+        // labels themselves are short.
+        let hint = "↑↓ select · Enter · Esc close · click an item";
+        let want_w = (theme::char_len(hint) as u16).saturating_add(4);
+        let w = want_w
+            .clamp(24, 64)
+            .min(f.area().width.saturating_sub(2).max(12));
+        // Content-sized: 7 labels (incl. Delete) + gap + hint row + 2 border
+        // rows. The old fixed 8-row box clipped Delete out entirely.
+        let h = 11u16.min(f.area().height.saturating_sub(2).max(5));
         let x = anchor
             .x
             .min(f.area().x + f.area().width.saturating_sub(w + 1));
@@ -5299,6 +5541,12 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 style,
             )));
         }
+        // One muted hint line at the bottom of the menu (below a gap row):
+        // how to select, confirm, and dismiss without a mouse.
+        if inner.height >= 9 {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(hint, theme::muted())));
+        }
         f.render_widget(Paragraph::new(lines), inner);
     }
 
@@ -5313,8 +5561,16 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         }
         self.footer_rects.clear();
 
-        // Group matches first so the panel can be sized to its content.
-        let mut grouped: Vec<(String, Vec<usize>)> = Vec::new();
+        // Flatten matches into display rows (category header or item), in
+        // category order. The visible window is then recomputed from the
+        // selected row every frame, so the selected item is always on
+        // screen - never a fixed start-of-list slice that can hide it while
+        // Preview describes it.
+        enum PaletteRow {
+            Header(String),
+            Item(usize),
+        }
+        let mut rows: Vec<PaletteRow> = Vec::new();
         for cat in commands::categories() {
             let members: Vec<usize> = state
                 .matches
@@ -5328,37 +5584,29 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 })
                 .collect();
             if !members.is_empty() {
-                grouped.push((commands::category_label(*cat).to_string(), members));
+                rows.push(PaletteRow::Header(
+                    commands::category_label(*cat).to_string(),
+                ));
+                rows.extend(members.into_iter().map(PaletteRow::Item));
             }
         }
-        // Panel height is content-capped at 14 rows: budget the section
-        // headers + rows so query/blank/preview/gaps/footer (6 rows) plus
-        // the 2 border rows always fit inside that cap.
+        // Panel height is content-capped at 14 rows: query/blank (2) plus
+        // blank/preview/blank/footer (4) plus the 2 border rows leave room
+        // for at most `max_display` header/item rows inside that cap.
         let max_h = 14u16.min(full.height.saturating_sub(2).max(5));
-        let mut budget = (max_h.saturating_sub(2) as usize).saturating_sub(6);
-        let mut display: Vec<(String, Vec<usize>)> = Vec::new();
-        for (label, members) in grouped {
-            if budget < 2 {
-                break;
-            }
-            let take = members.len().min(budget - 1);
-            if take == 0 {
-                break;
-            }
-            display.push((label, members[..take].to_vec()));
-            budget -= take + 1;
-        }
-        let shown: usize = display.iter().map(|(_, v)| v.len()).sum();
-        // input + blank + section headers + rows + preview + two gaps + footer + 2 borders
-        // (+1 for the "no matching commands" row when there are no matches)
-        let need = 8
-            + display.len()
-            + shown
-            + if shown == 0 && state.matches.is_empty() {
-                1
-            } else {
-                0
-            };
+        let max_display = (max_h as usize).saturating_sub(8).max(1);
+        let selected_idx = state.matches.get(state.selected).copied();
+        let selected_row = selected_idx
+            .and_then(|want| {
+                rows.iter()
+                    .position(|r| matches!(r, PaletteRow::Item(idx) if *idx == want))
+            })
+            .unwrap_or(0);
+        let (win_start, win_end) = palette_visible_range(selected_row, max_display, rows.len());
+        let visible = &rows[win_start..win_end.min(rows.len())];
+        // query + blank + visible rows + blank + preview + blank + footer
+        // + 2 borders (+1 for the "no matching commands" row when empty)
+        let need = 8 + visible.len() + if rows.is_empty() { 1 } else { 0 };
         let w = ((full.width as u32 * 88 / 100) as u16)
             .clamp(36, 76)
             .min(full.width);
@@ -5391,51 +5639,76 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         ]));
         lines.push(Line::from(""));
 
-        for (label, members) in &display {
-            lines.push(Line::from(Span::styled(
-                format!("-- {}", label),
-                theme::subtle(),
-            )));
-            for &idx in members {
-                let cmd = &self.cmds[idx];
-                let y = inner.y + lines.len() as u16;
-                self.palette_rects.push((
-                    Rect {
-                        x: inner.x,
-                        y,
-                        width: inner.width,
-                        height: 1,
-                    },
-                    idx,
-                ));
-                let pos = state.matches.iter().position(|m| *m == idx).unwrap_or(0);
-                let selected = pos == state.selected;
-                let name = format!("{}/{}", if selected { ">" } else { " " }, cmd.name);
-                let left = format!("{:<24}", truncate_words(&name, 24));
-                let desc = if cmd.description.trim().is_empty() {
-                    format!("Run /{}", cmd.name)
-                } else {
-                    cmd.description.clone()
-                };
-                let right_w = inner.width.saturating_sub(26) as usize;
-                lines.push(
-                    Line::from(vec![
-                        Span::styled(left, theme::accent_text()),
-                        Span::raw(" "),
-                        Span::styled(
-                            format!("{:<right_w$}", truncate_words(&desc, right_w)),
-                            theme::muted(),
-                        ),
-                    ])
-                    .style(if selected {
+        for row in visible {
+            match row {
+                PaletteRow::Header(label) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("-- {}", label),
+                        theme::subtle(),
+                    )));
+                }
+                PaletteRow::Item(idx) => {
+                    let idx = *idx;
+                    let cmd = &self.cmds[idx];
+                    let y = inner.y + lines.len() as u16;
+                    self.palette_rects.push((
+                        Rect {
+                            x: inner.x,
+                            y,
+                            width: inner.width,
+                            height: 1,
+                        },
+                        idx,
+                    ));
+                    let pos = state.matches.iter().position(|m| *m == idx).unwrap_or(0);
+                    let selected = pos == state.selected;
+                    // Only the selected row wears the ember wash/rail/name;
+                    // every other row is plain body text so selection reads
+                    // at a glance. The wash spans name and description.
+                    let rail_style = if selected {
                         chip_style()
                     } else {
+                        theme::subtle()
+                    };
+                    let name_style = if selected {
+                        chip_style()
+                    } else {
+                        theme::body()
+                    };
+                    let desc_style = if selected {
                         Style::default()
-                    }),
-                );
+                            .fg(Palette::fg_muted())
+                            .bg(Palette::accent_soft())
+                    } else {
+                        theme::muted()
+                    };
+                    let name = truncate_words(&format!("/{}", cmd.name), 23);
+                    let desc = if cmd.description.trim().is_empty() {
+                        format!("Run /{}", cmd.name)
+                    } else {
+                        cmd.description.clone()
+                    };
+                    let right_w = inner.width.saturating_sub(26) as usize;
+                    lines.push(
+                        Line::from(vec![
+                            Span::styled(if selected { ">" } else { " " }, rail_style),
+                            Span::styled(format!("{name:<23}"), name_style),
+                            Span::styled(" ", desc_style),
+                            Span::styled(
+                                format!("{:<right_w$}", truncate_words(&desc, right_w)),
+                                desc_style,
+                            ),
+                        ])
+                        .style(if selected {
+                            Style::default().bg(Palette::accent_soft())
+                        } else {
+                            Style::default()
+                        }),
+                    );
+                }
             }
         }
-        if shown == 0 && state.matches.is_empty() {
+        if rows.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no matching commands",
                 theme::subtle(),
@@ -5450,11 +5723,12 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             } else {
                 cmd.description.clone()
             };
+            // Preview names the selected command itself; that row is in the
+            // visible window above by construction.
+            let prefix = format!("  Preview: /{} - ", cmd.name);
+            let avail = (inner.width as usize).saturating_sub(prefix.chars().count());
             lines.push(Line::from(Span::styled(
-                format!(
-                    "  Preview: {}",
-                    truncate_words(&desc, inner.width.saturating_sub(12) as usize)
-                ),
+                format!("{}{}", prefix, truncate_words(&desc, avail)),
                 theme::subtle(),
             )));
         } else {
@@ -5593,6 +5867,18 @@ fn node_title(e: &SubtreeEntry) -> String {
     }
 }
 
+/// Draw one graph edge cell in `border_dim`, clipped to the canvas. The
+/// style patch changes only the foreground, preserving the cell background
+/// (canvas bg outside a boundary, surface inside it).
+fn edge_cell(buf: &mut Buffer, x: i16, y: i16, ch: char, area: Rect, bottom: u16) {
+    if !in_canvas(x, y, area, bottom) {
+        return;
+    }
+    let cell = &mut buf[(x as u16, y as u16)];
+    cell.set_char(ch);
+    cell.set_style(Style::default().fg(Palette::border_dim()));
+}
+
 fn in_canvas(x: i16, y: i16, area: Rect, bottom: u16) -> bool {
     let (ax, ay) = (i32::from(area.x), i32::from(area.y));
     let (ar, ab) = (ax + i32::from(area.width), i32::from(bottom));
@@ -5662,6 +5948,19 @@ fn scroll_offset_for(active_pos: usize, offset: usize, capacity: usize, count: u
     off.min(count.saturating_sub(capacity))
 }
 
+/// Visible `[start, end)` window of `capacity` rows over `total` palette
+/// rows, recomputed from the selected row every frame so the selected item
+/// is always inside the window (and therefore on screen). Stateless - the
+/// previous offset is not carried, so moving the selection can never leave
+/// it scrolled out of view.
+fn palette_visible_range(selected_row: usize, capacity: usize, total: usize) -> (usize, usize) {
+    if total == 0 || capacity == 0 {
+        return (0, 0);
+    }
+    let start = scroll_offset_for(selected_row, 0, capacity, total);
+    (start, (start + capacity).min(total))
+}
+
 fn tab_offset_for(active_pos: usize, offset: usize, widths: &[u16], avail: u16) -> usize {
     if widths.is_empty() {
         return 0;
@@ -5708,10 +6007,35 @@ fn mask(s: &str) -> String {
     } else {
         format!(
             "{} ({} chars)",
-            "*".repeat(s.chars().count().min(24)),
+            "•".repeat(s.chars().count().min(24)),
             s.chars().count()
         )
     }
+}
+
+/// Status/`/status` provider segment: `model@provider`, falling back to the
+/// configured provider model, then the preset default, then `—`. With no
+/// provider at all it is the literal `no provider` - never placeholders
+/// like `-@-`.
+fn provider_model_segment(config: &Config, prov: &str, model: &str) -> String {
+    if prov.is_empty() {
+        return "no provider".to_string();
+    }
+    if !model.is_empty() {
+        return format!("{model}@{prov}");
+    }
+    if let Some(p) = config
+        .providers
+        .iter()
+        .find(|p| p.id == prov && !p.model.is_empty())
+    {
+        return format!("{}@{prov}", p.model);
+    }
+    let preset_list = presets();
+    if let Some(p) = preset_list.iter().find(|p| p.id == prov) {
+        return format!("{}@{prov}", p.default_model);
+    }
+    format!("—@{prov}")
 }
 
 /// Ember-on-accent-soft chip: selected rows and clickable controls.
@@ -5821,16 +6145,36 @@ fn unescape_display_text(s: &str) -> String {
     out
 }
 
-/// Render popup body text: unescape literal `\n`/`\t` sequences, wrap at
-/// word boundaries to `width`, and mute section-header lines (short lines
-/// ending in `:`, `[exec N]` markers, `---` separators).
-fn popup_display_lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let clean = unescape_display_text(text);
-    let mut out: Vec<Line<'static>> = Vec::new();
-    for logical in clean.split('\n') {
+/// Flush one paragraph chunk (consecutive non-empty lines) into `out`.
+/// A chunk whose normalized text already appeared above in this render -
+/// the posted prompt repeated verbatim at the head of successive exec
+/// sections, say - collapses to one muted `— same as above —` line instead
+/// of repeating the whole section. First occurrences always render in full.
+fn flush_popup_chunk(
+    chunk: &[String],
+    width: usize,
+    out: &mut Vec<Line<'static>>,
+    seen: &mut Vec<String>,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let key = chunk
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if key != "---" && seen.contains(&key) {
+        out.push(Line::from(Span::styled(
+            " — same as above —",
+            theme::muted(),
+        )));
+        return;
+    }
+    seen.push(key);
+    for logical in chunk {
         let trimmed = logical.trim();
-        let header = trimmed.starts_with("[exec ")
-            || trimmed == "---"
+        let header = trimmed == "---"
             || (trimmed.ends_with(':')
                 && theme::char_len(trimmed) <= 48
                 && trimmed.split_whitespace().count() <= 6);
@@ -5843,6 +6187,49 @@ fn popup_display_lines(text: &str, width: usize) -> Vec<Line<'static>> {
             out.push(Line::from(Span::styled(l, style)));
         }
     }
+}
+
+/// Render popup body text: unescape literal `\n`/`\t` sequences, wrap at
+/// word boundaries to `width`, mute section-header lines (short lines
+/// ending in `:`, `[exec N]` markers, `---` separators), collapse runs of
+/// blank lines to one separator, and dedupe repeated sections (see
+/// `flush_popup_chunk`). Applied by both the Log and Notebook tabs, whose
+/// contents otherwise repeat the same posted prompts verbatim.
+fn popup_display_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let clean = unescape_display_text(text);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut chunk: Vec<String> = Vec::new();
+    let mut blank_pending = false;
+    for logical in clean.split('\n') {
+        let trimmed = logical.trim();
+        if trimmed.starts_with("[exec ") {
+            flush_popup_chunk(&chunk, width, &mut out, &mut seen);
+            chunk.clear();
+            if blank_pending && !out.is_empty() {
+                out.push(Line::from(Span::styled(" ", theme::body())));
+            }
+            blank_pending = false;
+            for l in theme::wrap_text(logical, 1, width) {
+                out.push(Line::from(Span::styled(l, theme::muted())));
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            flush_popup_chunk(&chunk, width, &mut out, &mut seen);
+            chunk.clear();
+            blank_pending = true;
+            continue;
+        }
+        if blank_pending {
+            if !out.is_empty() {
+                out.push(Line::from(Span::styled(" ", theme::body())));
+            }
+            blank_pending = false;
+        }
+        chunk.push(logical.to_string());
+    }
+    flush_popup_chunk(&chunk, width, &mut out, &mut seen);
     out
 }
 
@@ -6141,6 +6528,36 @@ mod tests {
     }
 
     #[test]
+    fn popup_display_dedupes_repeated_sections() {
+        let text = "[exec 1]\nYou are the Monitor. Align tasks with peers.\nPeers:\n- agent-4: slice a\n\n\nYou are the Monitor. Wake reason: initial.\n\n[exec 2]\nYou are the Monitor. Align tasks with peers.\nPeers:\n- agent-4: slice a\n\nYou are the Monitor. Wake reason: wrap up.\n";
+        let lines = popup_display_lines(text, 80);
+        let joined: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.clone().into_owned())
+                    .collect::<String>()
+            })
+            .collect();
+        let prompt_hits = joined
+            .iter()
+            .filter(|l| l.contains("Align tasks with peers"))
+            .count();
+        assert_eq!(prompt_hits, 1, "lines: {joined:?}");
+        assert!(joined.iter().any(|l| l.contains("— same as above —")));
+        assert!(joined.iter().any(|l| l.contains("Wake reason: wrap up")));
+        assert!(joined.iter().any(|l| l.contains("Wake reason: initial")));
+        // Double blank runs collapse: no two blank separator lines adjacent.
+        assert!(
+            joined
+                .windows(2)
+                .all(|w| !(w[0].trim().is_empty() && w[1].trim().is_empty())),
+            "adjacent blank lines in {joined:?}"
+        );
+    }
+
+    #[test]
     fn mask_hides_key() {
         let m = mask("sk-secret123");
         assert!(!m.contains("secret"));
@@ -6199,6 +6616,47 @@ mod tests {
         assert_eq!(scroll_offset_for(9, 0, 3, 10), 7);
         assert_eq!(scroll_offset_for(1, 0, 3, 2), 0);
         assert_eq!(scroll_offset_for(0, 0, 3, 0), 0);
+    }
+
+    #[test]
+    fn palette_window_always_contains_selected() {
+        for total in [0usize, 1, 3, 6, 7, 57] {
+            for capacity in [1usize, 3, 6] {
+                for selected in 0..total.max(1) {
+                    let (start, end) = palette_visible_range(selected, capacity, total);
+                    if total == 0 {
+                        assert_eq!((start, end), (0, 0));
+                    } else {
+                        assert!(
+                            start <= selected && selected < end,
+                            "selected {selected} outside window {start}..{end} (total {total}, cap {capacity})"
+                        );
+                        assert!(end - start <= capacity);
+                    }
+                }
+            }
+        }
+        assert_eq!(palette_visible_range(0, 6, 57), (0, 6));
+        assert_eq!(palette_visible_range(56, 6, 57), (51, 57));
+    }
+
+    #[test]
+    fn status_segment_never_placeholder_pair() {
+        let cfg = Config::default();
+        assert_eq!(provider_model_segment(&cfg, "", ""), "no provider");
+        assert_eq!(
+            provider_model_segment(&cfg, "", "gpt-4o-mini"),
+            "no provider"
+        );
+        assert_eq!(
+            provider_model_segment(&cfg, "openai", ""),
+            "gpt-4o-mini@openai"
+        );
+        assert_eq!(
+            provider_model_segment(&cfg, "openai", "gpt-4o"),
+            "gpt-4o@openai"
+        );
+        assert_eq!(provider_model_segment(&cfg, "custom-x", ""), "—@custom-x");
     }
 
     #[test]
