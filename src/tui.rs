@@ -3910,7 +3910,10 @@ Press any key / click to close.";
         f.render_widget(detail_block, right);
         let mut dlines: Vec<Line<'static>> = Vec::new();
         if let Some(m) = self.modal.selected_model().cloned() {
-            dlines.push(Line::from(Span::styled(&m.name, theme::accent_text())));
+            dlines.push(Line::from(Span::styled(
+                m.name.clone(),
+                theme::accent_text(),
+            )));
             for l in theme::wrap_text(&m.id, 1, detail.width.saturating_sub(1) as usize) {
                 dlines.push(Line::from(Span::styled(l, theme::body())));
             }
