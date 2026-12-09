@@ -955,6 +955,7 @@ impl App {
         let history = chat.history.clone();
         let system_prompt = self.system_prompt();
         let config = self.config.clone();
+        let touch_id = chat_id.clone();
         self.runtime_handle.spawn(async move {
             let nb = match Notebook::open(&agent_id, &notebook_root()) {
                 Ok(n) => n,
@@ -1016,7 +1017,7 @@ impl App {
         if echo {
             // The one place a chat earns its trip to the top of recents:
             // a new user message was actually sent.
-            self.touch_chat(&chat_id);
+            self.touch_chat(&touch_id);
         }
         self.save_chats();
         true
@@ -1049,6 +1050,7 @@ impl App {
         let history = chat.history.clone();
         let system_prompt = self.system_prompt();
         let config = self.config.clone();
+        let touch_id = chat_id.clone();
         self.runtime_handle.spawn(async move {
             let nb = match Notebook::open(&agent_id, &notebook_root()) {
                 Ok(n) => n,
@@ -1277,11 +1279,12 @@ impl App {
                     c.model.clone()
                 };
                 let segment = provider_model_segment(&self.config, &prov, &model);
+                let (title, agent_id) = (c.title.clone(), c.agent_id.clone());
                 let reg = self.graph_registry();
                 self.add_system(format!(
                     "chat {} · agent {} · {} · {} · ctx {} tokens · pinned={} · archived={}",
-                    c.title,
-                    ui_graph::display_full(&reg, &c.agent_id),
+                    title,
+                    ui_graph::display_full(&reg, &agent_id),
                     segment,
                     if c.running { "running" } else { "idle" },
                     c.last_usage,
@@ -2335,9 +2338,10 @@ impl App {
                     if let Some((prov, first_user, cid)) = title_job {
                         let tx = self.tx.clone();
                         self.runtime_handle.spawn(async move {
-                            let msgs = vec![ChatMessage::user(format!(
+                            let title_prompt = format!(
                                 "Reply with a 3-6 word title for this conversation:\n{first_user}"
-                            ))];
+                            );
+                            let msgs = vec![ChatMessage::user(&title_prompt)];
                             if let Ok(reply) =
                                 crate::provider::complete(&prov, &msgs, &[], None).await
                             {
@@ -3709,7 +3713,6 @@ impl App {
                             self.msg_menu = Some(MsgMenu {
                                 msg_idx: mi,
                                 selected: 0,
-                                scroll: 0,
                             });
                             return;
                         }
