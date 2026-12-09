@@ -64,6 +64,45 @@ pub struct DisplayMsg {
     /// collapsible Thought row.
     #[serde(default)]
     pub thought: bool,
+    /// Creation time (unix ms, 0 = unknown/legacy). Stamped by
+    /// `DisplayMsg::new`; synthesised thought rows are stamped at
+    /// synthesis time (history carries no timestamps).
+    #[serde(default)]
+    pub ts_ms: u64,
+}
+
+/// Current unix time in milliseconds (0 if the clock is before the epoch).
+fn now_ms_local() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `HH:MM:SS` local clock for a unix-ms timestamp; `None` for 0/overflow.
+fn format_clock_hms(ts_ms: u64) -> Option<String> {
+    if ts_ms == 0 {
+        return None;
+    }
+    let dt = chrono::DateTime::from_timestamp_millis(i64::try_from(ts_ms).ok()?)?;
+    Some(
+        dt.with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string(),
+    )
+}
+
+/// Compact elapsed-time label: `450ms`, `4s`, `1m05s`, `1h02m`.
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{}s", ms / 1_000)
+    } else if ms < 3_600_000 {
+        format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1_000)
+    } else {
+        format!("{}h{:02}m", ms / 3_600_000, (ms % 3_600_000) / 60_000)
+    }
 }
 
 impl DisplayMsg {
@@ -76,6 +115,7 @@ impl DisplayMsg {
             tool_out: String::new(),
             expanded: false,
             thought: false,
+            ts_ms: now_ms_local(),
         }
     }
 }
@@ -318,11 +358,13 @@ enum GraphAction {
     GroupRun,
 }
 
-/// Clickable action attached to an assistant message's action strip.
+/// Clickable action attached to one assistant message's action strip.
+/// The `usize` is the index of that row in `ChatSession::messages`, so
+/// Retry/Copy act on their own row, not the last turn globally.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum MsgAction {
-    Retry,
-    Copy,
+    Retry(usize),
+    Copy(usize),
 }
 
 /// Clickable action in a mouse-first footer. Footers always lead with these
@@ -1552,7 +1594,7 @@ impl App {
             )),
             "mcp" => self.add_system("MCP servers are configured in opencode.json / .mcp.json; run `agent0 mcp` to list discovered tools."),
             "lsp" => self.add_system("LSP diagnostics are requested per-file by execution tools; no pending diagnostics in the TUI."),
-            "plugin" => self.add_system("Plugins are discovered from AGENTS.md / .agent0; use the sidebar Plugins action for the list."),
+            "plugin" => self.add_system("Plugins are discovered from AGENTS.md / .agent0; manage plugins with `agent0 plugin` in a terminal."),
             "todo" => self.add_system("Todo state lives in the agent's canonical notebook; open /notebook or the node popup."),
             "schedule" => self.add_system("Scheduled tasks run via the built-in scheduler; inspect them with `agent0 run` tools."),
             "hooks" => self.add_system("Hooks are configured in .agent0/hooks; UserPromptSubmit and friends are evaluated on each turn."),
@@ -2196,7 +2238,7 @@ impl App {
                         .rposition(|m| m.role == "user")
                         .map(|i| i + 1)
                         .unwrap_or(0);
-                    let tool_rows = tool_rows_from_history(&history[seg_start..]);
+                    let mut tool_rows = tool_rows_from_history(&history[seg_start..]);
                     let has_rows = !tool_rows.is_empty();
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
@@ -2206,13 +2248,30 @@ impl App {
                             c.history = history;
                             c.last_usage = usage;
                         }
-                        c.messages.extend(tool_rows);
                         let mut body = text.clone();
                         if compacted {
                             body.push_str("\n\n[context compacted at soft watermark — fresh agent booted from handoff + compacted notebook + git snapshot]");
                         }
-                        if !body.trim().is_empty() || !has_rows {
-                            c.messages.push(DisplayMsg::new("assistant", body));
+                        let assistant = if !body.trim().is_empty() || !has_rows {
+                            Some(DisplayMsg::new("assistant", body))
+                        } else {
+                            None
+                        };
+                        // History has no timestamps: a thought row takes
+                        // the following assistant row's stamp when one is
+                        // emitted this turn, else the synthesis time.
+                        let thought_ts = assistant
+                            .as_ref()
+                            .map(|m| m.ts_ms)
+                            .unwrap_or_else(now_ms_local);
+                        for row in &mut tool_rows {
+                            if row.thought {
+                                row.ts_ms = thought_ts;
+                            }
+                        }
+                        c.messages.extend(tool_rows);
+                        if let Some(m) = assistant {
+                            c.messages.push(m);
                         }
                         if !viewed && !scratch {
                             c.unread = true;
@@ -2349,19 +2408,21 @@ impl App {
     fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::Paste(text) => {
-                let clean = text.replace('\n', " ");
+                // Single-line surfaces (rename/palette) strip controls;
+                // the chat input keeps newlines intact.
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 if self.rename_chat_id.is_some() {
-                    self.rename_buffer
-                        .extend(clean.chars().filter(|c| !c.is_control()));
+                    self.rename_buffer.extend(clean.chars());
                 } else if self.provider_open {
                     self.modal_paste(&text);
                 } else if self.palette.is_some() {
                     if let Some(p) = self.palette.as_mut() {
-                        p.query.extend(clean.chars().filter(|c| !c.is_control()));
+                        p.query.extend(clean.chars());
                     }
                     self.refresh_palette();
                 } else if self.view == View::Chat {
-                    self.insert_input(&clean);
+                    let pasted = normalize_paste(&text);
+                    self.insert_input(&pasted);
                 }
             }
             Event::Mouse(me) => self.handle_mouse(me),
@@ -2528,40 +2589,25 @@ impl App {
         }
     }
 
-    /// Retry re-sends the last user prompt; Copy writes the last reply to the
-    /// system clipboard on a best-effort basis.
+    /// Retry re-sends the nearest user prompt at-or-before the clicked
+    /// row; Copy writes that row's text to the system clipboard on a
+    /// best-effort basis.
     fn apply_msg_action(&mut self, action: MsgAction) {
         let chat = self.active().clone();
         match action {
-            MsgAction::Retry => {
-                let prompt = chat
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "user")
-                    .map(|m| m.text.clone());
-                match prompt {
-                    Some(p) => {
-                        self.start_turn(p, true);
-                    }
-                    None => self.set_status("nothing to retry yet"),
+            MsgAction::Retry(idx) => match retry_prompt_for(&chat.messages, idx) {
+                Some(p) => {
+                    self.start_turn(p, true);
                 }
-            }
-            MsgAction::Copy => {
-                let text = chat
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == "assistant")
-                    .map(|m| m.text.clone());
-                match text {
-                    Some(t) if copy_to_clipboard(&t) => {
-                        self.set_status("reply copied to clipboard");
-                    }
-                    Some(_) => self.set_status("copy failed - xclip/pbcopy unavailable"),
-                    None => self.set_status("no assistant reply to copy yet"),
+                None => self.set_status("nothing to retry yet"),
+            },
+            MsgAction::Copy(idx) => match copy_text_for(&chat.messages, idx) {
+                Some(t) if copy_to_clipboard(&t) => {
+                    self.set_status("reply copied to clipboard");
                 }
-            }
+                Some(_) => self.set_status("copy failed - xclip/pbcopy unavailable"),
+                None => self.set_status("no assistant reply to copy yet"),
+            },
         }
     }
 
@@ -2833,7 +2879,14 @@ impl App {
             self.enter_graph();
             return;
         }
-        if self.input.is_empty() && (code == KeyCode::Char('?') || code == KeyCode::F(1)) {
+        // F1 opens Help anywhere in the chat view (even mid-draft); `?`
+        // keeps its empty-input gating. Modal/palette/picker/menus/rename
+        // above keep priority, and the autocomplete overlay does too.
+        if code == KeyCode::F(1) && self.cmd_overlay.is_none() && !self.popup_open {
+            self.view = View::Help;
+            return;
+        }
+        if self.input.is_empty() && code == KeyCode::Char('?') {
             self.view = View::Help;
             return;
         }
@@ -2858,6 +2911,15 @@ impl App {
                 chat_id: self.active_id.clone(),
                 selected: 0,
             });
+            return;
+        }
+
+        // Shift+Enter (and Ctrl+J, which some terminals report as
+        // Char('\n')) insert a newline instead of submitting. Plain
+        // Enter still submits / accepts the autocomplete below.
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        if (code == KeyCode::Enter && shift) || code == KeyCode::Char('\n') {
+            self.insert_input("\n");
             return;
         }
 
@@ -3078,6 +3140,10 @@ impl App {
             return;
         }
         match code {
+            KeyCode::F(1) => {
+                self.view = View::Help;
+                return;
+            }
             KeyCode::Esc | KeyCode::Char('q' | 'G') => {
                 self.graph_back();
                 return;
@@ -3561,12 +3627,13 @@ impl App {
                 // group, so the innermost box wins the hit test.
                 for (r, id) in self.node_rects.clone().into_iter().rev() {
                     if rect_contains(r, x, y) {
-                        // Single click selects; double-click (same node and
-                        // position within 400ms) opens the popup.
+                        // Single click selects; double-click (same node,
+                        // within two cells, within 400ms) opens the popup.
                         let now = std::time::Instant::now();
                         let double = matches!(
                             &self.graph_last_click,
-                            Some((ref prev, _, t)) if prev == &id
+                            Some((ref prev, prev_pos, t)) if prev == &id
+                                && within_two_cells(*prev_pos, (x, y))
                                 && now.duration_since(*t) <= Duration::from_millis(400)
                         );
                         self.graph_last_click = Some((id.clone(), (x, y), now));
@@ -4148,6 +4215,7 @@ impl App {
             let mut lines: Vec<Line<'static>> = Vec::new();
             let mut assistant_actions: Vec<(usize, usize)> = Vec::new();
             let mut ranges: Vec<MsgRange> = Vec::new();
+            let mut prev_ts_ms: u64 = 0;
             for (mi, m) in chat.messages.iter().enumerate() {
                 ranges.push(MsgRange {
                     start: lines.len(),
@@ -4184,16 +4252,32 @@ impl App {
                         .find(|l| !l.trim().is_empty())
                         .unwrap_or("")
                         .trim();
+                    // Elapsed since the previous message, when both stamps
+                    // are known; the header stays one line when collapsed.
+                    let dur = match (prev_ts_ms, m.ts_ms) {
+                        (p, t) if p > 0 && t >= p => Some(format_duration_ms(t - p)),
+                        _ => None,
+                    };
                     let header = if m.expanded {
-                        "⌄ Thought".to_string()
+                        match &dur {
+                            Some(d) => format!("⌄ Thought · {d}"),
+                            None => "⌄ Thought".to_string(),
+                        }
                     } else {
-                        format!(
-                            "› Thought · {}",
-                            truncate_words(first, width.saturating_sub(14).max(4))
-                        )
+                        let extra = dur.as_ref().map(|d| theme::char_len(d) + 3).unwrap_or(0);
+                        let first_budget = width.saturating_sub(14 + extra).max(4);
+                        match &dur {
+                            Some(d) => {
+                                format!("› Thought · {d} · {}", truncate_words(first, first_budget))
+                            }
+                            None => format!("› Thought · {}", truncate_words(first, first_budget)),
+                        }
                     };
                     lines.push(pad(&header, thought_style));
                     if m.expanded {
+                        if let Some(clock) = format_clock_hms(m.ts_ms) {
+                            lines.push(pad(&format!("started {clock}"), thought_style));
+                        }
                         for w in theme::wrap_text(&m.text, 2, width) {
                             lines.push(pad(&w, thought_style));
                         }
@@ -4262,6 +4346,7 @@ impl App {
                     }
                 }
                 lines.push(Line::from(""));
+                prev_ts_ms = m.ts_ms;
             }
             if !chat.streaming.is_empty() {
                 let wrapped = theme::wrap_text(&chat.streaming, 2, width);
@@ -4322,7 +4407,7 @@ impl App {
             .as_ref()
             .map(|c| c.assistant_actions.clone())
             .unwrap_or_default();
-        for &(line_idx, _mi) in &actions {
+        for &(line_idx, mi) in &actions {
             let row = line_idx as i32 - y as i32;
             if row < 0 || row >= area.height as i32 {
                 continue;
@@ -4340,8 +4425,8 @@ impl App {
                 width: 3,
                 height: 1,
             };
-            self.msg_action_rects.push((retry, MsgAction::Retry));
-            self.msg_action_rects.push((copy, MsgAction::Copy));
+            self.msg_action_rects.push((retry, MsgAction::Retry(mi)));
+            self.msg_action_rects.push((copy, MsgAction::Copy(mi)));
             let buf = f.buffer_mut();
             let retry_style = if self.is_hovered(retry) {
                 chip_hover_style()
@@ -4471,22 +4556,23 @@ impl App {
                 ..inner
             },
         );
-        // Inner bottom line: model · effort, muted.
+        // Inner bottom line: model · provider · effort, muted.
         if inner.height > 0 {
-            let model = {
-                let m = self.active().model.clone();
-                if m.is_empty() {
+            let (prov, model) = {
+                let c = self.active();
+                let prov = if c.provider_id.is_empty() {
+                    self.config.active_provider.clone()
+                } else {
+                    c.provider_id.clone()
+                };
+                let model = if c.model.is_empty() {
                     self.config.active_model.clone()
                 } else {
-                    m
-                }
+                    c.model.clone()
+                };
+                (prov, model)
             };
-            let model = if model.is_empty() {
-                "no model".to_string()
-            } else {
-                model
-            };
-            let line = format!("{model} · {}", self.config.effort);
+            let line = input_model_line(&self.config, &prov, &model, &self.config.effort);
             f.render_widget(
                 Paragraph::new(Span::styled(
                     theme::truncate_silent(&line, (inner.width.saturating_sub(2)) as usize),
@@ -4589,6 +4675,7 @@ impl App {
         f.render_widget(block, area);
         let text = "\
 Enter              send message / run command
+Shift+Enter/Ctrl+J  newline in the input (pasted newlines are kept)
 /                  slash autocomplete (↑↓ · Tab/Enter · Esc)
 Ctrl-P              command palette (search grouped commands)
 Ctrl-N / Ctrl-B     new chat / toggle sidebar
@@ -4599,7 +4686,7 @@ m / right-click     chat actions (Pin, Rename, Archive, Delete)
 Ctrl-C              hard-interrupt running chat (idle: quit)
 Alt+C / /compact    compact context now
 Ctrl-G / Alt+G      agent graph (G also works on empty input)
-F1 or ?             this help
+F1 (anywhere) or ?  this help (? needs empty input)
 
 Graph: drag / HJKL / arrows pan · +/- zoom · f fit · 0 reset
        Tab cycles nodes · Enter/double-click opens node popup
@@ -5306,7 +5393,35 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         let by_id: std::collections::HashMap<&str, &LaidBox> =
             layout.boxes.iter().map(|b| (b.id.as_str(), b)).collect();
 
-        // 1) Edges in the gutters only, derived from entry roles:
+        // 1) Level bands under everything: dim line + `L{n}` at the left
+        //    edge. Drawn first so edges (step 2) overwrite junction cells
+        //    on the band row instead of being overwritten by the band.
+        {
+            let buf = f.buffer_mut();
+            for band in &layout.bands {
+                let (_, sy) = ui_graph::screen_pos(0, band.y, offset, zoom, origin);
+                if sy < area.y as i16 || sy >= body_bottom as i16 {
+                    continue;
+                }
+                for xx in area.x..area.x + area.width {
+                    let cell = &mut buf[(xx, sy as u16)];
+                    cell.set_char('─');
+                    cell.set_style(Style::default().fg(Palette::border_dim()));
+                }
+                let label = format!("L{} ", band.level);
+                write_text_clipped(
+                    buf,
+                    i32::from(area.x),
+                    i32::from(sy),
+                    &label,
+                    theme::subtle(),
+                    area,
+                    body_bottom,
+                );
+            }
+        }
+
+        // 2) Edges in the gutters only, derived from entry roles:
         //    parent bottom-center -> channel at parent_bottom+1 -> child top;
         //    peer top-center -> gutter above peers (peer_top-1) -> lead bottom.
         let mut lead_by_group: HashMap<String, String> = HashMap::new();
@@ -5430,32 +5545,6 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         body_bottom,
                     );
                 }
-            }
-        }
-
-        // 2) Level bands under the boxes: dim line + `L{n}` at the left edge.
-        {
-            let buf = f.buffer_mut();
-            for band in &layout.bands {
-                let (_, sy) = ui_graph::screen_pos(0, band.y, offset, zoom, origin);
-                if sy < area.y as i16 || sy >= body_bottom as i16 {
-                    continue;
-                }
-                for xx in area.x..area.x + area.width {
-                    let cell = &mut buf[(xx, sy as u16)];
-                    cell.set_char('─');
-                    cell.set_style(Style::default().fg(Palette::border_dim()));
-                }
-                let label = format!("L{} ", band.level);
-                write_text_clipped(
-                    buf,
-                    i32::from(area.x),
-                    i32::from(sy),
-                    &label,
-                    theme::subtle(),
-                    area,
-                    body_bottom,
-                );
             }
         }
 
@@ -6546,6 +6635,13 @@ fn tool_rows_from_history(history: &[ChatMessage]) -> Vec<DisplayMsg> {
         if !m.content.trim().is_empty() {
             let mut thought = DisplayMsg::new("assistant", m.content.clone());
             thought.thought = true;
+            // History carries no timestamps: stamp at synthesis time (the
+            // TurnDone handler creates the following assistant row at
+            // ~now too), so duration-vs-previous in the header spans the
+            // prompt -> synthesis interval.
+            if thought.ts_ms == 0 {
+                thought.ts_ms = now_ms_local();
+            }
             rows.push(thought);
         }
         for tc in &m.tool_calls {
@@ -7074,6 +7170,56 @@ fn provider_model_segment(config: &Config, prov: &str, model: &str) -> String {
         return format!("{}@{prov}", p.default_model);
     }
     format!("—@{prov}")
+}
+
+/// Input-box bottom line: `{model} · {provider} · {effort}`, built from
+/// `provider_model_segment` so the fallbacks match `/status` (no provider
+/// collapses to the literal `no provider`; an unresolvable model is `—`).
+fn input_model_line(config: &Config, prov: &str, model: &str, effort: &str) -> String {
+    let segment = provider_model_segment(config, prov, model);
+    if segment == "no provider" {
+        return format!("no provider · {effort}");
+    }
+    match segment.rsplit_once('@') {
+        Some((m, p)) => format!("{m} · {p} · {effort}"),
+        None => format!("{segment} · {effort}"),
+    }
+}
+
+/// Text for a per-row Retry chip: the nearest user message at-or-before
+/// message index `idx` (clamped to the last message).
+fn retry_prompt_for(messages: &[DisplayMsg], idx: usize) -> Option<String> {
+    if messages.is_empty() {
+        return None;
+    }
+    let end = idx.min(messages.len() - 1);
+    messages[..=end]
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.text.clone())
+}
+
+/// Text for a per-row Copy chip: exactly `messages[idx]`, if it exists.
+fn copy_text_for(messages: &[DisplayMsg], idx: usize) -> Option<String> {
+    messages.get(idx).map(|m| m.text.clone())
+}
+
+/// Normalize bracketed-paste text for the chat input: CRLF/CR become `\n`
+/// and newlines are preserved (the input wrap hard-breaks on them); other
+/// control characters are dropped, tabs kept.
+fn normalize_paste(text: &str) -> String {
+    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+    unified
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect()
+}
+
+/// Double-click position check for graph nodes: Chebyshev distance of at
+/// most two cells from the previous click.
+fn within_two_cells(a: (u16, u16), b: (u16, u16)) -> bool {
+    a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2
 }
 
 /// Ember-on-accent-soft chip: selected rows and clickable controls.
@@ -7706,6 +7852,75 @@ mod tests {
     }
 
     #[test]
+    fn input_model_line_includes_provider_and_effort() {
+        let cfg = Config::default();
+        assert_eq!(input_model_line(&cfg, "", "", "high"), "no provider · high");
+        assert_eq!(
+            input_model_line(&cfg, "", "gpt-4o-mini", "low"),
+            "no provider · low"
+        );
+        assert_eq!(
+            input_model_line(&cfg, "openai", "gpt-4o", "medium"),
+            "gpt-4o · openai · medium"
+        );
+        assert_eq!(
+            input_model_line(&cfg, "custom-x", "", "auto"),
+            "— · custom-x · auto"
+        );
+    }
+
+    #[test]
+    fn per_row_retry_and_copy_index_mapping() {
+        let msgs = vec![
+            DisplayMsg::new("user", "first ask"),
+            DisplayMsg::new("assistant", "first answer"),
+            DisplayMsg::new("user", "second ask"),
+            DisplayMsg::new("assistant", "second answer"),
+        ];
+        assert_eq!(retry_prompt_for(&msgs, 3).as_deref(), Some("second ask"));
+        assert_eq!(retry_prompt_for(&msgs, 2).as_deref(), Some("second ask"));
+        assert_eq!(retry_prompt_for(&msgs, 1).as_deref(), Some("first ask"));
+        assert_eq!(retry_prompt_for(&msgs, 0).as_deref(), Some("first ask"));
+        assert_eq!(retry_prompt_for(&[], 0), None);
+        assert_eq!(copy_text_for(&msgs, 1).as_deref(), Some("first answer"));
+        assert_eq!(copy_text_for(&msgs, 3).as_deref(), Some("second answer"));
+        assert_eq!(copy_text_for(&msgs, 9), None);
+    }
+
+    #[test]
+    fn paste_normalize_preserves_newlines() {
+        assert_eq!(normalize_paste("a\r\nb\rc\n"), "a\nb\nc\n");
+        assert_eq!(normalize_paste("a\u{7}b\tc"), "ab\tc");
+        // Wrapped input hard-breaks on the preserved newline.
+        let (lines, pos) = wrap_with_cursor(&normalize_paste("ab\ncd"), 3, 10);
+        assert_eq!(lines, vec!["ab".to_string(), "cd".to_string()]);
+        assert_eq!(pos, (1, 0));
+    }
+
+    #[test]
+    fn thought_duration_and_clock_formatting() {
+        assert_eq!(format_duration_ms(0), "0ms");
+        assert_eq!(format_duration_ms(450), "450ms");
+        assert_eq!(format_duration_ms(4_500), "4s");
+        assert_eq!(format_duration_ms(65_000), "1m05s");
+        assert_eq!(format_duration_ms(3_720_000), "1h02m");
+        assert_eq!(format_clock_hms(0), None);
+        let clock = format_clock_hms(1_700_000_000_000).expect("valid ts");
+        assert_eq!(clock.len(), 8);
+        assert_eq!(clock.as_bytes()[2], b':');
+        assert_eq!(clock.as_bytes()[5], b':');
+    }
+
+    #[test]
+    fn graph_double_click_requires_nearby_position() {
+        assert!(within_two_cells((10, 10), (10, 10)));
+        assert!(within_two_cells((10, 10), (12, 12)));
+        assert!(within_two_cells((10, 10), (8, 9)));
+        assert!(!within_two_cells((10, 10), (13, 10)));
+        assert!(!within_two_cells((10, 10), (10, 7)));
+    }
+
+    #[test]
     fn node_cache_key_logic() {
         assert!(node_cache_stale(&None, "a", 0));
         let cache = Some(("a".to_string(), 10u64, "x".to_string()));
@@ -7781,6 +7996,7 @@ mod tests {
         let rows = tool_rows_from_history(&hist);
         assert_eq!(rows.len(), 2);
         assert!(rows[0].thought);
+        assert!(rows[0].ts_ms > 0);
         assert_eq!(rows[0].text, "let me look");
         assert!(!rows[1].thought);
         assert_eq!(rows[1].tool_name, "shell");

@@ -94,7 +94,7 @@ fn client() -> Result<reqwest::Client> {
 }
 
 fn http_err(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    anyhow!("provider HTTP {}: {}", status, truncate(body, 600))
+    anyhow!("provider HTTP {}: {}", status, truncate(body, 4000))
 }
 
 fn apply_extra_headers(

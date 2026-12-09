@@ -107,7 +107,8 @@ USAGE
   agent0 --help              this help
 
 TUI KEYBINDS
-  Enter send · Ctrl-N new chat · Ctrl-B sidebar · Ctrl-P pin · Ctrl-W close
+  Enter send · Shift+Enter/Ctrl+J newline in input · F1 help (anywhere)
+  Ctrl-N new chat · Ctrl-B sidebar · Ctrl-P pin · Ctrl-W close
   Alt+1..9 switch chat · G agent graph · /provider setup modal
   /compact (/compress, Alt+C) compact context · Ctrl-C hard-interrupt / quit
 
