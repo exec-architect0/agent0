@@ -2412,12 +2412,12 @@ impl App {
                 // the chat input keeps newlines intact.
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 if self.rename_chat_id.is_some() {
-                    self.rename_buffer.extend(clean.chars());
+                    self.rename_buffer.push_str(&clean);
                 } else if self.provider_open {
                     self.modal_paste(&text);
                 } else if self.palette.is_some() {
                     if let Some(p) = self.palette.as_mut() {
-                        p.query.extend(clean.chars());
+                        p.query.push_str(&clean);
                     }
                     self.refresh_palette();
                 } else if self.view == View::Chat {
