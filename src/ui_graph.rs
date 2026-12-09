@@ -43,6 +43,9 @@ pub struct SubtreeEntry {
     pub status: Option<AgentStatus>,
     pub is_monitor: bool,
     pub group_state: Option<JobGroupState>,
+    /// Registry creation time (seconds). Keeps layout labels in lockstep
+    /// with `display_label`/`naming_of`. Boundary entries use 0.
+    pub created_unix: u64,
 }
 
 fn role_rank(role: GraphRole) -> u8 {
@@ -147,6 +150,7 @@ pub fn chat_subtree(reg: &Registry, root_agent_id: &str) -> Vec<SubtreeEntry> {
                 status: Some(agent.status),
                 is_monitor: agent.is_monitor || role == GraphRole::Lead,
                 group_state: None,
+                created_unix: agent.created_unix,
             }
         })
         .collect();
@@ -162,6 +166,7 @@ pub fn chat_subtree(reg: &Registry, root_agent_id: &str) -> Vec<SubtreeEntry> {
             status: None,
             is_monitor: false,
             group_state: Some(group.state),
+            created_unix: 0,
         });
     }
 
@@ -837,7 +842,16 @@ fn trailing_key(id: &str) -> u64 {
 }
 
 fn creation_key(e: &SubtreeEntry) -> (u64, &str) {
-    (trailing_key(&e.id), e.id.as_str())
+    // Registry naming (`naming_of`) sorts plain siblings by
+    // `(created_unix, id)`; layout labels must match it exactly. Entries
+    // built by hand in tests may carry created_unix=0, in which case fall
+    // back to the numeric id suffix so ordering stays deterministic.
+    let primary = if e.created_unix != 0 {
+        e.created_unix
+    } else {
+        trailing_key(&e.id)
+    };
+    (primary, e.id.as_str())
 }
 
 fn peer_idx(e: &SubtreeEntry) -> usize {
@@ -2063,6 +2077,7 @@ mod tests {
                 status: Some(AgentStatus::Running),
                 is_monitor: *monitor,
                 group_state: None,
+                created_unix: 0,
             });
         }
         entries.push(SubtreeEntry {
@@ -2075,6 +2090,7 @@ mod tests {
             status: None,
             is_monitor: false,
             group_state: Some(JobGroupState::Running),
+            created_unix: 0,
         });
 
         let layout = layout_graph(&entries);
@@ -2122,6 +2138,7 @@ mod tests {
                 status: Some(AgentStatus::Running),
                 is_monitor: false,
                 group_state: None,
+                created_unix: 0,
             });
         }
         entries.push(SubtreeEntry {
@@ -2134,6 +2151,7 @@ mod tests {
             status: None,
             is_monitor: false,
             group_state: Some(JobGroupState::Running),
+            created_unix: 0,
         });
 
         let layout = layout_graph(&entries);
