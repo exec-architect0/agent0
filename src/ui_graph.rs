@@ -176,14 +176,14 @@ pub fn chat_subtree(reg: &Registry, root_agent_id: &str) -> Vec<SubtreeEntry> {
 /// Trailing decimal number of a job-group id: `"group-12"` -> 12, an id with
 /// no trailing digits -> 0. Saturates instead of overflowing on absurd ids.
 pub fn group_num(gid: &str) -> u32 {
-    let mut num: u32 = 0;
-    for b in gid.bytes().rev() {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        num = num.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+    let bytes = gid.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
     }
-    num
+    bytes[start..].iter().fold(0u32, |num, b| {
+        num.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+    })
 }
 
 /// `(level, groupnum, idx)` for an agent, or `None` for an unknown id.
