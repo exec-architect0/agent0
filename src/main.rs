@@ -89,10 +89,7 @@ USAGE
                              auto-discover models for a configured provider
   agent0 providers use <id> [model]
                              set active provider/model
-  agent0 profile list        list named profiles (provider/model presets)
-  agent0 profile add <name> <provider> [model]
-  agent0 profile use <name>  persistently activate a profile
-  agent0 profile delete <name>
+  agent0 profile list|use|add|delete ...  named provider/model profiles
   agent0 --profile <name> …  apply a profile in-memory for this run only
   agent0 mcp list            list discovered MCP servers (OpenCode/Claude configs)
   agent0 mcp add|remove|enable|disable|test ...  manage MCP servers in config
@@ -100,11 +97,12 @@ USAGE
   agent0 acp                 ACP agent server (stdio)
   agent0 plugin list|inspect|enable|disable|install-git|install-local|remove [--profile P]
   agent0 market search <q> --index <url> | generate <title> <out.json> <dirs...>
-  agent0 profile list|use|add|delete <name>   named provider/model profiles
   agent0 mcp add <name> <command...> [--url U] [--transport T] [--header K:V]...
   agent0 mcp remove <name>   remove a server from agent0 config
   agent0 mcp enable|disable <name>
   agent0 mcp test <name>     connect and list the server's tools
+  (install/refresh the `agent0` command itself via scripts/install.sh;
+   the launcher auto-updates to the latest CI build at most every 6h)
   agent0 --version           print version
   agent0 --help              this help
 
