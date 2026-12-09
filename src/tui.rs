@@ -1050,7 +1050,6 @@ impl App {
         let history = chat.history.clone();
         let system_prompt = self.system_prompt();
         let config = self.config.clone();
-        let touch_id = chat_id.clone();
         self.runtime_handle.spawn(async move {
             let nb = match Notebook::open(&agent_id, &notebook_root()) {
                 Ok(n) => n,
@@ -5723,6 +5722,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         {
             let buf = f.buffer_mut();
             // (from_cx, from_top, from_bottom, to_cx, to_top, to_bottom, upward, to_is_lead)
+            #[allow(clippy::type_complexity)]
             let mut routes: Vec<(i32, i32, i32, i32, i32, i32, bool, String)> = Vec::new();
             let anchor = |id: &str,
                           screen: &std::collections::HashMap<String, (i32, i32, i32, i32)>|
