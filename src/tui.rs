@@ -4452,8 +4452,8 @@ Press any key / click to close.";
         let Some(input) = self.input_rect else {
             return;
         };
-        let h = (overlay.matches.len() as u16 + 2).min(9).max(3);
-        let w = input.width.min(60).max(16);
+        let h = (overlay.matches.len() as u16 + 2).clamp(3, 9);
+        let w = input.width.clamp(16, 60);
         let y = input.y.saturating_sub(h);
         let area = Rect {
             x: input.x,
@@ -4597,8 +4597,8 @@ Press any key / click to close.";
             return;
         };
         let full = f.area();
-        let w = ((full.width as u32 * 88 / 100) as u16).min(72).max(24);
-        let h = ((full.height as u32 * 64 / 100) as u16).min(20).max(7);
+        let w = ((full.width as u32 * 88 / 100) as u16).clamp(24, 72);
+        let h = ((full.height as u32 * 64 / 100) as u16).clamp(7, 20);
         let area = centered(full, 100, 100);
         let area = Rect {
             x: area
@@ -4713,7 +4713,7 @@ Press any key / click to close.";
             return;
         };
         let full = f.area();
-        let h = (state.options.len() as u16 + 3).min(12).max(5);
+        let h = (state.options.len() as u16 + 3).clamp(5, 12);
         let w = 40u16.min(full.width.saturating_sub(4).max(20));
         let c = centered(full, 100, 100);
         let area = Rect {

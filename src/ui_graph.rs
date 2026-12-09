@@ -478,7 +478,7 @@ pub fn layout_graph(entries: &[SubtreeEntry]) -> GraphLayout {
     }
 
     let mut band_h = vec![0i32; max_depth + 1];
-    for d in 0..=max_depth {
+    for (d, height) in band_h.iter_mut().enumerate() {
         let band_agents: Vec<&SubtreeEntry> = agents
             .iter()
             .copied()
@@ -503,7 +503,7 @@ pub fn layout_graph(entries: &[SubtreeEntry]) -> GraphLayout {
             })
             .max()
             .unwrap_or(0);
-        band_h[d] = node_bottom.max(bound_bottom);
+        *height = node_bottom.max(bound_bottom);
     }
     let mut row_y = vec![0i32; max_depth + 1];
     for d in 1..=max_depth {

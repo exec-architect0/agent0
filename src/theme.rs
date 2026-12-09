@@ -324,7 +324,7 @@ pub fn shorten_context(n: u64) -> String {
     } else {
         return n.to_string();
     };
-    if n % unit == 0 {
+    if n.is_multiple_of(unit) {
         format!("{}{suffix}", n / unit)
     } else {
         format!("{:.1}{suffix}", n as f64 / unit as f64)
