@@ -30,6 +30,7 @@ pub enum AgentStatus {
     Completed,
     Archived,
     SleepingMonitor,
+    Killed,
 }
 impl AgentStatus {
     pub fn label(&self) -> &'static str {
@@ -40,7 +41,39 @@ impl AgentStatus {
             AgentStatus::Completed => "COMPLETED",
             AgentStatus::Archived => "ARCHIVED",
             AgentStatus::SleepingMonitor => "SLEEPING (monitor)",
+            AgentStatus::Killed => "KILLED",
         }
+    }
+
+    /// User-facing stage for this status (see [`stage_of`]).
+    pub fn stage(&self) -> &'static str {
+        stage_of(self)
+    }
+
+    /// Terminal status: `Completed`/`Stopped`/`Archived`/`Killed` agents
+    /// are finished (kill paths additionally preserve `Completed`).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            AgentStatus::Completed
+                | AgentStatus::Stopped
+                | AgentStatus::Archived
+                | AgentStatus::Killed
+        )
+    }
+}
+
+/// Map an agent status to its user-facing stage label:
+/// Running/SleepingMonitor -> `"in progress"`, Completed -> `"successful"`,
+/// Stopped -> `"failed"`, Killed -> `"killed"`,
+/// Paused/Archived -> `"inactive"`.
+pub fn stage_of(st: &AgentStatus) -> &'static str {
+    match st {
+        AgentStatus::Running | AgentStatus::SleepingMonitor => "in progress",
+        AgentStatus::Completed => "successful",
+        AgentStatus::Stopped => "failed",
+        AgentStatus::Killed => "killed",
+        AgentStatus::Paused | AgentStatus::Archived => "inactive",
     }
 }
 
@@ -51,6 +84,7 @@ pub enum JobGroupState {
     Stopped,
     Completed,
     Archived,
+    Killed,
 }
 impl JobGroupState {
     pub fn label(&self) -> &'static str {
@@ -59,6 +93,7 @@ impl JobGroupState {
             JobGroupState::Stopped => "STOPPED",
             JobGroupState::Completed => "COMPLETED",
             JobGroupState::Archived => "ARCHIVED",
+            JobGroupState::Killed => "KILLED",
         }
     }
 }
@@ -338,6 +373,91 @@ impl Registry {
         Ok(format!("agent {id} COMPLETED"))
     }
 
+    /// Kill transition without persisting (group/revert callers save once).
+    /// `Completed`/`Killed` are terminal here and stay unchanged.
+    /// Returns true when the agent actually transitioned to `Killed`.
+    fn kill_agent_in_place(&mut self, id: &str) -> bool {
+        let Some(a) = self.agents.get_mut(id) else {
+            return false;
+        };
+        if matches!(a.status, AgentStatus::Completed | AgentStatus::Killed) {
+            return false;
+        }
+        a.status = AgentStatus::Killed;
+        a.paused_mid_run = false;
+        a.last_activity_unix = now_unix();
+        true
+    }
+
+    /// User kill: status -> `Killed` unless already terminal
+    /// `Completed`/`Killed` (those stay, reported as unchanged). Persists
+    /// and recomputes the agent's job-group state.
+    pub fn kill_agent(&mut self, id: &str) -> Result<String> {
+        let gid = self
+            .agents
+            .get(id)
+            .ok_or_else(|| anyhow!("no agent {id}"))?
+            .job_group
+            .clone();
+        if !self.kill_agent_in_place(id) {
+            let st = self.agents.get(id).map(|a| a.status);
+            return Ok(match st {
+                Some(AgentStatus::Completed) => {
+                    format!("agent {id} already COMPLETED (kill no-op)")
+                }
+                Some(AgentStatus::Killed) => format!("agent {id} already KILLED (kill no-op)"),
+                _ => format!("agent {id} unchanged by kill"),
+            });
+        }
+        if let Some(gid) = gid {
+            recompute_group_state(self, &gid);
+        }
+        self.save()?;
+        Ok(format!("agent {id} KILLED"))
+    }
+
+    /// Kill a whole job group: monitor + every peer go through kill_agent
+    /// semantics (terminal Completed/Killed agents stay), then the group
+    /// state becomes `Killed` — except a `Completed` group stays `Completed`.
+    pub fn kill_group(&mut self, gid: &str) -> Result<String> {
+        let (monitor, peers) = {
+            let g = self
+                .groups
+                .get(gid)
+                .ok_or_else(|| anyhow!("no group {gid}"))?;
+            (g.monitor.clone(), g.peers.clone())
+        };
+        let mut targets: Vec<String> = Vec::new();
+        if let Some(m) = &monitor {
+            targets.push(m.clone());
+        }
+        for p in &peers {
+            if !targets.contains(p) {
+                targets.push(p.clone());
+            }
+        }
+        let mut killed: Vec<String> = Vec::new();
+        for id in &targets {
+            if self.kill_agent_in_place(id) {
+                killed.push(id.clone());
+            }
+        }
+        let group_note = {
+            let g = self.groups.get_mut(gid).unwrap();
+            if g.state == JobGroupState::Completed {
+                "group stays COMPLETED".to_string()
+            } else {
+                g.state = JobGroupState::Killed;
+                "group -> KILLED".to_string()
+            }
+        };
+        self.save()?;
+        Ok(format!(
+            "group {gid} KILLED ({group_note}); killed agents: [{}]",
+            killed.join(", ")
+        ))
+    }
+
     /// Wake a preserved sub-agent. Injects lifecycle note into its notebook:
     /// paused-mid-run vs woken-after-parent-completed (re-verify files).
     pub fn wake_agent(&mut self, id: &str) -> Result<String> {
@@ -356,7 +476,10 @@ impl Registry {
                     .map(|p| {
                         matches!(
                             p.status,
-                            AgentStatus::Completed | AgentStatus::Stopped | AgentStatus::Archived
+                            AgentStatus::Completed
+                                | AgentStatus::Stopped
+                                | AgentStatus::Archived
+                                | AgentStatus::Killed
                         )
                     })
                     .unwrap_or(false),
@@ -403,6 +526,9 @@ impl Registry {
                 .ok_or_else(|| anyhow!("no group {gid}"))?;
             let valid = match state {
                 JobGroupState::Archived => true,
+                JobGroupState::Killed => {
+                    matches!(g.state, JobGroupState::Running | JobGroupState::Stopped)
+                }
                 JobGroupState::Completed | JobGroupState::Stopped => {
                     g.state == JobGroupState::Running
                 }
@@ -482,16 +608,17 @@ impl Registry {
     }
 }
 
-/// 11b: central group-state derivation from peer statuses. ARCHIVED is
-/// sticky. 0 peers -> Completed (delegate validates non-empty, so rare);
-/// all peers Completed -> Completed; all terminal with any Stopped ->
-/// Stopped; all terminal otherwise -> Completed; else Running.
-/// Caller persists (save) — spawn paths already save after recompute.
+/// 11b: central group-state derivation from peer statuses. ARCHIVED and
+/// KILLED are sticky. 0 peers -> Completed (delegate validates non-empty,
+/// so rare); KILLED wins whenever no peer is `Running` and at least one
+/// peer is `Killed`; all peers Completed -> Completed; all terminal with
+/// any Stopped -> Stopped; all terminal otherwise -> Completed; else
+/// Running. Caller persists (save) — spawn paths already save after recompute.
 pub fn recompute_group_state(reg: &mut Registry, gid: &str) {
     let Some(g) = reg.groups.get(gid) else {
         return;
     };
-    if g.state == JobGroupState::Archived {
+    if matches!(g.state, JobGroupState::Archived | JobGroupState::Killed) {
         return;
     }
     let peers = g.peers.clone();
@@ -501,6 +628,8 @@ pub fn recompute_group_state(reg: &mut Registry, gid: &str) {
         let mut all_completed = true;
         let mut all_terminal = true;
         let mut any_stopped = false;
+        let mut any_killed = false;
+        let mut any_running = false;
         for p in &peers {
             match reg.agents.get(p).map(|a| a.status) {
                 Some(AgentStatus::Completed) => {}
@@ -508,8 +637,17 @@ pub fn recompute_group_state(reg: &mut Registry, gid: &str) {
                     all_completed = false;
                     any_stopped = true;
                 }
+                Some(AgentStatus::Killed) => {
+                    all_completed = false;
+                    any_killed = true;
+                }
                 Some(AgentStatus::Archived) => {
                     all_completed = false;
+                }
+                Some(AgentStatus::Running) => {
+                    all_completed = false;
+                    all_terminal = false;
+                    any_running = true;
                 }
                 _ => {
                     all_completed = false;
@@ -517,7 +655,9 @@ pub fn recompute_group_state(reg: &mut Registry, gid: &str) {
                 }
             }
         }
-        if all_completed {
+        if any_killed && !any_running {
+            JobGroupState::Killed
+        } else if all_completed {
             JobGroupState::Completed
         } else if all_terminal && any_stopped {
             JobGroupState::Stopped
@@ -918,6 +1058,190 @@ pub fn notify_user_action(
     queued
 }
 
+/// Extract every `group-<digits>` token from `text`, in first-appearance
+/// order, deduplicated. Used to recover spawned group ids from delegate
+/// cell summaries/outputs (e.g. `"job group group-7 RUNNING\n..."`).
+fn extract_group_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("group-") {
+        let after = &rest[pos + "group-".len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            rest = after;
+            continue;
+        }
+        let gid = format!("group-{digits}");
+        if !out.contains(&gid) {
+            out.push(gid);
+        }
+        rest = &after[digits.len()..];
+    }
+    out
+}
+
+fn ancestor_chain_contains(
+    reg: &Registry,
+    agent_id: &str,
+    targets: &std::collections::HashSet<String>,
+) -> bool {
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cur = reg.agents.get(agent_id).and_then(|a| a.parent.clone());
+    while let Some(id) = cur {
+        if targets.contains(&id) {
+            return true;
+        }
+        if !visited.insert(id.clone()) {
+            break;
+        }
+        cur = reg.agents.get(&id).and_then(|a| a.parent.clone());
+    }
+    false
+}
+
+/// Revert an agent's lineage to `from_exec` and regenerate from there.
+///
+/// Semantics (append-only; nothing is ever deleted or truncated):
+/// - Cells with `exec_id >= from_exec` are superseded by appending a NEW
+///   `revert_marker` note cell listing them. The notebook and raw log keep
+///   every original entry; derived views (`compacted_view[_budgeted]`)
+///   render superseded cells as `[superseded by revert exec N]` instead.
+/// - Job groups spawned by superseded `delegate` cells (group ids recovered
+///   from their command summary / output preview) are killed via
+///   [`Registry::kill_group`]; any agent whose ancestor chain contains a
+///   killed agent is killed too. The revert target itself is never killed.
+/// - The target's parent and group monitor (snapshot before the kills) are
+///   notified on the board from `agent_id`.
+///
+/// Lock order: the caller must hold the registry lock first and the board
+/// lock second — this function takes `&mut Registry` then `&mut MessageBoard`
+/// in that order and must be called with both guards already held in that
+/// order (the same order as everywhere else in this module).
+pub fn revert_from(
+    reg: &mut Registry,
+    board: &mut MessageBoard,
+    agent_id: &str,
+    from_exec: u64,
+) -> Result<String> {
+    // Snapshot routing/display facts before any kill transitions.
+    let (display, parent, monitor) = {
+        let a = reg
+            .agents
+            .get(agent_id)
+            .ok_or_else(|| anyhow!("no agent {agent_id}"))?;
+        let display = if a.title.trim().is_empty() {
+            agent_id.to_string()
+        } else {
+            a.title.clone()
+        };
+        (display, a.parent.clone(), reg.monitor_of(agent_id))
+    };
+    let mut recipients: Vec<String> = Vec::new();
+    if let Some(p) = &parent {
+        recipients.push(p.clone());
+    }
+    if let Some(m) = &monitor {
+        if m != agent_id && !recipients.contains(m) {
+            recipients.push(m.clone());
+        }
+    }
+
+    let mut nb = Notebook::open(agent_id, &notebook_root())
+        .with_context(|| format!("open notebook for {agent_id}"))?;
+    let superseded: Vec<u64> = nb
+        .cells
+        .iter()
+        .filter(|c| c.exec_id >= from_exec)
+        .map(|c| c.exec_id)
+        .collect();
+    let mut killed_groups: Vec<String> = Vec::new();
+    for c in nb
+        .cells
+        .iter()
+        .filter(|c| c.exec_id >= from_exec && c.tool == "delegate")
+    {
+        for gid in extract_group_ids(&c.command_summary)
+            .into_iter()
+            .chain(extract_group_ids(&c.output_preview))
+        {
+            if !killed_groups.contains(&gid) {
+                killed_groups.push(gid);
+            }
+        }
+    }
+    let marker_output = format!(
+        "from_exec={} superseded=[{}] killed_groups=[{}]",
+        from_exec,
+        superseded
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        killed_groups.join(",")
+    );
+    let marker_exec = nb.append_note(
+        "revert_marker",
+        None,
+        &format!("revert from exec {from_exec}"),
+        &marker_output,
+    );
+    drop(nb);
+
+    // Kill exactly the listed groups that still exist (missing groups are
+    // skipped, never fatal to the revert).
+    for gid in &killed_groups {
+        if reg.groups.contains_key(gid) {
+            let _ = reg.kill_group(gid);
+        }
+    }
+    // Descendants of any killed agent (parent-chain membership) die too.
+    let killed_set: std::collections::HashSet<String> = reg
+        .agents
+        .iter()
+        .filter(|(_, a)| a.status == AgentStatus::Killed)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut killed_descendants: Vec<String> = Vec::new();
+    if !killed_set.is_empty() {
+        let candidates: Vec<String> = reg.agents.keys().cloned().collect();
+        for cand in candidates {
+            if cand == agent_id || killed_set.contains(&cand) {
+                continue;
+            }
+            if ancestor_chain_contains(reg, &cand, &killed_set) && reg.kill_agent_in_place(&cand) {
+                killed_descendants.push(cand);
+            }
+        }
+    }
+    reg.save()?;
+
+    let body = format!(
+        "[user] reverted {display} from exec {from_exec}; superseded execs [{}]; killed groups [{}]",
+        superseded
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        killed_groups.join(", ")
+    );
+    for recipient in &recipients {
+        if recipient != agent_id {
+            let _ = board.send(agent_id, recipient, &body, reg);
+        }
+    }
+
+    Ok(format!(
+        "reverted {agent_id} from exec {from_exec} (marker exec {marker_exec}); superseded execs [{}]; killed groups [{}]; killed descendants [{}]",
+        superseded
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        killed_groups.join(", "),
+        killed_descendants.join(", ")
+    ))
+}
+
 // ---------------- Agent runner ----------------
 
 pub struct Runner {
@@ -1039,6 +1363,9 @@ impl Runner {
                         AgentStatus::Archived => {
                             return Err(anyhow!("agent {} is ARCHIVED", self.agent_id))
                         }
+                        AgentStatus::Killed => {
+                            return Err(anyhow!("agent {} is KILLED", self.agent_id))
+                        }
                         _ => {}
                     }
                     if let Some(gid) = a.job_group.clone() {
@@ -1053,6 +1380,12 @@ impl Runner {
                                 JobGroupState::Archived => {
                                     return Err(anyhow!(
                                         "agent {} group {gid} is ARCHIVED",
+                                        self.agent_id
+                                    ))
+                                }
+                                JobGroupState::Killed => {
+                                    return Err(anyhow!(
+                                        "agent {} group {gid} is KILLED",
                                         self.agent_id
                                     ))
                                 }
@@ -1178,7 +1511,10 @@ impl Runner {
                     if let Some(a) = reg.agents.get(&self.agent_id) {
                         if matches!(
                             a.status,
-                            AgentStatus::Paused | AgentStatus::Stopped | AgentStatus::Archived
+                            AgentStatus::Paused
+                                | AgentStatus::Stopped
+                                | AgentStatus::Archived
+                                | AgentStatus::Killed
                         ) {
                             return Err(anyhow!("agent {} is {:?}", self.agent_id, a.status));
                         }
@@ -1808,8 +2144,11 @@ pub fn spawn_subagent_streaming(
                         if a.status == AgentStatus::Running {
                             a.status = AgentStatus::SleepingMonitor;
                         }
-                    } else if !matches!(a.status, AgentStatus::Paused | AgentStatus::Archived) {
-                        // Preserve PAUSED/ARCHIVED control states, not failures.
+                    } else if !matches!(
+                        a.status,
+                        AgentStatus::Paused | AgentStatus::Archived | AgentStatus::Killed
+                    ) {
+                        // Preserve PAUSED/ARCHIVED/KILLED control states, not failures.
                         a.status = AgentStatus::Stopped;
                     }
                 }
@@ -1866,6 +2205,28 @@ mod tests {
             groups: HashMap::new(),
             counter: 0,
         }
+    }
+    fn mk_agent(
+        t: &AgentState,
+        id: &str,
+        parent: Option<&str>,
+        group: Option<&str>,
+        is_monitor: bool,
+        status: AgentStatus,
+    ) -> AgentState {
+        let mut a = t.clone();
+        a.id = id.to_string();
+        a.level = 1;
+        a.parent = parent.map(|s| s.to_string());
+        a.job_group = group.map(|s| s.to_string());
+        a.title = id.to_string();
+        a.task = id.to_string();
+        a.status = status;
+        a.is_monitor = is_monitor;
+        a.paused_mid_run = false;
+        a.worktree = None;
+        a.notebook_dir = notebook_root().join(id).display().to_string();
+        a
     }
     #[test]
     fn board_scoping_rules() {
@@ -2093,5 +2454,374 @@ mod tests {
         assert_eq!(board.messages[0].to, main);
         assert_eq!(board.messages[0].from, "plain-1");
         assert_eq!(board.messages[0].body, "[user] pause A1 (plain-1)");
+    }
+    #[test]
+    fn stage_of_maps_every_status() {
+        assert_eq!(stage_of(&AgentStatus::Running), "in progress");
+        assert_eq!(stage_of(&AgentStatus::SleepingMonitor), "in progress");
+        assert_eq!(stage_of(&AgentStatus::Completed), "successful");
+        assert_eq!(stage_of(&AgentStatus::Stopped), "failed");
+        assert_eq!(stage_of(&AgentStatus::Killed), "killed");
+        assert_eq!(stage_of(&AgentStatus::Paused), "inactive");
+        assert_eq!(stage_of(&AgentStatus::Archived), "inactive");
+        assert_eq!(AgentStatus::Killed.label(), "KILLED");
+        assert_eq!(AgentStatus::Killed.stage(), "killed");
+        assert_eq!(JobGroupState::Killed.label(), "KILLED");
+        // Serde SCREAMING_SNAKE_CASE round-trips the new variants.
+        let s = serde_json::to_string(&AgentStatus::Killed).unwrap();
+        assert_eq!(s, "\"KILLED\"");
+        assert_eq!(
+            serde_json::from_str::<AgentStatus>(&s).unwrap(),
+            AgentStatus::Killed
+        );
+        let g = serde_json::to_string(&JobGroupState::Killed).unwrap();
+        assert_eq!(g, "\"KILLED\"");
+    }
+    #[test]
+    fn kill_transitions_respect_terminal_completed() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (gid, monitor, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let monitor = monitor.unwrap();
+        // Paused -> Killed; group still Running while the other peer runs.
+        reg.pause_agent(&peers[0]).unwrap();
+        let msg = reg.kill_agent(&peers[0]).unwrap();
+        assert!(msg.contains("KILLED"), "{msg}");
+        assert_eq!(
+            reg.agents.get(&peers[0]).unwrap().status,
+            AgentStatus::Killed
+        );
+        assert!(!reg.agents.get(&peers[0]).unwrap().paused_mid_run);
+        assert_eq!(reg.groups.get(&gid).unwrap().state, JobGroupState::Running);
+        // Running -> Killed; no peer Running + >=1 Killed -> group Killed.
+        reg.kill_agent(&peers[1]).unwrap();
+        assert_eq!(
+            reg.agents.get(&peers[1]).unwrap().status,
+            AgentStatus::Killed
+        );
+        assert_eq!(reg.groups.get(&gid).unwrap().state, JobGroupState::Killed);
+        // Idempotent: already Killed stays Killed.
+        let again = reg.kill_agent(&peers[1]).unwrap();
+        assert!(again.contains("already KILLED"), "{again}");
+        assert_eq!(
+            reg.agents.get(&peers[1]).unwrap().status,
+            AgentStatus::Killed
+        );
+        // Completed is terminal for kill: stays Completed.
+        reg.complete_agent(&main).unwrap();
+        let done = reg.kill_agent(&main).unwrap();
+        assert!(done.contains("already COMPLETED"), "{done}");
+        assert_eq!(
+            reg.agents.get(&main).unwrap().status,
+            AgentStatus::Completed
+        );
+        // Sleeping monitor -> Killed via kill_agent, and via kill_group.
+        assert_eq!(
+            reg.agents.get(&monitor).unwrap().status,
+            AgentStatus::SleepingMonitor
+        );
+        reg.kill_agent(&monitor).unwrap();
+        assert_eq!(
+            reg.agents.get(&monitor).unwrap().status,
+            AgentStatus::Killed
+        );
+    }
+    #[test]
+    fn kill_group_kills_monitor_and_peers() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (gid, monitor, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let monitor = monitor.unwrap();
+        // A completed peer stays completed; the rest are killed.
+        reg.complete_agent(&peers[1]).unwrap();
+        let msg = reg.kill_group(&gid).unwrap();
+        assert!(msg.contains(&gid), "{msg}");
+        assert_eq!(
+            reg.agents.get(&monitor).unwrap().status,
+            AgentStatus::Killed
+        );
+        assert_eq!(
+            reg.agents.get(&peers[0]).unwrap().status,
+            AgentStatus::Killed
+        );
+        assert_eq!(
+            reg.agents.get(&peers[1]).unwrap().status,
+            AgentStatus::Completed
+        );
+        assert_eq!(reg.groups.get(&gid).unwrap().state, JobGroupState::Killed);
+        assert!(reg.kill_group("group-nope").is_err());
+        assert!(reg.kill_agent("agent-nope").is_err());
+    }
+    #[test]
+    fn recompute_group_state_killed_wins_without_running_peer() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (gid, _m, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let set = |reg: &mut Registry, id: &str, st: AgentStatus| {
+            reg.agents.get_mut(id).unwrap().status = st;
+        };
+        // Killed + Completed (no Running) -> Killed.
+        set(&mut reg, &peers[0], AgentStatus::Killed);
+        set(&mut reg, &peers[1], AgentStatus::Completed);
+        recompute_group_state(&mut reg, &gid);
+        assert_eq!(reg.groups.get(&gid).unwrap().state, JobGroupState::Killed);
+        // Killed state is sticky like Archived.
+        set(&mut reg, &peers[1], AgentStatus::Running);
+        recompute_group_state(&mut reg, &gid);
+        assert_eq!(reg.groups.get(&gid).unwrap().state, JobGroupState::Killed);
+        // Fresh group: Killed + Running -> Running.
+        let (gid2, _m2, peers2) = reg
+            .create_job_group(&main, "t2", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        set(&mut reg, &peers2[0], AgentStatus::Killed);
+        recompute_group_state(&mut reg, &gid2);
+        assert_eq!(reg.groups.get(&gid2).unwrap().state, JobGroupState::Running);
+        // All Killed -> Killed.
+        set(&mut reg, &peers2[1], AgentStatus::Killed);
+        recompute_group_state(&mut reg, &gid2);
+        assert_eq!(reg.groups.get(&gid2).unwrap().state, JobGroupState::Killed);
+    }
+    #[test]
+    fn revert_from_kills_only_listed_groups_and_appends_marker() {
+        test_home();
+        let suffix = std::process::id();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let root_id = reg.create_main_agent(&cwd, "root");
+        let template = reg.agents.get(&root_id).unwrap().clone();
+
+        let target = format!("revert-target-{suffix}");
+        let g9m = format!("g9-monitor-{suffix}");
+        let g9p = format!("g9-peer-{suffix}");
+        let g7m = format!("g7-monitor-{suffix}");
+        let g7p1 = format!("g7-peer1-{suffix}");
+        let g7p2 = format!("g7-peer2-{suffix}");
+        let g7gc = format!("g7-grandchild-{suffix}");
+        let plain = format!("plain-sib-{suffix}");
+
+        let mut tgt = mk_agent(
+            &template,
+            &target,
+            Some(root_id.as_str()),
+            Some("group-9"),
+            false,
+            AgentStatus::Running,
+        );
+        tgt.title = "revertme".to_string();
+        reg.agents.insert(target.clone(), tgt);
+        reg.agents.insert(
+            g9m.clone(),
+            mk_agent(
+                &template,
+                &g9m,
+                Some(target.as_str()),
+                Some("group-9"),
+                true,
+                AgentStatus::SleepingMonitor,
+            ),
+        );
+        reg.agents.insert(
+            g9p.clone(),
+            mk_agent(
+                &template,
+                &g9p,
+                Some(target.as_str()),
+                Some("group-9"),
+                false,
+                AgentStatus::Running,
+            ),
+        );
+        reg.agents.insert(
+            g7m.clone(),
+            mk_agent(
+                &template,
+                &g7m,
+                Some(target.as_str()),
+                Some("group-7"),
+                true,
+                AgentStatus::SleepingMonitor,
+            ),
+        );
+        reg.agents.insert(
+            g7p1.clone(),
+            mk_agent(
+                &template,
+                &g7p1,
+                Some(target.as_str()),
+                Some("group-7"),
+                false,
+                AgentStatus::Running,
+            ),
+        );
+        reg.agents.insert(
+            g7p2.clone(),
+            mk_agent(
+                &template,
+                &g7p2,
+                Some(target.as_str()),
+                Some("group-7"),
+                false,
+                AgentStatus::Completed,
+            ),
+        );
+        reg.agents.insert(
+            g7gc.clone(),
+            mk_agent(
+                &template,
+                &g7gc,
+                Some(g7p1.as_str()),
+                None,
+                false,
+                AgentStatus::Running,
+            ),
+        );
+        reg.agents.insert(
+            plain.clone(),
+            mk_agent(
+                &template,
+                &plain,
+                Some(root_id.as_str()),
+                None,
+                false,
+                AgentStatus::Running,
+            ),
+        );
+        let mk_group = |reg: &mut Registry, id: &str, monitor: &str, peers: Vec<String>| {
+            reg.groups.insert(
+                id.to_string(),
+                JobGroup {
+                    id: id.to_string(),
+                    parent_agent: target.clone(),
+                    state: JobGroupState::Running,
+                    monitor: Some(monitor.to_string()),
+                    peers,
+                    task: "t".to_string(),
+                    disjoint_paths: Vec::new(),
+                    worktree_isolated: false,
+                    created_unix: 1,
+                },
+            );
+        };
+        mk_group(&mut reg, "group-9", &g9m, vec![g9p.clone()]);
+        mk_group(&mut reg, "group-7", &g7m, vec![g7p1.clone(), g7p2.clone()]);
+
+        // Notebook: delegate(group-9) is BEFORE the revert point and lives;
+        // delegate(group-7) at exec 3 is superseded.
+        let nb_root = notebook_root();
+        let raw_before;
+        {
+            let mut nb = Notebook::open(&target, &nb_root).unwrap();
+            nb.append_tool(
+                "delegate",
+                Some("r".into()),
+                "delegate: keep",
+                "job group group-9 RUNNING",
+            );
+            nb.append_tool("shell", Some("r".into()), "ls", "before");
+            let d = nb.append_tool(
+                "delegate",
+                Some("r".into()),
+                "delegate: drop",
+                "job group group-7 RUNNING\nmonitor: x\npeers: y",
+            );
+            assert_eq!(d, 3);
+            raw_before = nb.read_all_raw().unwrap();
+            assert_eq!(raw_before.len(), 3);
+        }
+
+        let mut board = MessageBoard::default();
+        let summary = revert_from(&mut reg, &mut board, &target, 3).unwrap();
+        assert!(summary.contains("from exec 3"), "{summary}");
+        assert!(summary.contains("group-7"), "{summary}");
+        assert!(!summary.contains("group-9"), "{summary}");
+
+        let status = |id: &str| reg.agents.get(id).unwrap().status;
+        assert_eq!(status(&target), AgentStatus::Running);
+        assert_eq!(status(&g7m), AgentStatus::Killed);
+        assert_eq!(status(&g7p1), AgentStatus::Killed);
+        assert_eq!(status(&g7p2), AgentStatus::Completed);
+        assert_eq!(status(&g7gc), AgentStatus::Killed);
+        assert_eq!(status(&g9m), AgentStatus::SleepingMonitor);
+        assert_eq!(status(&g9p), AgentStatus::Running);
+        assert_eq!(status(&plain), AgentStatus::Running);
+        assert_eq!(
+            reg.groups.get("group-7").unwrap().state,
+            JobGroupState::Killed
+        );
+        assert_eq!(
+            reg.groups.get("group-9").unwrap().state,
+            JobGroupState::Running
+        );
+
+        // Marker cell appended; superseded delegate cell content preserved.
+        let nb2 = Notebook::open(&target, &nb_root).unwrap();
+        assert_eq!(nb2.cells.len(), 4);
+        let marker = nb2.cells.last().unwrap();
+        assert_eq!(marker.tool, "revert_marker");
+        assert_eq!(marker.exec_id, 4);
+        assert!(
+            marker.output_preview.contains("from_exec=3"),
+            "{}",
+            marker.output_preview
+        );
+        assert_eq!(
+            nb2.cell_by_exec(3).unwrap().output_preview,
+            "job group group-7 RUNNING\nmonitor: x\npeers: y"
+        );
+        // Raw log is append-only: original entries are an unchanged prefix,
+        // plus exactly the marker's own append_note entry.
+        let raw_after = nb2.read_all_raw().unwrap();
+        assert_eq!(raw_after.len(), raw_before.len() + 1);
+        let raw_tuples = |entries: &[crate::notebook::RawEntry]| {
+            entries
+                .iter()
+                .map(|e| (e.exec_id, e.raw_unstripped_output.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            raw_tuples(&raw_after[..raw_before.len()]),
+            raw_tuples(&raw_before)
+        );
+        // Derived view treats the superseded cell as dead, the kept one alive.
+        let view = nb2.compacted_view();
+        assert!(
+            view.contains("[superseded by revert exec 4]"),
+            "view: {view}"
+        );
+        assert!(view.contains("job group group-9 RUNNING"), "view: {view}");
+        assert!(!view.contains("job group group-7 RUNNING"), "view: {view}");
+
+        // Parent + group monitor notified from the target.
+        assert_eq!(board.messages.len(), 2, "{:?}", board.messages);
+        let mut tos: Vec<&str> = board.messages.iter().map(|m| m.to.as_str()).collect();
+        tos.sort();
+        let mut expected = vec![root_id.as_str(), g9m.as_str()];
+        expected.sort();
+        assert_eq!(tos, expected);
+        for m in &board.messages {
+            assert_eq!(m.from, target);
+            assert!(
+                m.body.starts_with("[user] reverted revertme from exec 3"),
+                "{}",
+                m.body
+            );
+            assert!(m.body.contains("group-7"), "{}", m.body);
+            assert!(m.body.contains("superseded execs [3]"), "{}", m.body);
+        }
+        // Unknown target errors without touching the board.
+        assert!(revert_from(&mut reg, &mut board, "nope-x", 1).is_err());
+        assert_eq!(board.messages.len(), 2);
     }
 }

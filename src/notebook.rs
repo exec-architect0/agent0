@@ -477,6 +477,76 @@ impl Notebook {
         out
     }
 
+    /// `from_exec` a revert-marker cell points at, parsed from its
+    /// output/summary (`from_exec=N`, `"from_exec": N`, or `from exec N`).
+    fn revert_marker_from(c: &Cell) -> Option<u64> {
+        fn parse_after(text: &str, needle: &str) -> Option<u64> {
+            let pos = text.find(needle)?;
+            let rest = &text[pos + needle.len()..];
+            let digits: String = rest
+                .chars()
+                .skip_while(|ch| !ch.is_ascii_digit())
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse().ok()
+            }
+        }
+        for text in [&c.output_preview, &c.command_summary] {
+            for needle in ["from_exec", "from exec", "\"from\""] {
+                if let Some(n) = parse_after(text, needle) {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    fn is_revert_marker(c: &Cell) -> bool {
+        c.tool == "revert_marker" || c.kind == "revert_marker"
+    }
+
+    /// All revert markers as `(marker_exec_id, from_exec)` in cell order.
+    pub fn revert_markers(&self) -> Vec<(u64, u64)> {
+        self.cells
+            .iter()
+            .filter(|c| Self::is_revert_marker(c))
+            .filter_map(|c| Self::revert_marker_from(c).map(|from| (c.exec_id, from)))
+            .collect()
+    }
+
+    /// For each cell: exec_id of the revert marker superseding it, if any.
+    /// A cell is revert-superseded when `from <= exec < marker_exec` for some
+    /// marker (cells appended after the marker are the regenerated lineage
+    /// and stay alive). The latest covering marker wins.
+    fn revert_superseded_by(&self) -> Vec<Option<u64>> {
+        let markers = self.revert_markers();
+        self.cells
+            .iter()
+            .map(|c| {
+                if Self::is_revert_marker(c) {
+                    return None;
+                }
+                let mut covering: Option<u64> = None;
+                for (marker_exec, from) in &markers {
+                    if *from <= c.exec_id && c.exec_id < *marker_exec {
+                        covering = Some(*marker_exec);
+                    }
+                }
+                covering
+            })
+            .collect()
+    }
+
+    fn render_revert_superseded(c: &Cell, marker_exec: u64) -> String {
+        format!(
+            "[exec {}] [superseded by revert exec {}]",
+            c.exec_id, marker_exec
+        )
+    }
+
     fn render_cell_full(c: &Cell, is_dup_scan: bool, superseded_by: Option<u64>) -> String {
         let reason = c.reason.as_deref().unwrap_or("");
         if let Some(n) = superseded_by {
@@ -524,9 +594,17 @@ impl Notebook {
     /// with concise change notes (command retained). Raw log stays untouched.
     pub fn compacted_view(&self) -> String {
         let superseded = self.superseded_by();
+        let revert_superseded = self.revert_superseded_by();
         let mut seen: HashSet<String> = HashSet::new();
         let mut lines = Vec::new();
         for (idx, c) in self.cells.iter().enumerate() {
+            // Revert supersession wins over every other elision: the cell is
+            // dead lineage, rendered as a single marker line (raw log and
+            // notebook cells themselves are never touched).
+            if let Some(marker_exec) = revert_superseded[idx] {
+                lines.push(Self::render_revert_superseded(c, marker_exec));
+                continue;
+            }
             // G6: dup key includes an output fingerprint so a *changed*
             // output is never elided as a duplicate of the earlier one.
             let dup_key = format!(
@@ -552,10 +630,17 @@ impl Notebook {
             return String::new();
         }
         let superseded = self.superseded_by();
+        let revert_superseded = self.revert_superseded_by();
         let mut seen: HashSet<String> = HashSet::new();
         let mut full: Vec<String> = Vec::with_capacity(self.cells.len());
         let mut summaries: Vec<String> = Vec::with_capacity(self.cells.len());
         for (idx, c) in self.cells.iter().enumerate() {
+            if let Some(marker_exec) = revert_superseded[idx] {
+                let line = Self::render_revert_superseded(c, marker_exec);
+                full.push(line.clone());
+                summaries.push(line);
+                continue;
+            }
             let dup_key = format!(
                 "{}|{}|{}",
                 c.tool,
@@ -784,5 +869,65 @@ mod tests {
         );
         assert_eq!(nb.search_notebook("cargo").len(), 1);
         assert_eq!(nb.grep_notebook("E0308").unwrap().len(), 1);
+    }
+    #[test]
+    fn revert_marker_supersedes_cells_in_compacted_views() {
+        let (mut nb, _d) = tmp_nb("revertview");
+        nb.append_tool("shell", Some("r".into()), "ls", "keep me alive");
+        let dead = nb.append_tool(
+            "delegate",
+            Some("r".into()),
+            "delegate: x",
+            "SECRET-DEAD-OUTPUT",
+        );
+        let marker = nb.append_note(
+            "revert_marker",
+            None,
+            "revert from exec 2",
+            "from_exec=2 superseded=[2] killed_groups=[group-7]",
+        );
+        nb.append_tool("shell", Some("r".into()), "ls again", "regenerated work");
+        assert_eq!(dead, 2);
+        assert_eq!(marker, 3);
+        assert_eq!(nb.revert_markers(), vec![(3, 2)]);
+
+        let view = nb.compacted_view();
+        assert!(
+            view.contains("[superseded by revert exec 3]"),
+            "view: {view}"
+        );
+        assert!(!view.contains("SECRET-DEAD-OUTPUT"), "view: {view}");
+        // Pre-revert and post-marker (regenerated) cells stay alive.
+        assert!(view.contains("keep me alive"), "view: {view}");
+        assert!(view.contains("regenerated work"), "view: {view}");
+        // Immutability: the dead cell itself is untouched in the notebook.
+        assert_eq!(
+            nb.cell_by_exec(2).unwrap().output_preview,
+            "SECRET-DEAD-OUTPUT"
+        );
+
+        let budgeted = nb.compacted_view_budgeted(100_000);
+        assert!(budgeted.contains("[superseded by revert exec 3]"));
+        assert!(!budgeted.contains("SECRET-DEAD-OUTPUT"));
+        assert!(budgeted.contains("regenerated work"));
+    }
+    #[test]
+    fn revert_marker_json_from_exec_parses() {
+        let (mut nb, _d) = tmp_nb("revertjson");
+        nb.append_tool("shell", Some("r".into()), "a", "first");
+        nb.append_tool("shell", Some("r".into()), "b", "second-dead");
+        nb.append_note(
+            "revert_marker",
+            None,
+            "revert",
+            "{\"from_exec\": 2, \"superseded\": [2]}",
+        );
+        let view = nb.compacted_view();
+        assert!(
+            view.contains("[superseded by revert exec 3]"),
+            "view: {view}"
+        );
+        assert!(!view.contains("second-dead"), "view: {view}");
+        assert!(view.contains("first"), "view: {view}");
     }
 }

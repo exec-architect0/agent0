@@ -117,18 +117,19 @@ pub fn accent_text() -> Style {
     Style::default().fg(Palette::accent())
 }
 
-/// Per-cell style for a horizontal `accent_soft -> bg` selection gradient:
-/// column `x` of a `width`-cell row lerps from the accent wash at the left
-/// edge to the base background at the right edge. Text stays primary fg.
-pub fn gradient_span(x: usize, width: usize) -> Style {
+/// Generic per-cell horizontal gradient: column `x` of a `width`-cell row
+/// lerps background from `from` (left edge) to `to` (right edge). Text stays
+/// primary fg. Non-RGB colours lerp from/to black (same fallback the
+/// original selection gradient used).
+pub fn grad_row(x: usize, width: usize, from: Color, to: Color) -> Style {
     fn rgb_of(c: Color) -> (i32, i32, i32) {
         match c {
             Color::Rgb(r, g, b) => (i32::from(r), i32::from(g), i32::from(b)),
             _ => (0, 0, 0),
         }
     }
-    let (r0, g0, b0) = rgb_of(Palette::accent_soft());
-    let (r1, g1, b1) = rgb_of(Palette::bg());
+    let (r0, g0, b0) = rgb_of(from);
+    let (r1, g1, b1) = rgb_of(to);
     let t = if width <= 1 {
         0.0
     } else {
@@ -141,6 +142,36 @@ pub fn gradient_span(x: usize, width: usize) -> Style {
     Style::default()
         .fg(Palette::fg())
         .bg(Color::Rgb(lerp(r0, r1), lerp(g0, g1), lerp(b0, b1)))
+}
+
+/// Per-cell style for a horizontal `accent_soft -> bg` selection gradient:
+/// column `x` of a `width`-cell row lerps from the accent wash at the left
+/// edge to the base background at the right edge. Text stays primary fg.
+pub fn gradient_span(x: usize, width: usize) -> Style {
+    grad_row(x, width, Palette::accent_soft(), Palette::bg())
+}
+
+/// Running-bar gradient: amber `#C9A96A` at the left edge lerping to the
+/// base background at the right edge.
+pub fn grad_amber(x: usize, width: usize) -> Style {
+    grad_row(x, width, Palette::warn(), Palette::bg())
+}
+
+/// Ember gradient: accent `#D7875B` at the left edge lerping to the base
+/// background at the right edge.
+pub fn grad_ember(x: usize, width: usize) -> Style {
+    grad_row(x, width, Palette::accent(), Palette::bg())
+}
+
+/// Animation frame index for `tick` (advances every two ticks, 5 frames).
+pub fn anim_frame(tick: u64) -> usize {
+    ((tick / 2) % 5) as usize
+}
+
+/// Spinner glyph for `tick` (advances every two ticks, 6 frames).
+pub fn spin_glyph(tick: u64) -> &'static str {
+    const SPINS: [&str; 6] = ["◌", "◍", "◐", "◑", "◒", "◓"];
+    SPINS[((tick / 2) % 6) as usize]
 }
 
 /// Highlighted list/table row.
@@ -367,6 +398,16 @@ pub fn shorten_context(n: u64) -> String {
     }
 }
 
+/// Compact token count: `0 -> "0"`, `999 -> "999"`, `521500 -> "521.5K"`,
+/// `1200000 -> "1.2M"`. Identical to [`shorten_context`] except zero renders
+/// as `"0"` rather than `"—"`.
+pub fn format_tokens(n: u64) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    shorten_context(n)
+}
+
 /// Model price per million tokens: `Some(1.5) -> "$1.50/M"`,
 /// `None -> "—"`.
 pub fn format_price(v: Option<f64>) -> String {
@@ -493,6 +534,65 @@ mod tests {
         assert_eq!(shorten_context(1_000_000), "1M");
         assert_eq!(shorten_context(1_200_000), "1.2M");
         assert_eq!(shorten_context(1_000_000_000), "1B");
+    }
+
+    #[test]
+    fn gradient_helpers_hit_endpoints() {
+        // Generic helper: exact endpoints, clamped past the right edge.
+        assert_eq!(
+            grad_row(0, 11, Palette::warn(), Palette::bg()).bg,
+            Some(Palette::warn())
+        );
+        assert_eq!(
+            grad_row(10, 11, Palette::warn(), Palette::bg()).bg,
+            Some(Palette::bg())
+        );
+        assert_eq!(
+            grad_row(99, 11, Palette::warn(), Palette::bg()).bg,
+            Some(Palette::bg())
+        );
+        assert_eq!(
+            grad_row(3, 1, Palette::warn(), Palette::bg()).bg,
+            Some(Palette::warn())
+        );
+        // Amber running bar: #C9A96A -> bg.
+        assert_eq!(grad_amber(0, 11).bg, Some(Palette::warn()));
+        assert_eq!(grad_amber(10, 11).bg, Some(Palette::bg()));
+        // Ember: accent -> bg.
+        assert_eq!(grad_ember(0, 11).bg, Some(Palette::accent()));
+        assert_eq!(grad_ember(10, 11).bg, Some(Palette::bg()));
+        // Midpoint of amber lerp sits strictly between the endpoints.
+        match grad_amber(5, 11).bg {
+            Some(Color::Rgb(mr, _, _)) => {
+                assert!(mr > 0x14 && mr < 0xC9, "mid red {mr:#x} not between ends");
+            }
+            other => panic!("expected Rgb bg, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anim_frame_and_spin_glyph_cycle() {
+        assert_eq!(anim_frame(0), 0);
+        assert_eq!(anim_frame(1), 0);
+        assert_eq!(anim_frame(2), 1);
+        assert_eq!(anim_frame(8), 4);
+        assert_eq!(anim_frame(10), 0);
+        assert_eq!(spin_glyph(0), "◌");
+        assert_eq!(spin_glyph(2), "◍");
+        assert_eq!(spin_glyph(4), "◐");
+        assert_eq!(spin_glyph(6), "◑");
+        assert_eq!(spin_glyph(8), "◒");
+        assert_eq!(spin_glyph(10), "◓");
+        assert_eq!(spin_glyph(12), "◌");
+    }
+
+    #[test]
+    fn format_tokens_compact_counts() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(999), "999");
+        assert_eq!(format_tokens(521_500), "521.5K");
+        assert_eq!(format_tokens(1_200_000), "1.2M");
+        assert_eq!(format_tokens(200_000), "200K");
     }
 
     #[test]

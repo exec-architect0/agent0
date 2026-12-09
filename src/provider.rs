@@ -299,6 +299,95 @@ pub fn parse_openai_reply(v: &Value) -> AssistantReply {
     }
 }
 
+/// Pure, line-based OpenAI-compatible SSE accumulator (unit-tested).
+#[derive(Debug, Default)]
+pub(crate) struct OpenAiStreamState {
+    pub text: String,
+    pub usage_tokens: Option<usize>,
+    // index -> (id, name, args_string)
+    tool_map: std::collections::BTreeMap<usize, (String, String, String)>,
+}
+
+impl OpenAiStreamState {
+    /// Apply one SSE line; returns the content delta to forward, if any.
+    pub(crate) fn apply_line(&mut self, raw_line: &str) -> Option<String> {
+        let line = raw_line.trim();
+        let data = line.strip_prefix("data:")?.trim();
+        if data == "[DONE]" {
+            return None;
+        }
+        let v: Value = serde_json::from_str(data).ok()?;
+        if let Some(u) = v
+            .get("usage")
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(|n| n.as_u64())
+        {
+            self.usage_tokens = Some(u as usize);
+        }
+        let delta = v
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))?;
+        let mut forwarded: Option<String> = None;
+        if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+            self.text.push_str(content);
+            forwarded = Some(content.to_string());
+        }
+        if let Some(arr) = delta.get("tool_calls").and_then(|a| a.as_array()) {
+            for tc in arr {
+                let idx = tc
+                    .get("index")
+                    .and_then(|i| i.as_u64())
+                    .unwrap_or(self.tool_map.len() as u64) as usize;
+                let e = self
+                    .tool_map
+                    .entry(idx)
+                    .or_insert_with(|| (String::new(), String::new(), String::new()));
+                if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+                    if !id.is_empty() {
+                        e.0 = id.to_string();
+                    }
+                }
+                if let Some(f) = tc.get("function") {
+                    if let Some(n) = f.get("name").and_then(|n| n.as_str()) {
+                        e.1.push_str(n);
+                    }
+                    if let Some(a) = f.get("arguments").and_then(|a| a.as_str()) {
+                        e.2.push_str(a);
+                    }
+                }
+            }
+        }
+        forwarded
+    }
+
+    pub(crate) fn finish(self) -> AssistantReply {
+        let tool_calls = self
+            .tool_map
+            .into_values()
+            .filter(|(_, n, _)| !n.is_empty())
+            .map(|(id, name, args)| ToolCall {
+                id: if id.is_empty() {
+                    format!("call_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    id
+                },
+                name,
+                arguments: parse_tool_args(&args),
+            })
+            .collect();
+        AssistantReply {
+            text: self.text,
+            tool_calls,
+            usage_tokens: self.usage_tokens,
+        }
+    }
+}
+
+pub(crate) fn parse_openai_sse_line(line: &str, state: &mut OpenAiStreamState) -> Option<String> {
+    state.apply_line(line)
+}
+
 async fn complete_openai_stream(
     _prov: &ProviderConfig,
     resp: reqwest::Response,
@@ -306,89 +395,24 @@ async fn complete_openai_stream(
 ) -> Result<AssistantReply> {
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
-    let mut text = String::new();
-    let mut usage_tokens: Option<usize> = None;
-    // index -> (id, name, args_string)
-    let mut tool_map: std::collections::BTreeMap<usize, (String, String, String)> =
-        std::collections::BTreeMap::new();
+    let mut state = OpenAiStreamState::default();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.context("stream chunk")?;
         buffer.push_str(&String::from_utf8_lossy(&bytes));
         while let Some(nl) = buffer.find('\n') {
             let line: String = buffer.drain(..=nl).collect();
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(u) = v
-                .get("usage")
-                .and_then(|u| u.get("total_tokens"))
-                .and_then(|n| n.as_u64())
-            {
-                usage_tokens = Some(u as usize);
-            }
-            let Some(delta) = v
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("delta"))
-            else {
-                continue;
-            };
-            if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
-                text.push_str(content);
-                let _ = tx.send(content.to_string()).await;
-            }
-            if let Some(arr) = delta.get("tool_calls").and_then(|a| a.as_array()) {
-                for tc in arr {
-                    let idx = tc
-                        .get("index")
-                        .and_then(|i| i.as_u64())
-                        .unwrap_or(tool_map.len() as u64) as usize;
-                    let e = tool_map
-                        .entry(idx)
-                        .or_insert_with(|| (String::new(), String::new(), String::new()));
-                    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                        if !id.is_empty() {
-                            e.0 = id.to_string();
-                        }
-                    }
-                    if let Some(f) = tc.get("function") {
-                        if let Some(n) = f.get("name").and_then(|n| n.as_str()) {
-                            e.1.push_str(n);
-                        }
-                        if let Some(a) = f.get("arguments").and_then(|a| a.as_str()) {
-                            e.2.push_str(a);
-                        }
-                    }
-                }
+            if let Some(text) = parse_openai_sse_line(&line, &mut state) {
+                let _ = tx.send(text).await;
             }
         }
     }
-    let tool_calls = tool_map
-        .into_values()
-        .filter(|(_, n, _)| !n.is_empty())
-        .map(|(id, name, args)| ToolCall {
-            id: if id.is_empty() {
-                format!("call_{}", uuid::Uuid::new_v4().simple())
-            } else {
-                id
-            },
-            name,
-            arguments: parse_tool_args(&args),
-        })
-        .collect();
-    Ok(AssistantReply {
-        text,
-        tool_calls,
-        usage_tokens,
-    })
+    // Flush a trailing line with no newline (parity with Anthropic/Gemini).
+    if !buffer.is_empty() {
+        if let Some(text) = parse_openai_sse_line(&buffer, &mut state) {
+            let _ = tx.send(text).await;
+        }
+    }
+    Ok(state.finish())
 }
 
 // ---------------- Anthropic ----------------
@@ -585,6 +609,14 @@ impl AnthropicStreamState {
 }
 
 pub(crate) fn parse_anthropic_sse_line(
+    line: &str,
+    state: &mut AnthropicStreamState,
+) -> Option<String> {
+    state.apply_line(line)
+}
+
+/// Alias matching the `parse_*_sse_data` naming used for the other parsers.
+pub(crate) fn parse_anthropic_sse_data(
     line: &str,
     state: &mut AnthropicStreamState,
 ) -> Option<String> {
@@ -1020,6 +1052,32 @@ mod tests {
         assert_eq!(r.tool_calls.len(), 1);
         assert_eq!(r.tool_calls[0].arguments["command"], "ls");
         assert_eq!(r.tool_calls[0].arguments["reason"], "check");
+    }
+    #[test]
+    fn openai_sse_stream_parser_accumulates_tools_and_usage() {
+        let mut st = OpenAiStreamState::default();
+        let mut forwarded = Vec::new();
+        for line in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"she\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ll\",\"arguments\":\"\\\"ls\\\"}\"}}]}}]}",
+            "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"total_tokens\":42}}",
+            "data: [DONE]",
+            "",
+        ] {
+            if let Some(t) = parse_openai_sse_line(line, &mut st) {
+                forwarded.push(t);
+            }
+        }
+        assert_eq!(forwarded.join(""), "Hello");
+        let r = st.finish();
+        assert_eq!(r.text, "Hello");
+        assert_eq!(r.usage_tokens, Some(42));
+        assert_eq!(r.tool_calls.len(), 1);
+        assert_eq!(r.tool_calls[0].id, "call_1");
+        assert_eq!(r.tool_calls[0].name, "shell");
+        assert_eq!(r.tool_calls[0].arguments["command"], "ls");
     }
     #[test]
     fn reasoning_controls_openai_and_anthropic() {
