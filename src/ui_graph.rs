@@ -2061,6 +2061,7 @@ mod tests {
             status: Some(AgentStatus::Running),
             is_monitor: false,
             group_state: None,
+            created_unix: 0,
         }];
         let mut members = vec![("lead", GraphRole::Lead, true)];
         for i in 0..4 {
@@ -2126,6 +2127,7 @@ mod tests {
             status: Some(AgentStatus::Running),
             is_monitor: false,
             group_state: None,
+            created_unix: 0,
         }];
         for i in 0..14 {
             entries.push(SubtreeEntry {
