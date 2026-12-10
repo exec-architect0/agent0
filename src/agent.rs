@@ -2104,7 +2104,7 @@ impl Runner {
                     }
                     if !wakes.is_empty() {
                         let mut board = self.board.lock().await;
-                        for (sid, mid, sid_full) in &wakes {
+                        for (_sid, mid, sid_full) in &wakes {
                             let note = format!(
                                 "WATCHDOG: agent {sid_full}  has stalled; lead woken to check boundaries/conflicts."
                             );
@@ -2112,7 +2112,7 @@ impl Runner {
                         }
                     }
                 }
-                for (sid, mid, sid_full) in &wakes {
+                for (_sid, mid, sid_full) in &wakes {
                     let _ = wake_monitor_runner(
                         self.registry.clone(),
                         self.board.clone(),
@@ -2304,7 +2304,7 @@ pub async fn watchdog_scan(
             }
         }
     }
-    for (sid, mid, _is_stall, sid_full) in &wakes {
+    for (_sid, mid, _is_stall, sid_full) in &wakes {
         let _ = wake_monitor_runner(
             registry.clone(),
             board.clone(),

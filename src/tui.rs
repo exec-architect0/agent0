@@ -6674,7 +6674,6 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         self.footer_rects.clear();
         f.render_widget(Clear, area);
         let title = {
-            let root = self.active().agent_id.clone();
             let sel = self.graph_selected.as_deref().unwrap_or("none");
             let root_id = self.active().agent_id.clone();
             let full = if sel.starts_with("group:") {
