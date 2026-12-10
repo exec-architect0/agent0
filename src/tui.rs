@@ -6594,7 +6594,11 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             );
         }
 
-        // Legend only — no footer chips in the graph gutter.
+        // Legend only — no footer chips in the graph gutter. A fresh
+        // action status (e.g. "already terminal" from a graph action)
+        // takes the footer row while it is live — graph actions report
+        // through `set_status`, which the chat view alone used to show,
+        // making Kill/Pause/etc. failures invisible here.
         if !self.popup_open {
             let footer = Rect {
                 x: area.x,
@@ -6602,13 +6606,18 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 width: area.width,
                 height: 1,
             };
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    "drag / HJKL pan · +/- zoom · f fit · 0 reset · Tab select · Enter/double-click node · G/Esc back",
+            let (text, style) = if self.status.trim().is_empty() {
+                (
+                    "drag / HJKL pan · +/- zoom · f fit · 0 reset · Tab select · Enter/double-click node · G/Esc back".to_string(),
                     theme::subtle(),
-                )),
-                footer,
-            );
+                )
+            } else {
+                (
+                    truncate_words(&self.status, area.width as usize),
+                    theme::accent_text(),
+                )
+            };
+            f.render_widget(Paragraph::new(Span::styled(text, style)), footer);
         }
         if self.popup_open {
             self.draw_node_popup(f, &reg, tick);
@@ -7007,12 +7016,17 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         };
         // Mouse-first footer: Close chip leads (the Actions tab keeps its
         // own Pause/Stop/Wake/Archive buttons above), hints trail muted.
-        self.draw_footer_line(
-            f,
-            footer,
-            &[("Close", FooterAction::Close)],
-            "1/2/3 tabs · P/S/W/A/K actions · Esc close",
-        );
+        // A live action status replaces the hint so popup actions
+        // (Pause/Stop/Wake/Archive/Kill) report their result in-view.
+        let popup_hint = if self.status.trim().is_empty() {
+            "1/2/3 tabs · P/S/W/A/K actions · Esc close".to_string()
+        } else {
+            truncate_words(
+                &self.status,
+                (footer.width as usize).saturating_sub(8).max(8),
+            )
+        };
+        self.draw_footer_line(f, footer, &[("Close", FooterAction::Close)], &popup_hint);
     }
 
     // ---------------- Floating layers ----------------
