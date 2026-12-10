@@ -2104,9 +2104,9 @@ impl Runner {
                     }
                     if !wakes.is_empty() {
                         let mut board = self.board.lock().await;
-                        for (_sid, mid, sid_full) in &wakes {
+                        for (sid, mid, sid_full) in &wakes {
                             let note = format!(
-                                "WATCHDOG: agent {sid_full}  has stalled; lead woken to check boundaries/conflicts."
+                                "WATCHDOG: agent {sid_full} has stalled; lead woken to check boundaries/conflicts."
                             );
                             let _ = board.send(sid, mid, &note, &reg);
                         }
