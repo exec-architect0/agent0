@@ -6110,9 +6110,14 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         ctx_w = ctx_w,
                         price_w = price_w
                     );
+                    // Hover wash only on the EFFECTIVE row (the one the
+                    // detail pane shows): after wheel navigation the
+                    // cursor still sits on some other row, and washing
+                    // that row while the detail pane shows the wheel
+                    // selection reads as a desync.
                     let style = if selected {
                         chip_style()
-                    } else if self.is_hovered(row_rect) {
+                    } else if pos == self.modal.effective_idx() && self.is_hovered(row_rect) {
                         chip_hover_style()
                     } else if m.deprecated {
                         theme::subtle()
