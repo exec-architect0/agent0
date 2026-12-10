@@ -364,6 +364,7 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
         tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
 
+    #[allow(clippy::type_complexity)]
     let (statuses, group_label, monitor_label, failures_label): (
         Vec<(String, String, AgentStatus)>,
         String,

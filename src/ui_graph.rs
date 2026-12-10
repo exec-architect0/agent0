@@ -1308,9 +1308,9 @@ pub fn layout_graph3_aligned(entries: &[SubtreeEntry]) -> GraphLayout3 {
     layout
 }
 
-/// Flat v3 helpers re-exported for the TUI integrator, so it can depend
-/// on `crate::ui_graph::v3::{aligned_child_x, layout_graph3_aligned}`
-/// without touching the plain `layout_graph3` surface.
+/// Flat v3 helpers used by the TUI integrator via
+/// `crate::ui_graph::{aligned_child_x, layout_graph3_aligned}`.
+#[allow(unused_imports)]
 pub mod v3 {
     pub use super::{aligned_child_x, layout_graph3_aligned};
 }
