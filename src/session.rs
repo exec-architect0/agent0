@@ -1137,7 +1137,7 @@ fn execute_todo_write(runner: &crate::agent::Runner, arguments: &Value, root: &P
     }
 }
 
-fn execute_session_search(arguments: &Value, root: &Path) -> String {
+fn execute_session_search(arguments: &Value, root: &Path, reg: &crate::agent::Registry) -> String {
     let query = arguments
         .get("query")
         .and_then(|v| v.as_str())
@@ -1150,7 +1150,14 @@ fn execute_session_search(arguments: &Value, root: &Path) -> String {
         return format!("no session events matching {query:?}");
     }
     hits.iter()
-        .map(|h| format!("[{} seq={}] {}", h.agent_id, h.seq, h.snippet))
+        .map(|h| {
+            format!(
+                "[{} seq={}] {}",
+                crate::agent::display_named(reg, &h.agent_id),
+                h.seq,
+                h.snippet
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1192,7 +1199,7 @@ fn execute_session_event_read(
     }
 }
 
-fn execute_list_sessions(root: &Path) -> String {
+fn execute_list_sessions(root: &Path, reg: &crate::agent::Registry) -> String {
     let sessions = list_sessions(root);
     if sessions.is_empty() {
         return "(no sessions)".to_string();
@@ -1202,7 +1209,9 @@ fn execute_list_sessions(root: &Path) -> String {
         .map(|s| {
             format!(
                 "{}: {} events, updated {}ms",
-                s.agent_id, s.event_count, s.updated_ms
+                crate::agent::display_named(reg, &s.agent_id),
+                s.event_count,
+                s.updated_ms
             )
         })
         .collect::<Vec<_>>()
@@ -1220,9 +1229,20 @@ pub async fn execute(
     let root = crate::agent::notebook_root();
     match call.name.as_str() {
         "todo_write" => Some(execute_todo_write(runner, &call.arguments, &root)),
-        "session_search" => Some(execute_session_search(&call.arguments, &root)),
+        "session_search" | "list_sessions" => {
+            // Naming snapshot for display labels; raw ids stay in
+            // `agent::display_named` parentheticals for follow-up reads.
+            let reg = {
+                let guard = runner.registry.lock().await;
+                guard.clone()
+            };
+            if call.name == "session_search" {
+                Some(execute_session_search(&call.arguments, &root, &reg))
+            } else {
+                Some(execute_list_sessions(&root, &reg))
+            }
+        }
         "session_event_read" => Some(execute_session_event_read(runner, &call.arguments, &root)),
-        "list_sessions" => Some(execute_list_sessions(&root)),
         _ => None,
     }
 }

@@ -2,12 +2,13 @@
 //! job group, wait for them, and collect a numbered summary. Two entry modes:
 //!
 //! - `tasks` mode (`run_tasks`): the model supplies an explicit task list.
-//!   One job group is created for the whole workflow (Monitor auto-created
-//!   for >= 2 peers), each task is spawned with `spawn_subagent`, and the
-//!   workflow polls registry statuses until every spawned peer is terminal
-//!   (COMPLETED/STOPPED/ARCHIVED), the caller interrupts, or 600s elapse.
-//!   Completion of the last peer also marks the group COMPLETED and wakes the
-//!   Monitor for wrap-up (existing `agent` behavior, fine).
+//!   Routing goes through `agent::delegate_flow` (Monitor alignment +
+//!   assignment collection + per-peer spawn on each peer's own interrupt
+//!   channel — no private spawn loop here). Peer ids are recovered by
+//!   diffing the registry around the `delegate_flow` call (structure,
+//!   not summary-text parsing), and the workflow polls registry statuses
+//!   until every spawned peer is terminal (`AgentStatus::is_terminal`,
+//!   which includes Killed), the caller interrupts, or 600s elapse.
 //! - `script` mode (`run_script`): a JavaScript program (see `crate::ptc`)
 //!   drives everything. Convention inside scripts:
 //!   `await subagent("prompt")` spawns one delegated sub-agent and resolves
@@ -15,17 +16,17 @@
 //!   `await call("delegate", {task, peer_tasks, reason})` does the same
 //!   explicitly. Use `tasks` mode when the workflow must wait and summarize.
 //!
-//! Spawn-cap note: `spawn_subagent` backgrounds each peer immediately, so
-//! peers themselves run concurrently regardless; the cap of 4 bounds the
-//! spawn burst (chunked spawning with a yield between batches), which
-//! avoids a thundering herd of notebook opens + registry saves.
+//! Worktree note: `run_tasks` asks `delegate_flow` for worktree isolation.
+//! In a non-git cwd the worktree preflight fails; that single failure mode
+//! is retried once without isolation (noted in the summary) instead of
+//! failing the whole workflow.
 //!
 //! Integration (main/tools wiring): add `"workflow"` to
 //! `tools::REASON_REQUIRED`, spread `tool_definitions()` into the tool list,
 //! and route `workflow` calls to `execute` (which returns `None` for any
 //! other tool name so the router can fall through).
 
-use crate::agent::{spawn_subagent, AgentStatus, Runner};
+use crate::agent::{delegate_flow, AgentStatus, DelegateRequest, Runner};
 use crate::config::truncate;
 use crate::notebook::Notebook;
 use crate::provider::{ToolCall, ToolDef};
@@ -36,7 +37,6 @@ use std::time::{Duration, Instant};
 /// Tools defined by this module that require a non-empty `reason`.
 pub const REASON_TOOLS: &[&str] = &["workflow"];
 
-const MAX_SPAWN_BATCH: usize = 4;
 const POLL_INTERVAL_MS: u64 = 500;
 const WAIT_BUDGET_MS: u64 = 600_000;
 const NOTEBOOK_TAIL_CELLS: usize = 3;
@@ -139,11 +139,60 @@ pub fn parse_tasks(args: &Value) -> Result<Vec<WorkflowTask>, String> {
     Ok(out)
 }
 
-fn is_terminal(status: AgentStatus) -> bool {
-    matches!(
-        status,
-        AgentStatus::Completed | AgentStatus::Stopped | AgentStatus::Archived
-    )
+/// Numeric suffix of an `agent-<n>` / `group-<n>` id (creation order),
+/// 0 when the id has no trailing digits.
+fn numeric_suffix(id: &str) -> u64 {
+    let digits: String = id
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// True when a `delegate_flow` error is the non-git worktree-preflight
+/// failure (the one failure `run_tasks` retries without isolation).
+fn is_non_git_worktree_preflight(err: &str) -> bool {
+    if !err.contains("worktree preflight") {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not a git")
+        || lower.contains("not a git repository")
+        || lower.contains("not a work tree")
+}
+
+/// Every `agent-<digits>` id mentioned in `text`, first-appearance order.
+fn extract_agent_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("agent-") {
+        let after = &rest[pos + "agent-".len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            rest = after;
+            continue;
+        }
+        let id = format!("agent-{digits}");
+        if !out.contains(&id) {
+            out.push(id);
+        }
+        rest = &after[digits.len()..];
+    }
+    out
+}
+
+/// Peer ids `delegate_flow` reported as spawn failures (its summary's
+/// `spawn failures:` section). Those peers were created but never
+/// spawned, so the wait loop must treat them as done, not Running.
+fn spawn_failure_ids(summary: &str) -> HashSet<String> {
+    match summary.find("spawn failures:") {
+        Some(pos) => extract_agent_ids(&summary[pos..]).into_iter().collect(),
+        None => HashSet::new(),
+    }
 }
 
 /// Run all tasks concurrently as peers of one job group, wait for completion,
@@ -154,59 +203,135 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
     }
     let prompts: Vec<String> = tasks.iter().map(|t| t.prompt.clone()).collect();
 
-    let (gid, monitor, peers) = {
-        let mut reg = runner.registry.lock().await;
-        reg.create_job_group(
-            &runner.agent_id,
-            "workflow",
-            &prompts,
-            &[],
-            true,
-            &runner.cwd,
+    // Snapshot registry ids before the call: peer/group recovery after
+    // `delegate_flow` is a structural diff, not summary-text parsing.
+    let (before_agents, before_groups): (HashSet<String>, HashSet<String>) = {
+        let reg = runner.registry.lock().await;
+        (
+            reg.agents.keys().cloned().collect(),
+            reg.groups.keys().cloned().collect(),
         )
-        .map_err(|e| format!("workflow: create_job_group failed: {e}"))?
     };
-
-    // Spawn peers in batches of MAX_SPAWN_BATCH (see module spawn-cap note).
-    let mut spawned: HashSet<String> = HashSet::new();
-    let mut failures: Vec<String> = Vec::new();
-    let mut batch_start = 0;
-    while batch_start < peers.len() {
-        let batch_end = (batch_start + MAX_SPAWN_BATCH).min(peers.len());
-        for i in batch_start..batch_end {
-            let pid = &peers[i];
-            let agent_cwd = {
-                let reg = runner.registry.lock().await;
-                reg.agents
-                    .get(pid)
-                    .map(|a| std::path::PathBuf::from(&a.cwd))
-                    .unwrap_or_else(|| runner.cwd.clone())
-            };
-            match spawn_subagent(
-                &runner.agent_id,
-                &prompts[i],
-                agent_cwd,
-                runner.provider.clone(),
-                runner.config.clone(),
-                runner.registry.clone(),
-                runner.board.clone(),
-                runner.interrupt.clone(),
-                runner.system_prompt.clone(),
-                pid.clone(),
-            ) {
-                Ok(_) => {
-                    spawned.insert(pid.clone());
-                }
-                Err(e) => failures.push(format!("{pid}: {e}")),
+    let goal = prompts.join("\n\n");
+    let mut worktree_note = String::new();
+    let summary = match delegate_flow(
+        runner,
+        DelegateRequest {
+            goal: goal.clone(),
+            agents: tasks.len(),
+            peer_tasks: prompts.clone(),
+            disjoint_paths: vec![],
+            worktree_isolated: true,
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) if is_non_git_worktree_preflight(&e) => {
+            // Non-git cwd: retry once without worktree isolation rather
+            // than failing the whole workflow at the preflight.
+            worktree_note =
+                "\nworktree preflight failed in non-git cwd; retried without worktree isolation"
+                    .to_string();
+            match delegate_flow(
+                runner,
+                DelegateRequest {
+                    goal,
+                    agents: tasks.len(),
+                    peer_tasks: prompts.clone(),
+                    disjoint_paths: vec![],
+                    worktree_isolated: false,
+                },
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e2) => return Err(format!("workflow: {e2}")),
             }
         }
-        batch_start = batch_end;
-        tokio::task::yield_now().await;
-    }
-    if spawned.is_empty() {
+        Err(e) => return Err(format!("workflow: {e}")),
+    };
+
+    // Diff after the call: new non-monitor agents whose parent is the
+    // caller at the peer level, plus the new job group (its `peers`
+    // order is the prompt order).
+    let (gid, monitor, peers): (String, Option<String>, Vec<String>) = {
+        let reg = runner.registry.lock().await;
+        let parent_level = reg
+            .agents
+            .get(&runner.agent_id)
+            .map(|a| a.level)
+            .unwrap_or(0);
+        let mut new_groups: Vec<&crate::agent::JobGroup> = reg
+            .groups
+            .values()
+            .filter(|g| !before_groups.contains(&g.id) && g.parent_agent == runner.agent_id)
+            .collect();
+        new_groups.sort_by(|a, b| {
+            numeric_suffix(&a.id)
+                .cmp(&numeric_suffix(&b.id))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let group = new_groups.into_iter().next();
+        let mut diff: Vec<String> = reg
+            .agents
+            .values()
+            .filter(|a| {
+                !before_agents.contains(&a.id)
+                    && a.parent.as_deref() == Some(runner.agent_id.as_str())
+                    && !a.is_monitor
+                    && a.level == parent_level + 1
+            })
+            .map(|a| a.id.clone())
+            .collect();
+        diff.sort_by(|a, b| {
+            numeric_suffix(a)
+                .cmp(&numeric_suffix(b))
+                .then_with(|| a.cmp(b))
+        });
+        let peers = match &group {
+            Some(g) if !g.peers.is_empty() && g.peers.iter().all(|p| diff.contains(p)) => {
+                g.peers.clone()
+            }
+            _ => diff,
+        };
+        let gid = group
+            .map(|g| g.id.clone())
+            .unwrap_or_else(|| "unknown".to_string());
+        let monitor = group.and_then(|g| g.monitor.clone());
+        (gid, monitor, peers)
+    };
+    if peers.is_empty() {
         return Err(format!(
-            "workflow: all sub-agents failed to spawn (group {gid}): {}",
-            failures.join("; ")
+            "workflow: delegate_flow created no peers: {summary}"
+        ));
+    }
+    let failed_ids = spawn_failure_ids(&summary);
+    let spawned: HashSet<String> = peers
+        .iter()
+        .filter(|p| !failed_ids.contains(*p))
+        .cloned()
+        .collect();
+    let mut failures: Vec<String> = failed_ids.into_iter().collect();
+    failures.sort_by(|a, b| {
+        numeric_suffix(a)
+            .cmp(&numeric_suffix(b))
+            .then_with(|| a.cmp(b))
+    });
+    if spawned.is_empty() {
+        let (group_label, failures_text) = {
+            let reg = runner.registry.lock().await;
+            let labeled: Vec<String> = failures
+                .iter()
+                .map(|f| crate::agent::display_named(&reg, f))
+                .collect();
+            (
+                crate::ui_graph::group_ordinal_label(&reg, &gid),
+                labeled.join("; "),
+            )
+        };
+        return Err(format!(
+            "workflow: all sub-agents failed to spawn ({group_label} ({gid})): {failures_text}"
         ));
     }
 
@@ -220,7 +345,7 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
             peers.iter().all(|pid| {
                 !spawned.contains(pid)
                     || match reg.agents.get(pid) {
-                        Some(a) => is_terminal(a.status),
+                        Some(a) => a.status.is_terminal(),
                         None => true,
                     }
             })
@@ -239,9 +364,14 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
         tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
     }
 
-    let statuses: Vec<(String, AgentStatus)> = {
+    let (statuses, group_label, monitor_label, failures_label): (
+        Vec<(String, String, AgentStatus)>,
+        String,
+        String,
+        Vec<String>,
+    ) = {
         let reg = runner.registry.lock().await;
-        peers
+        let statuses = peers
             .iter()
             .map(|pid| {
                 let status = reg
@@ -249,26 +379,42 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
                     .get(pid)
                     .map(|a| a.status)
                     .unwrap_or(AgentStatus::Archived);
-                (pid.clone(), status)
+                (pid.clone(), crate::agent::display_named(&reg, pid), status)
             })
-            .collect()
+            .collect();
+        let group_label = format!(
+            "{} ({gid})",
+            crate::ui_graph::group_ordinal_label(&reg, &gid)
+        );
+        let monitor_label = monitor
+            .as_deref()
+            .map(|m| crate::agent::display_named(&reg, m))
+            .unwrap_or_else(|| "(none)".to_string());
+        let failures_label: Vec<String> = failures
+            .iter()
+            .map(|f| crate::agent::display_named(&reg, f))
+            .collect();
+        (statuses, group_label, monitor_label, failures_label)
     };
     let finished = peers.iter().filter(|pid| !spawned.contains(*pid)).count()
         + statuses
             .iter()
-            .filter(|(pid, status)| spawned.contains(pid) && is_terminal(*status))
+            .filter(|(pid, _, status)| spawned.contains(pid) && status.is_terminal())
             .count();
 
     let mut out = format!(
-        "workflow group {gid}: {finished}/{} peers finished{}\nmonitor: {}",
+        "workflow group {group_label}: {finished}/{} peers finished{}\nmonitor: {monitor_label}",
         peers.len(),
         wait_note.unwrap_or_default(),
-        monitor.as_deref().unwrap_or("(none)"),
     );
     if !failures.is_empty() {
-        out.push_str(&format!("\nspawn failures: {}", failures.join("; ")));
+        out.push_str(&format!("\nspawn failures: {}", failures_label.join("; ")));
     }
-    for (i, (pid, status)) in statuses.iter().enumerate() {
+    out.push_str(&format!("\ndelegate: {summary}"));
+    if !worktree_note.is_empty() {
+        out.push_str(&worktree_note);
+    }
+    for (i, (pid, peer_label, status)) in statuses.iter().enumerate() {
         let label = tasks
             .get(i)
             .and_then(|t| t.label.clone())
@@ -277,7 +423,7 @@ pub async fn run_tasks(runner: &Runner, tasks: &[WorkflowTask]) -> Result<String
             "\n\n--- {}. {} [{}] ({})\n",
             i + 1,
             label,
-            pid,
+            peer_label,
             status.label()
         ));
         if !spawned.contains(pid) {
@@ -414,6 +560,37 @@ mod tests {
             arguments: json!({}),
         };
         assert!(execute(&runner, &call).await.is_none());
+    }
+
+    #[test]
+    fn terminal_status_includes_killed() {
+        assert!(AgentStatus::Killed.is_terminal());
+        assert!(AgentStatus::Completed.is_terminal());
+        assert!(AgentStatus::Stopped.is_terminal());
+        assert!(AgentStatus::Archived.is_terminal());
+        assert!(!AgentStatus::Running.is_terminal());
+        assert!(!AgentStatus::Paused.is_terminal());
+        assert!(!AgentStatus::SleepingMonitor.is_terminal());
+    }
+
+    #[test]
+    fn non_git_worktree_preflight_detection() {
+        let err = "delegate: worktree preflight failed for peer agent-9: \
+            git worktree add failed: fatal: not a git repository (or any of the parent directories): .git";
+        assert!(is_non_git_worktree_preflight(err));
+        assert!(!is_non_git_worktree_preflight(
+            "delegate: worktree preflight failed for peer agent-9: permission denied"
+        ));
+        assert!(!is_non_git_worktree_preflight("delegate: interrupted"));
+    }
+
+    #[test]
+    fn spawn_failure_ids_extracts_from_summary_section() {
+        let summary = "job group group-7 RUNNING\npeers: L1G1A1 (agent-51), L1G1A2 (agent-52)\nspawn failures: L1G1A2 (agent-52): boom";
+        let ids = spawn_failure_ids(summary);
+        assert!(ids.contains("agent-52"), "{ids:?}");
+        assert!(!ids.contains("agent-51"), "{ids:?}");
+        assert!(spawn_failure_ids("no failures here").is_empty());
     }
 
     #[tokio::test]

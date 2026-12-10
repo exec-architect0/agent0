@@ -77,6 +77,26 @@ pub fn clear_agent_interrupt(agent_id: &str) {
     }
 }
 
+/// Interrupt receiver for `agent_id`'s OWN registry channel
+/// (`interrupt_sender_for(agent_id).subscribe()`).
+///
+/// Every long-lived `Runner` must use this — in particular the main-chat
+/// Runner (constructed in `tui.rs`) and the SDK `LiveSession` runner
+/// (`sdk.rs`) — instead of a private `watch::channel(false)`. Kill /
+/// pause / stop paths signal the registry channel for the agent id
+/// (see `Registry::kill_agent_in_place`, `pause_agent`, `stop_agent`);
+/// a runner subscribed to a private channel never sees those signals,
+/// so its provider-call `tokio::select!` cannot abort mid-call.
+///
+/// This helper only subscribes; it does NOT clear a latched flag.
+/// Callers starting a fresh turn must call `clear_agent_interrupt`
+/// first (a paused/killed agent's
+/// latch would otherwise abort the new turn at its first step check).
+/// `spawn_subagent_streaming` already clears on spawn for sub-agents.
+pub fn runner_interrupt(agent_id: &str) -> watch::Receiver<bool> {
+    interrupt_sender_for(agent_id).subscribe()
+}
+
 // ---------------- Registry: agents + job groups ----------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,10 +413,24 @@ impl Registry {
             .agents
             .get_mut(id)
             .ok_or_else(|| anyhow!("no agent {id}"))?;
+        // Terminal guard (like kill/complete): pause must never overwrite
+        // a finished Completed/Killed agent.
+        if matches!(a.status, AgentStatus::Completed | AgentStatus::Killed) {
+            let label = a.status.label();
+            return Ok(format!(
+                "agent {id} already terminal ({label}) (pause no-op)"
+            ));
+        }
         a.status = AgentStatus::Paused;
         a.paused_mid_run = true;
         a.last_activity_unix = now_unix();
         self.save()?;
+        // Signal the agent's own interrupt channel so a live runner aborts
+        // its in-flight provider call at the next select point, not only at
+        // the next step boundary. Latch via `interrupt_sender_for` (like
+        // kill) so receivers subscribed later also see it; spawn paths
+        // clear it on (re)spawn.
+        interrupt_sender_for(id).send_modify(|v| *v = true);
         Ok(format!(
             "agent {id} PAUSED (mid-run state preserved; Wake resumes in place)"
         ))
@@ -406,9 +440,17 @@ impl Registry {
             .agents
             .get_mut(id)
             .ok_or_else(|| anyhow!("no agent {id}"))?;
+        if matches!(a.status, AgentStatus::Completed | AgentStatus::Killed) {
+            let label = a.status.label();
+            return Ok(format!(
+                "agent {id} already terminal ({label}) (stop no-op)"
+            ));
+        }
         a.status = AgentStatus::Stopped;
         a.paused_mid_run = false;
         self.save()?;
+        // See pause_agent: latch the agent's own interrupt channel.
+        interrupt_sender_for(id).send_modify(|v| *v = true);
         Ok(format!("agent {id} STOPPED"))
     }
     pub fn archive_agent(&mut self, id: &str) -> Result<String> {
@@ -416,8 +458,16 @@ impl Registry {
             .agents
             .get_mut(id)
             .ok_or_else(|| anyhow!("no agent {id}"))?;
+        if matches!(a.status, AgentStatus::Completed | AgentStatus::Killed) {
+            let label = a.status.label();
+            return Ok(format!(
+                "agent {id} already terminal ({label}) (archive no-op)"
+            ));
+        }
         a.status = AgentStatus::Archived;
         self.save()?;
+        // Same mid-provider-call abort as pause/stop.
+        interrupt_sender_for(id).send_modify(|v| *v = true);
         Ok(format!("agent {id} ARCHIVED (notebook preserved on disk)"))
     }
     pub fn complete_agent(&mut self, id: &str) -> Result<String> {
@@ -425,10 +475,24 @@ impl Registry {
             .agents
             .get_mut(id)
             .ok_or_else(|| anyhow!("no agent {id}"))?;
+        // Funnel guard: a Killed agent is dead — completion paths (spawn
+        // Ok branch, main/TUI root settle) must never resurrect it to
+        // Completed, even if a caller forgot its own Running-only check.
+        if a.status == AgentStatus::Killed {
+            return Ok(format!("agent {id} already KILLED (complete no-op)"));
+        }
+        if a.status == AgentStatus::Completed {
+            return Ok(format!("agent {id} already COMPLETED"));
+        }
         a.status = AgentStatus::Completed;
         a.paused_mid_run = false;
         self.save()?;
         Ok(format!("agent {id} COMPLETED"))
+    }
+
+    /// Method form of the free [`mark_running`] (start-of-turn Running set).
+    pub fn mark_running(&mut self, id: &str) -> bool {
+        mark_running(self, id)
     }
 
     /// Kill transition without persisting (group/revert callers save once).
@@ -445,8 +509,12 @@ impl Registry {
         a.paused_mid_run = false;
         a.last_activity_unix = now_unix();
         // Stop the live runner (if any) on its own channel. Central here so
-        // kill_agent, kill_group and revert descendants all signal.
-        signal_agent_interrupt(id);
+        // kill_agent, kill_group and revert descendants all signal. Use
+        // `interrupt_sender_for` (not plain `signal_agent_interrupt`) so the
+        // latch is set even when the runner has not registered yet (e.g. a
+        // peer killed during delegate monitor-alignment, before spawn):
+        // the entry then exists for any later subscriber.
+        interrupt_sender_for(id).send_modify(|v| *v = true);
         true
     }
 
@@ -529,6 +597,12 @@ impl Registry {
                 .ok_or_else(|| anyhow!("no agent {id}"))?;
             if a.status == AgentStatus::Running {
                 anyhow::bail!("agent {id} is already RUNNING (wake would double-spawn its runner)");
+            }
+            if a.status == AgentStatus::Killed {
+                // Dead is dead: a killed agent can never be woken/resumed.
+                // (Previously this flipped Killed -> Running and the spawn
+                // cleared its interrupt, resurrecting the sub-agent.)
+                anyhow::bail!("agent {id} is KILLED (dead agents cannot be woken)");
             }
             let parent_completed = match &a.parent {
                 Some(pid) => self
@@ -666,6 +740,58 @@ impl Registry {
     pub fn monitor_of(&self, agent_id: &str) -> Option<String> {
         let gid = self.agents.get(agent_id)?.job_group.clone()?;
         self.groups.get(&gid)?.monitor.clone()
+    }
+}
+
+/// Start-of-turn transition to `Running` for `id`: sets `Running`
+/// (clearing `paused_mid_run`, touching activity, persisting) unless the
+/// agent is terminal `Completed`/`Killed` (or unknown), in which case it
+/// is left unchanged. Returns true when the agent is now `Running`.
+///
+/// Main/TUI turn starters should call this instead of flipping status
+/// inline: it is the single funnel that keeps a Completed/Killed root
+/// from being resurrected to Running at turn start.
+pub fn mark_running(reg: &mut Registry, id: &str) -> bool {
+    let Some(a) = reg.agents.get_mut(id) else {
+        return false;
+    };
+    if matches!(a.status, AgentStatus::Completed | AgentStatus::Killed) {
+        return false;
+    }
+    a.status = AgentStatus::Running;
+    a.paused_mid_run = false;
+    a.last_activity_unix = now_unix();
+    let _ = reg.save();
+    true
+}
+
+/// Model-visible agent reference: `display_full` primary (`L1G1A1`), raw
+/// id in parens once for tooling (`L1G1A1 (agent-96)`). Falls back to the
+/// raw id alone when the agent is unknown (`L?G?A?`).
+pub fn display_named(reg: &Registry, agent_id: &str) -> String {
+    let full = crate::ui_graph::display_full(reg, agent_id);
+    if full == "L?G?A?" {
+        agent_id.to_string()
+    } else {
+        format!("{full} ({agent_id})")
+    }
+}
+
+/// Snapshot of `id -> display_full` for every registered agent. Callers
+/// take this BEFORE locking the board (lock order registry -> board).
+pub fn display_name_map(reg: &Registry) -> HashMap<String, String> {
+    reg.agents
+        .keys()
+        .map(|id| (id.clone(), crate::ui_graph::display_full(reg, id)))
+        .collect()
+}
+
+/// `display_full (raw-id)` from a [`display_name_map`] snapshot (raw id
+/// alone when the id is absent from the snapshot).
+pub fn named_from_map(names: &HashMap<String, String>, agent_id: &str) -> String {
+    match names.get(agent_id) {
+        Some(full) if full != "L?G?A?" => format!("{full} ({agent_id})"),
+        _ => agent_id.to_string(),
     }
 }
 
@@ -1100,10 +1226,11 @@ impl MessageBoard {
         };
         let label = match &msg.routed_via {
             Some(via) => format!(
-                "queued for {via} (routed via monitor/parent; original target {})",
-                to
+                "queued for {} (routed via monitor/parent; original target {})",
+                display_named(reg, via),
+                display_named(reg, to)
             ),
-            None => format!("queued for {}", effective_to),
+            None => format!("queued for {}", display_named(reg, &effective_to)),
         };
         self.messages.push(msg);
         self.save()?;
@@ -1120,7 +1247,20 @@ impl MessageBoard {
     }
 
     /// Drain pending messages for `agent_id` (run-then-deliver point).
+    /// Headers carry raw ids; model-visible callers should prefer
+    /// [`Self::deliver_pending_named`].
     pub fn deliver_pending(&mut self, agent_id: &str) -> String {
+        self.deliver_pending_named(agent_id, &HashMap::new())
+    }
+
+    /// Like [`Self::deliver_pending`] but headers use display labels from
+    /// `names` (`L1G1A1 (agent-96)`) when present. Snapshot `names` from
+    /// the registry BEFORE taking the board lock (registry -> board).
+    pub fn deliver_pending_named(
+        &mut self,
+        agent_id: &str,
+        names: &HashMap<String, String>,
+    ) -> String {
         let mut lines = Vec::new();
         for m in self
             .messages
@@ -1129,16 +1269,20 @@ impl MessageBoard {
         {
             m.delivered = true;
             let via = match &m.routed_via {
-                Some(v) => format!(" (via {v})"),
+                Some(v) => format!(" (via {})", named_from_map(names, v)),
                 None => String::new(),
             };
             let intended = match &m.original_to {
-                Some(t) => format!(" (intended for {t})"),
+                Some(t) => format!(" (intended for {})", named_from_map(names, t)),
                 None => String::new(),
             };
             lines.push(format!(
                 "[board from {} to {}] {}{}{}",
-                m.from, m.to, via, intended, m.body
+                named_from_map(names, &m.from),
+                named_from_map(names, &m.to),
+                via,
+                intended,
+                m.body
             ));
         }
         if !lines.is_empty() {
@@ -1257,8 +1401,17 @@ fn ancestor_chain_contains(
 ///   render superseded cells as `[superseded by revert exec N]` instead.
 /// - Job groups spawned by superseded `delegate` cells (group ids recovered
 ///   from their command summary / output preview) are killed via
-///   [`Registry::kill_group`]; any agent whose ancestor chain contains a
-///   killed agent is killed too. The revert target itself is never killed.
+///   [`Registry::kill_group`]; any agent whose ancestor chain contains an
+///   agent killed *in this revert* (scoped: not every agent ever killed
+///   in the registry) is killed too. Independently of group-id parsing,
+///   any descendant of the revert target created at-or-after the earliest
+///   superseded cell is killed as well — it was spawned by the superseded
+///   lineage. The cell instant is millisecond-precise
+///   (`Cell.created_ms`, falling back to `created_unix * 1000`); agents
+///   only carry `created_unix` seconds, compared as `created_unix * 1000`
+///   against that instant. All kills go through `kill_agent_in_place`,
+///   which signals each agent's own interrupt channel so live runners
+///   actually stop. The revert target itself is never killed.
 /// - The target's parent and group monitor (snapshot before the kills) are
 ///   notified on the board from `agent_id`.
 ///
@@ -1273,16 +1426,14 @@ pub fn revert_from(
     from_exec: u64,
 ) -> Result<String> {
     // Snapshot routing/display facts before any kill transitions.
+    // Display is the canonical `display_full` label (model-visible board
+    // bodies must not lead with the raw `agent-NNN` id).
     let (display, parent, monitor) = {
         let a = reg
             .agents
             .get(agent_id)
             .ok_or_else(|| anyhow!("no agent {agent_id}"))?;
-        let display = if a.title.trim().is_empty() {
-            agent_id.to_string()
-        } else {
-            a.title.clone()
-        };
+        let display = display_named(reg, agent_id);
         (display, a.parent.clone(), reg.monitor_of(agent_id))
     };
     let mut recipients: Vec<String> = Vec::new();
@@ -1303,6 +1454,23 @@ pub fn revert_from(
         .filter(|c| c.exec_id >= from_exec)
         .map(|c| c.exec_id)
         .collect();
+    // Earliest superseded cell instant in milliseconds (`created_ms`,
+    // falling back to legacy `created_unix * 1000`): descendants of the
+    // revert target created at-or-after this point were spawned by the
+    // superseded lineage and die with it, even when no `group-<n>` token
+    // survives in cell text.
+    let earliest_superseded_ms: Option<u64> = nb
+        .cells
+        .iter()
+        .filter(|c| c.exec_id >= from_exec)
+        .map(|c| {
+            if c.created_ms > 0 {
+                c.created_ms
+            } else {
+                c.created_unix.saturating_mul(1000)
+            }
+        })
+        .min();
     let mut killed_groups: Vec<String> = Vec::new();
     for c in nb
         .cells
@@ -1337,30 +1505,98 @@ pub fn revert_from(
     drop(nb);
 
     // Kill exactly the listed groups that still exist (missing groups are
-    // skipped, never fatal to the revert).
+    // skipped, never fatal to the revert). Track ONLY the agents this
+    // revert actually transitions to Killed (`killed_this`): scoping the
+    // descendant ground to this revert's kills keeps previously-killed
+    // unrelated agents (and their descendants) out of the revert.
+    let mut killed_this: std::collections::HashSet<String> = std::collections::HashSet::new();
     for gid in &killed_groups {
-        if reg.groups.contains_key(gid) {
-            let _ = reg.kill_group(gid);
+        let members: Vec<String> = match reg.groups.get(gid) {
+            Some(g) => {
+                let mut m: Vec<String> = Vec::new();
+                if let Some(mid) = &g.monitor {
+                    m.push(mid.clone());
+                }
+                for p in &g.peers {
+                    if !m.contains(p) {
+                        m.push(p.clone());
+                    }
+                }
+                m
+            }
+            None => continue,
+        };
+        let killed_before: std::collections::HashSet<String> = members
+            .iter()
+            .filter(|id| {
+                reg.agents
+                    .get(*id)
+                    .map(|a| a.status == AgentStatus::Killed)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let _ = reg.kill_group(gid);
+        for id in members {
+            if !killed_before.contains(&id)
+                && reg
+                    .agents
+                    .get(&id)
+                    .map(|a| a.status == AgentStatus::Killed)
+                    .unwrap_or(false)
+            {
+                killed_this.insert(id);
+            }
         }
     }
-    // Descendants of any killed agent (parent-chain membership) die too.
-    let killed_set: std::collections::HashSet<String> = reg
-        .agents
-        .iter()
-        .filter(|(_, a)| a.status == AgentStatus::Killed)
-        .map(|(id, _)| id.clone())
-        .collect();
     let mut killed_descendants: Vec<String> = Vec::new();
-    if !killed_set.is_empty() {
-        let candidates: Vec<String> = reg.agents.keys().cloned().collect();
-        for cand in candidates {
-            if cand == agent_id || killed_set.contains(&cand) {
-                continue;
+    {
+        let target_set: std::collections::HashSet<String> =
+            [agent_id.to_string()].into_iter().collect();
+        // Fixed-point passes: descendants killed in pass N join the scoped
+        // root set, so their own descendants die in pass N+1 even when
+        // they predate the revert point.
+        loop {
+            let mut progress = false;
+            let candidates: Vec<String> = reg.agents.keys().cloned().collect();
+            for cand in candidates {
+                if cand == agent_id || killed_this.contains(&cand) {
+                    continue;
+                }
+                // Two kill grounds, both through the kill funnel (which
+                // signals the agent's own interrupt channel):
+                // 1. descendant of an agent killed in THIS revert (scoped
+                //    `killed_this`, expanded as descendants die);
+                // 2. descendant of the revert target whose creation is
+                //    at-or-after the earliest superseded cell instant:
+                //    agents carry `created_unix` seconds, compared as
+                //    `created_unix * 1000` >= the cell's `created_ms`
+                //    (fallback `created_unix * 1000`).
+                let spawned_after_point = earliest_superseded_ms.is_some_and(|earliest| {
+                    reg.agents
+                        .get(&cand)
+                        .map(|a| a.created_unix.saturating_mul(1000) >= earliest)
+                        .unwrap_or(false)
+                }) && ancestor_chain_contains(reg, &cand, &target_set);
+                if (ancestor_chain_contains(reg, &cand, &killed_this) || spawned_after_point)
+                    && reg.kill_agent_in_place(&cand)
+                {
+                    killed_this.insert(cand.clone());
+                    killed_descendants.push(cand);
+                    progress = true;
+                }
             }
-            // kill_agent_in_place signals the agent's own interrupt channel.
-            if ancestor_chain_contains(reg, &cand, &killed_set) && reg.kill_agent_in_place(&cand) {
-                killed_descendants.push(cand);
+            if !progress {
+                break;
             }
+        }
+        // Keep group states consistent for groups that lost members here.
+        let affected_groups: std::collections::HashSet<String> = killed_descendants
+            .iter()
+            .filter_map(|id| reg.agents.get(id).and_then(|a| a.job_group.clone()))
+            .collect();
+        for gid in affected_groups {
+            recompute_group_state(reg, &gid);
         }
     }
     reg.save()?;
@@ -1384,7 +1620,7 @@ pub fn revert_from(
     }
 
     Ok(format!(
-        "reverted {agent_id} from exec {from_exec} (marker exec {marker_exec}); superseded execs [{}]; killed groups [{}]; killed descendants [{}]",
+        "reverted {display} from exec {from_exec} (marker exec {marker_exec}); superseded execs [{}]; killed groups [{}]; killed descendants [{}]",
         superseded
             .iter()
             .map(u64::to_string)
@@ -1461,6 +1697,13 @@ impl Runner {
         history.iter().map(|m| m.estimate_tokens() + 4).sum()
     }
 
+    /// Display-name snapshot for board delivery headers. Registry lock is
+    /// taken and dropped BEFORE any board lock (registry -> board order).
+    async fn board_name_map(&self) -> HashMap<String, String> {
+        let reg = self.registry.lock().await;
+        display_name_map(&reg)
+    }
+
     /// G5: at the watermark, give the model one tool-less call to state
     /// exactly where things stand, so the compaction handoff is grounded.
     pub async fn stabilize(&self, history: &mut Vec<ChatMessage>) {
@@ -1532,16 +1775,16 @@ impl Runner {
                 if let Some(a) = reg.agents.get(&self.agent_id) {
                     match a.status {
                         AgentStatus::Paused => {
-                            return Err(anyhow!("agent {} is PAUSED", self.agent_id))
+                            return Err(anyhow!("agent {} is PAUSED", self.agent_id));
                         }
                         AgentStatus::Stopped => {
-                            return Err(anyhow!("agent {} is STOPPED", self.agent_id))
+                            return Err(anyhow!("agent {} is STOPPED", self.agent_id));
                         }
                         AgentStatus::Archived => {
-                            return Err(anyhow!("agent {} is ARCHIVED", self.agent_id))
+                            return Err(anyhow!("agent {} is ARCHIVED", self.agent_id));
                         }
                         AgentStatus::Killed => {
-                            return Err(anyhow!("agent {} is KILLED", self.agent_id))
+                            return Err(anyhow!("agent {} is KILLED", self.agent_id));
                         }
                         _ => {}
                     }
@@ -1552,19 +1795,19 @@ impl Runner {
                                     return Err(anyhow!(
                                         "agent {} group {gid} is STOPPED",
                                         self.agent_id
-                                    ))
+                                    ));
                                 }
                                 JobGroupState::Archived => {
                                     return Err(anyhow!(
                                         "agent {} group {gid} is ARCHIVED",
                                         self.agent_id
-                                    ))
+                                    ));
                                 }
                                 JobGroupState::Killed => {
                                     return Err(anyhow!(
                                         "agent {} group {gid} is KILLED",
                                         self.agent_id
-                                    ))
+                                    ));
                                 }
                                 _ => {}
                             }
@@ -1666,8 +1909,9 @@ impl Runner {
                 // msg and take one more provider call (guarded so the same
                 // step cannot loop; drain marks it delivered).
                 let delivered = {
+                    let names = self.board_name_map().await;
                     let mut board = self.board.lock().await;
-                    board.deliver_pending(&self.agent_id)
+                    board.deliver_pending_named(&self.agent_id, &names)
                 };
                 if !delivered.is_empty() && !delivered_this_step {
                     delivered_this_step = true;
@@ -1738,8 +1982,9 @@ impl Runner {
                 let mut tool_text = outcome.text.clone();
                 // Run-then-deliver: queued board messages ride the next tool result.
                 let delivered = {
+                    let names = self.board_name_map().await;
                     let mut board = self.board.lock().await;
-                    board.deliver_pending(&self.agent_id)
+                    board.deliver_pending_named(&self.agent_id, &names)
                 };
                 if !delivered.is_empty() {
                     // Preserve delivered mail in the canonical notebook +
@@ -1770,7 +2015,7 @@ impl Runner {
                 // Lock order is ALWAYS registry -> board (audit deadlock fix).
                 // Only SleepingMonitor transitions fire (natural dedup), and the
                 // woken monitor gets a real runner via wake_monitor_runner.
-                let mut wakes: Vec<(String, String)> = Vec::new();
+                let mut wakes: Vec<(String, String, String)> = Vec::new();
                 {
                     let mut reg = self.registry.lock().await;
                     reg.touch(&self.agent_id);
@@ -1786,19 +2031,25 @@ impl Runner {
                                 .map(|m| m.status == AgentStatus::SleepingMonitor)
                                 .unwrap_or(false);
                             if asleep {
-                                wakes.push((sid.clone(), mid));
+                                wakes.push((
+                                    sid.clone(),
+                                    mid,
+                                    crate::ui_graph::display_full(&reg, sid),
+                                ));
                             }
                         }
                     }
                     if !wakes.is_empty() {
                         let mut board = self.board.lock().await;
-                        for (sid, mid) in &wakes {
-                            let note = format!("WATCHDOG: agent {sid} has stalled; lead woken to check boundaries/conflicts.");
+                        for (sid, mid, sid_full) in &wakes {
+                            let note = format!(
+                                "WATCHDOG: agent {sid_full} ({sid}) has stalled; lead woken to check boundaries/conflicts."
+                            );
                             let _ = board.send(sid, mid, &note, &reg);
                         }
                     }
                 }
-                for (sid, mid) in &wakes {
+                for (sid, mid, sid_full) in &wakes {
                     let _ = wake_monitor_runner(
                         self.registry.clone(),
                         self.board.clone(),
@@ -1808,7 +2059,7 @@ impl Runner {
                         self.system_prompt.clone(),
                         mid,
                         &format!(
-                            "stall watchdog: peer {sid} idle beyond {}s",
+                            "stall watchdog: peer {sid_full} ({sid}) idle beyond {}s",
                             cfg.stall_watchdog_secs
                         ),
                     )
@@ -1927,7 +2178,8 @@ pub async fn watchdog_scan(
     interrupt: watch::Receiver<bool>,
     system_prompt: String,
 ) {
-    let mut wakes: Vec<(String, String, bool)> = Vec::new(); // (peer, monitor, is_stall)
+    // (peer, monitor, is_stall, peer display_full)
+    let mut wakes: Vec<(String, String, bool, String)> = Vec::new();
     let mut seen_monitors: std::collections::HashSet<String> = std::collections::HashSet::new();
     {
         let reg = registry.lock().await;
@@ -1939,7 +2191,8 @@ pub async fn watchdog_scan(
                     .map(|m| m.status == AgentStatus::SleepingMonitor)
                     .unwrap_or(false);
                 if asleep && seen_monitors.insert(mid.clone()) {
-                    wakes.push((sid, mid, true));
+                    let sid_full = crate::ui_graph::display_full(&reg, &sid);
+                    wakes.push((sid, mid, true, sid_full));
                 }
             }
         }
@@ -1956,23 +2209,24 @@ pub async fn watchdog_scan(
                     .map(|a| a.is_monitor && a.status == AgentStatus::SleepingMonitor)
                     .unwrap_or(false);
                 if asleep && seen_monitors.insert(m.to.clone()) {
-                    wakes.push((m.from.clone(), m.to.clone(), false));
+                    let from_full = crate::ui_graph::display_full(&reg, &m.from);
+                    wakes.push((m.from.clone(), m.to.clone(), false, from_full));
                 }
             }
         }
         if !wakes.is_empty() {
             // Stall notes ride the board (reg -> board lock order held).
-            let stalled_notes: Vec<(String, String)> = wakes
+            let stalled_notes: Vec<(String, String, String)> = wakes
                 .iter()
-                .filter(|(_, _, is_stall)| *is_stall)
-                .map(|(sid, mid, _)| (sid.clone(), mid.clone()))
+                .filter(|(_, _, is_stall, _)| *is_stall)
+                .map(|(sid, mid, _, sid_full)| (sid.clone(), mid.clone(), sid_full.clone()))
                 .collect();
             let mut b = board.lock().await;
-            for (sid, mid) in &stalled_notes {
+            for (sid, mid, sid_full) in &stalled_notes {
                 // Only queue stall notes for genuine stall wakes (conflict
                 // wakes already carry their CONFLICT: mail in the prompt).
                 let note = format!(
-                    "WATCHDOG: agent {sid} has stalled; lead woken to check boundaries/conflicts."
+                    "WATCHDOG: agent {sid_full} ({sid}) has stalled; lead woken to check boundaries/conflicts."
                 );
                 if !b
                     .messages
@@ -1984,7 +2238,7 @@ pub async fn watchdog_scan(
             }
         }
     }
-    for (sid, mid, _is_stall) in &wakes {
+    for (sid, mid, _is_stall, sid_full) in &wakes {
         let _ = wake_monitor_runner(
             registry.clone(),
             board.clone(),
@@ -1993,7 +2247,7 @@ pub async fn watchdog_scan(
             interrupt.clone(),
             system_prompt.clone(),
             mid,
-            &format!("watchdog: peer {sid} stalled or CONFLICT pending (check board)"),
+            &format!("watchdog: peer {sid_full} ({sid}) stalled or CONFLICT pending (check board)"),
         )
         .await;
     }
@@ -2030,6 +2284,32 @@ pub async fn watchdog_loop(
         )
         .await;
     }
+}
+
+/// Seed history for a woken/resumed agent from its durable session log:
+/// open the log under [`notebook_root`], fold it via
+/// `SessionLog::derive_messages`, and ensure a leading system message
+/// (prepend `system_prompt` when the fold has none — runner-mirrored
+/// logs carry no system event). An empty/missing log yields a fresh
+/// `[system]` history, so fresh spawns are unaffected.
+///
+/// Used by `spawn_subagent_streaming` (which is also how
+/// [`wake_monitor_runner`] spawns): woken monitors and resumed agents
+/// restart from their prior conversation instead of a blank slate.
+/// The caller drops a trailing user message equal to the new task
+/// (the runner pushes its own copy in `run_turn`).
+pub fn wake_seed_history(agent_id: &str, system_prompt: &str) -> Vec<ChatMessage> {
+    let mut msgs = match crate::session::SessionLog::open(agent_id, &notebook_root()) {
+        Ok(log) => log.derive_messages(),
+        Err(_) => Vec::new(),
+    };
+    if msgs.is_empty() {
+        return vec![ChatMessage::system(system_prompt)];
+    }
+    if !matches!(msgs.first(), Some(m) if m.role == "system") {
+        msgs.insert(0, ChatMessage::system(system_prompt));
+    }
+    msgs
 }
 
 /// Wake a sleeping/paused Monitor/Lead with a REAL runner (audit fix:
@@ -2070,21 +2350,38 @@ pub async fn wake_monitor_runner(
     };
     // Carry pending board bodies in the wake prompt itself: a text-only
     // monitor turn never triggers run-then-deliver (which rides tool results).
+    // Name snapshot first (registry lock dropped before board lock).
     let pending_text = {
+        let names = {
+            let reg = registry.lock().await;
+            display_name_map(&reg)
+        };
         let board = board.lock().await;
         board
             .pending_for(monitor_id)
             .iter()
-            .map(|m| format!("[board from {}] {}", m.from, m.body))
+            .map(|m| {
+                format!(
+                    "[board from {}] {}",
+                    named_from_map(&names, &m.from),
+                    m.body
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
     let prompt = format!(
         "{task}\n\nYou are the Monitor/Lead. Wake reason: {reason}\n{pending_section}Board messages addressed to you are delivered with your tool results — actively check the board, inspect peer notebooks (read_slice/search_notebook via raw_log tools won't reach peers; use board_send to peers/parent instead), resolve conflicts or boundary questions, then finish your turn. You will sleep again afterwards.",
-        pending_section = if pending_text.is_empty() { String::new() } else { format!("Pending board messages:\n{pending_text}\n") }
+        pending_section = if pending_text.is_empty() {
+            String::new()
+        } else {
+            format!("Pending board messages:\n{pending_text}\n")
+        }
     );
     let _ = &interrupt; // retained for API compat; monitor uses its own channel
     let monitor_rx = interrupt_sender_for(monitor_id).subscribe();
+    // History seeding happens in `spawn_subagent_streaming`: a monitor with
+    // a prior session log wakes with `wake_seed_history`, else `[system]`.
     let spawned = spawn_subagent(
         monitor_id,
         &prompt,
@@ -2129,6 +2426,50 @@ pub struct DelegateRequest {
     pub peer_tasks: Vec<String>,
     pub disjoint_paths: Vec<String>,
     pub worktree_isolated: bool,
+}
+
+/// Pure formatter for the delegate result summary (model-visible; the
+/// delegating agent reads it and references peers by these labels).
+/// Primary labels are `display_full` forms with the raw `agent-NNN` id in
+/// parens once, e.g. `peers: L1G1A1 (agent-96), ...`. The leading
+/// `job group {gid}` token is load-bearing: `revert_from` recovers spawned
+/// group ids from superseded delegate cells by parsing `group-<digits>`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_delegate_summary(
+    gid: &str,
+    monitor: Option<(&str, &str)>,
+    spawned: &[String],
+    peers: &[String],
+    peer_fulls: &[String],
+    worktree_isolated: bool,
+    disjoint_paths: &[String],
+    assignments_sent: usize,
+    alignment_note: &str,
+    wake_note: &str,
+    failures_note: &str,
+    extra_note: &str,
+) -> String {
+    let monitor_line = match monitor {
+        Some((mid, full)) => format!("{full} ({mid})"),
+        None => "(none — single agent)".to_string(),
+    };
+    let peer_parts: Vec<String> = spawned
+        .iter()
+        .filter_map(|pid| {
+            peers.iter().position(|p| p == pid).map(|i| {
+                let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
+                format!("{full} ({pid})")
+            })
+        })
+        .collect();
+    let peers_line = if peer_parts.is_empty() {
+        "(none spawned)".to_string()
+    } else {
+        peer_parts.join(", ")
+    };
+    format!(
+        "job group {gid} RUNNING\nmonitor: {monitor_line}\npeers: {peers_line}\nworktree_isolated: {worktree_isolated} disjoint_paths: {disjoint_paths:?}\nassignments_sent: {assignments_sent}{alignment_note}{wake_note}{failures_note}{extra_note}"
+    )
 }
 
 /// Full delegate flow (tools.rs `delegate` arm delegates here; see wiring
@@ -2181,6 +2522,29 @@ pub async fn delegate_flow(
         }
     };
 
+    // Display labels snapshot once (stable now that the group exists);
+    // used by the monitor roster, peer prompts, and the summary.
+    let (monitor_full, peer_fulls) = {
+        let reg = runner.registry.lock().await;
+        (
+            monitor_id
+                .as_ref()
+                .map(|id| crate::ui_graph::display_full(&reg, id)),
+            peers
+                .iter()
+                .map(|pid| crate::ui_graph::display_full(&reg, pid))
+                .collect::<Vec<String>>(),
+        )
+    };
+    let peer_named_list: Vec<String> = peers
+        .iter()
+        .enumerate()
+        .map(|(i, pid)| {
+            let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
+            format!("{full} ({pid})")
+        })
+        .collect();
+
     // Monitor alignment FIRST (before any peer spawns): roster in its task,
     // assignment prompt as the wake reason, then await the run.
     let mut alignment_note = String::new();
@@ -2192,8 +2556,7 @@ pub async fn delegate_flow(
                 "You are the Monitor/Lead (message board coordinator) for job group {gid}. Goal: {goal}\nAgents: {peer_count}\nPeers:\n"
             );
             for (i, pid) in peers.iter().enumerate() {
-                let label = crate::ui_graph::display_label(&reg, pid);
-                let full = crate::ui_graph::display_full(&reg, pid);
+                let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
                 let slice = disjoint_paths
                     .get(i)
                     .cloned()
@@ -2202,7 +2565,7 @@ pub async fn delegate_flow(
                     .or_else(|| reg.agents.get(pid).map(|a| a.cwd.clone()))
                     .unwrap_or_else(|| runner.cwd.display().to_string());
                 roster.push_str(&format!(
-                    "- {full} ({label}, {pid}): {} (slice: {slice})\n",
+                    "- {full} ({pid}): {} (slice: {slice})\n",
                     effective_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
                 ));
             }
@@ -2216,7 +2579,8 @@ pub async fn delegate_flow(
             let _ = reg.save();
         }
         let assignment_prompt = format!(
-            "You are the Monitor/Lead (message board coordinator) for group {gid}. Goal: {goal}. Agents: {peer_count}. Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label/id. Then finish and sleep."
+            "You are the Monitor/Lead (message board coordinator) for group {gid}. Goal: {goal}. Agents: {peer_count}. Peers: {}. Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label or id. Then finish and sleep.",
+            peer_named_list.join(", ")
         );
         let woken = wake_monitor_runner(
             runner.registry.clone(),
@@ -2235,8 +2599,20 @@ pub async fn delegate_flow(
         }
         // Await alignment: poll every 250ms up to 120s until the monitor is
         // back to SleepingMonitor (or otherwise no longer Running).
+        // Delegator interrupt wins over everything: abort BEFORE spawning
+        // peers, killing the just-created group. A timeout alone (no
+        // interrupt) still proceeds with the peers.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
+            if *runner.interrupt.borrow() {
+                {
+                    let mut reg = runner.registry.lock().await;
+                    let _ = reg.kill_group(&gid);
+                }
+                return Err(format!(
+                    "delegate interrupted during monitor alignment; group {gid} killed"
+                ));
+            }
             let done = {
                 let reg = runner.registry.lock().await;
                 match reg.agents.get(mid) {
@@ -2247,10 +2623,6 @@ pub async fn delegate_flow(
             if done {
                 break;
             }
-            if *runner.interrupt.borrow() {
-                alignment_note = "\nalignment interrupted, peers starting anyway".to_string();
-                break;
-            }
             if std::time::Instant::now() >= deadline {
                 alignment_note =
                     "\nalignment timed out after 120s, peers starting anyway".to_string();
@@ -2258,36 +2630,51 @@ pub async fn delegate_flow(
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+        // Final guard: an interrupt landing between the last poll and the
+        // peer spawns below must also abort (no peers spawned).
+        if *runner.interrupt.borrow() {
+            {
+                let mut reg = runner.registry.lock().await;
+                let _ = reg.kill_group(&gid);
+            }
+            return Err(format!(
+                "delegate interrupted during monitor alignment; group {gid} killed"
+            ));
+        }
     }
 
     // Collect assignments the monitor queued for each peer (still pending;
     // marked delivered once the peer that carries them has spawned).
+    // Name snapshot (registry) taken before the board lock.
     let mut bodies_by_peer: Vec<Vec<String>> = Vec::new();
     {
-        let board = runner.board.lock().await;
-        for pid in &peers {
-            let bodies: Vec<String> = board
-                .pending_for(pid)
-                .iter()
-                .map(|m| format!("[board from {}] {}", m.from, m.body))
-                .collect();
-            bodies_by_peer.push(bodies);
-        }
-    }
-
-    // Display labels for the summary (stable once the group exists).
-    let (monitor_full, peer_fulls) = {
-        let reg = runner.registry.lock().await;
-        (
-            monitor_id
-                .as_ref()
-                .map(|id| crate::ui_graph::display_full(&reg, id)),
+        let raw_by_peer: Vec<Vec<(String, String)>> = {
+            let board = runner.board.lock().await;
             peers
                 .iter()
-                .map(|pid| crate::ui_graph::display_full(&reg, pid))
-                .collect::<Vec<String>>(),
-        )
-    };
+                .map(|pid| {
+                    board
+                        .pending_for(pid)
+                        .iter()
+                        .map(|m| (m.from.clone(), m.body.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let names = {
+            let reg = runner.registry.lock().await;
+            display_name_map(&reg)
+        };
+        for raw in raw_by_peer {
+            bodies_by_peer.push(
+                raw.iter()
+                    .map(|(from, body)| {
+                        format!("[board from {}] {}", named_from_map(&names, from), body)
+                    })
+                    .collect(),
+            );
+        }
+    }
 
     // Spawn peers with the legacy monitor/sibling/slice prefix + assignment.
     let mut spawned: Vec<String> = Vec::new();
@@ -2307,10 +2694,21 @@ pub async fn delegate_flow(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| agent_cwd.display().to_string());
         let bodies = &bodies_by_peer[i];
+        let monitor_named = match (&monitor_id, &monitor_full) {
+            (Some(mid), Some(full)) => format!("{full} ({mid})"),
+            (Some(mid), None) => mid.clone(),
+            (None, _) => "(none)".to_string(),
+        };
+        let siblings_named: Vec<String> = peer_named_list
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, s)| s.clone())
+            .collect();
         let mut prompt = format!(
             "Monitor: {}. Siblings: {}.\nYour slice: {}.\n\n{}",
-            monitor_id.as_deref().unwrap_or("(none)"),
-            peers.join(", "),
+            monitor_named,
+            siblings_named.join(", "),
             slice,
             effective_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
         );
@@ -2346,7 +2744,10 @@ pub async fn delegate_flow(
                     let _ = board.deliver_pending(pid);
                 }
             }
-            Err(e) => spawn_failures.push(format!("{pid}: {e:#}")),
+            Err(e) => {
+                let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
+                spawn_failures.push(format!("{full} ({pid}): {e:#}"));
+            }
         }
     }
 
@@ -2362,18 +2763,22 @@ pub async fn delegate_flow(
     } else {
         format!("\nspawn failures: {}", spawn_failures.join("; "))
     };
-    Ok(format!(
-        "job group {gid} RUNNING\nmonitor: {}{}\npeers: {}\npeer_labels: {}\nworktree_isolated: {} disjoint_paths: {:?}\nassignments_sent: {}{alignment_note}{wake_note}{failures_note}",
-        monitor_id.as_deref().unwrap_or("(none — single agent)"),
-        monitor_full
+    Ok(format_delegate_summary(
+        &gid,
+        monitor_id
             .as_ref()
-            .map(|f| format!(" ({f})"))
-            .unwrap_or_default(),
-        spawned.join(", "),
-        peer_fulls.join(", "),
+            .zip(monitor_full.as_ref())
+            .map(|(id, full)| (id.as_str(), full.as_str())),
+        &spawned,
+        &peers,
+        &peer_fulls,
         actual_worktree_iso,
-        disjoint_paths,
+        &disjoint_paths,
         assignments_sent,
+        &alignment_note,
+        &wake_note,
+        &failures_note,
+        "",
     ))
 }
 
@@ -2449,12 +2854,26 @@ pub fn spawn_subagent_streaming(
     let task_owned = task.to_string();
     tokio::spawn(async move {
         let task = task_owned.as_str();
-        let mut history = vec![
-            ChatMessage::system(&runner.system_prompt),
-            ChatMessage::user(task),
-        ];
-        // remove the boot user (run_turn adds its own) — keep system only then run task
-        history.pop();
+        // Wake/resume seeding: an agent with a prior session log (woken
+        // monitor via `wake_monitor_runner`, `wake_agent` resume) restarts
+        // from its derived history; a fresh agent (empty log) starts from
+        // `[system]` only. Drop a trailing user message equal to `task`
+        // (`run_turn` pushes its own copy).
+        let has_prior_log = crate::session::SessionLog::open(&pid, &notebook_root())
+            .map(|log| !log.events.is_empty())
+            .unwrap_or(false);
+        let mut history = if has_prior_log {
+            let mut h = wake_seed_history(&pid, &runner.system_prompt);
+            if h.last()
+                .map(|m| m.role == "user" && m.content == task)
+                .unwrap_or(false)
+            {
+                h.pop();
+            }
+            h
+        } else {
+            vec![ChatMessage::system(&runner.system_prompt)]
+        };
         // Streaming: bounded per-turn channel -> forwarder -> (agent_id,text).
         let (turn_tx, forwarder) = match &delta_tx {
             Some(dt) => {
@@ -2470,7 +2889,24 @@ pub fn spawn_subagent_streaming(
             }
             None => (None, None),
         };
-        let run_result = runner.run_turn(&mut history, task, turn_tx).await;
+        // Spawn-after-kill suppression: an agent killed before its runner
+        // started (e.g. peer spawned by delegate_flow after a revert killed
+        // its group during monitor alignment) must not run a turn. The
+        // status check at step top would also stop it, but only after the
+        // turn input was written to its notebook; refuse up front instead.
+        // The Err completion branch below preserves Killed (Running-only).
+        let pre_killed = {
+            let reg = registry.lock().await;
+            reg.agents
+                .get(&pid)
+                .map(|a| a.status == AgentStatus::Killed)
+                .unwrap_or(false)
+        };
+        let run_result = if pre_killed {
+            Err(anyhow!("agent {pid} is KILLED (spawn suppressed)"))
+        } else {
+            runner.run_turn(&mut history, task, turn_tx).await
+        };
         if let Some(h) = forwarder {
             let _ = h.await;
         }
@@ -2512,7 +2948,7 @@ pub fn spawn_subagent_streaming(
                 } else {
                     // 11a: merge worktree branch back BEFORE group completion
                     // accounting, so conflicts surface while peers still run.
-                    let (wt_path, parent_cwd_of_peer) = {
+                    let (wt_path, parent_cwd_of_peer, pid_full) = {
                         let reg = registry.lock().await;
                         let wt = reg
                             .agents
@@ -2526,7 +2962,8 @@ pub fn spawn_subagent_streaming(
                             .and_then(|par| reg.agents.get(&par).map(|a| a.cwd.clone()))
                             .map(PathBuf::from)
                             .unwrap_or_else(|| runner.cwd.clone());
-                        (wt, pcwd)
+                        let pid_full = crate::ui_graph::display_full(&reg, &pid);
+                        (wt, pcwd, pid_full)
                     };
                     if let Some(wt) = wt_path {
                         let pid2 = pid.clone();
@@ -2562,13 +2999,13 @@ pub fn spawn_subagent_streaming(
                                     let _ = b.send(
                                         &pid,
                                         &rec,
-                                        &format!("merge conflict for {pid}: {e:#}"),
+                                        &format!("merge conflict for {pid_full} ({pid}): {e:#}"),
                                         &reg,
                                     );
                                 }
                             }
                             Err(e) => {
-                                eprintln!("[subagent {pid}] merge task failed: {e}");
+                                eprintln!("[subagent {pid_full} ({pid})] merge task failed: {e}");
                             }
                         }
                     }
@@ -2594,8 +3031,9 @@ pub fn spawn_subagent_streaming(
                             monitor_to_wake = reg.groups.get(&gid).and_then(|g| g.monitor.clone());
                             let _ = reg.save();
                             if let Some(mid) = &monitor_to_wake {
+                                let pid_full = crate::ui_graph::display_full(&reg, &pid);
                                 let mut board = board.lock().await;
-                                let _ = board.send(&pid, mid, &format!("group {gid} COMPLETED — all peers finished; monitor may wrap up."), &reg);
+                                let _ = board.send(&pid, mid, &format!("peer {pid_full} ({pid}) finished; group {gid} COMPLETED — all peers finished; monitor may wrap up."), &reg);
                             }
                         }
                     }
@@ -2640,8 +3078,9 @@ pub fn spawn_subagent_streaming(
                 if let Some(gid) = gid {
                     recompute_group_state(&mut reg, &gid);
                 }
+                let pid_full = crate::ui_graph::display_full(&reg, &pid);
                 let _ = reg.save();
-                eprintln!("[subagent {pid}] stopped: {e:#}");
+                eprintln!("[subagent {pid_full} ({pid})] stopped: {e:#}");
             }
         }
         // Runner finished: leave this agent's channel un-signalled for a
@@ -3164,6 +3603,199 @@ mod tests {
         assert!(reg.kill_agent("agent-nope").is_err());
     }
     #[test]
+    fn kill_group_signals_monitor_and_peer_interrupts() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (gid, monitor, peers) = reg
+            .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
+            .unwrap();
+        let monitor = monitor.unwrap();
+        let rx_monitor = interrupt_sender_for(&monitor).subscribe();
+        let rx_p0 = interrupt_sender_for(&peers[0]).subscribe();
+        let rx_p1 = interrupt_sender_for(&peers[1]).subscribe();
+        assert!(!*rx_monitor.borrow() && !*rx_p0.borrow() && !*rx_p1.borrow());
+        reg.kill_group(&gid).unwrap();
+        assert!(
+            *rx_monitor.borrow(),
+            "kill_group must signal the monitor's own channel"
+        );
+        assert!(
+            *rx_p0.borrow() && *rx_p1.borrow(),
+            "kill_group must signal every peer's own channel"
+        );
+        for id in [&monitor, &peers[0], &peers[1]] {
+            assert_eq!(
+                reg.agents.get(id).unwrap().status,
+                AgentStatus::Killed,
+                "{id}"
+            );
+            clear_agent_interrupt(id);
+        }
+    }
+    #[test]
+    fn complete_and_wake_never_resurrect_killed() {
+        test_home();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let (_g, _m, peers) = reg
+            .create_job_group(&main, "t", &["a".into()], &[], false, &cwd)
+            .unwrap();
+        reg.kill_agent(&peers[0]).unwrap();
+        // complete_agent funnel: Killed stays Killed (no resurrection).
+        let msg = reg.complete_agent(&peers[0]).unwrap();
+        assert!(msg.contains("already KILLED"), "{msg}");
+        assert_eq!(
+            reg.agents.get(&peers[0]).unwrap().status,
+            AgentStatus::Killed
+        );
+        // wake_agent: dead agents cannot be woken.
+        assert!(reg.wake_agent(&peers[0]).is_err());
+        assert_eq!(
+            reg.agents.get(&peers[0]).unwrap().status,
+            AgentStatus::Killed
+        );
+    }
+    #[test]
+    fn format_delegate_summary_uses_display_primary() {
+        let s = format_delegate_summary(
+            "group-7",
+            Some(("agent-50", "L1G1A0")),
+            &["agent-51".to_string(), "agent-52".to_string()],
+            &["agent-51".to_string(), "agent-52".to_string()],
+            &["L1G1A1".to_string(), "L1G1A2".to_string()],
+            true,
+            &[],
+            2,
+            "",
+            "",
+            "",
+            "",
+        );
+        // Revert-compatibility: group token recoverable from cell text.
+        assert!(extract_group_ids(&s) == vec!["group-7".to_string()], "{s}");
+        assert!(s.contains("monitor: L1G1A0 (agent-50)"), "{s}");
+        assert!(
+            s.contains("peers: L1G1A1 (agent-51), L1G1A2 (agent-52)"),
+            "{s}"
+        );
+        // Display label precedes the raw id (primary, not parenthesized-only).
+        assert!(
+            s.find("L1G1A1").unwrap() < s.find("agent-51").unwrap(),
+            "{s}"
+        );
+        let single = format_delegate_summary(
+            "group-3",
+            None,
+            &["agent-9".to_string()],
+            &["agent-9".to_string()],
+            &["L1G1A0".to_string()],
+            false,
+            &["src/a".to_string()],
+            0,
+            "",
+            "",
+            "",
+            "\nworktree isolation unavailable (non-git cwd); running in shared cwd",
+        );
+        assert!(single.contains("(none — single agent)"), "{single}");
+        assert!(single.contains("peers: L1G1A0 (agent-9)"), "{single}");
+        assert!(
+            single.contains("worktree isolation unavailable"),
+            "{single}"
+        );
+    }
+    #[test]
+    fn revert_kills_post_point_descendant_without_group_parse() {
+        test_home();
+        let suffix = std::process::id();
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let template = reg.agents.get(&main).unwrap().clone();
+        let early = format!("rev-early-{suffix}");
+        let late = format!("rev-late-{suffix}");
+        let late_gc = format!("rev-late-gc-{suffix}");
+
+        // Notebook: a plain shell cell (NO delegate cell / group text) is
+        // the revert point.
+        let cell_unix;
+        let cell_exec;
+        {
+            let mut nb = Notebook::open(&main, &notebook_root()).unwrap();
+            cell_exec = nb.append_tool("shell", Some("r".into()), "ls", "before-point work");
+            cell_unix = nb.cell_by_exec(cell_exec).unwrap().created_unix;
+        }
+        assert!(cell_unix > 1);
+
+        let mut early_agent = mk_agent(
+            &template,
+            &early,
+            Some(main.as_str()),
+            None,
+            false,
+            AgentStatus::Running,
+        );
+        early_agent.created_unix = cell_unix - 1;
+        reg.agents.insert(early.clone(), early_agent);
+        let mut late_agent = mk_agent(
+            &template,
+            &late,
+            Some(main.as_str()),
+            None,
+            false,
+            AgentStatus::Running,
+        );
+        // Ground 2 compares `created_unix * 1000` against the cell's
+        // `created_ms`: the next whole second clears it regardless of the
+        // cell's sub-second remainder.
+        late_agent.created_unix = cell_unix + 1;
+        reg.agents.insert(late.clone(), late_agent);
+        let mut gc_agent = mk_agent(
+            &template,
+            &late_gc,
+            Some(late.as_str()),
+            None,
+            false,
+            AgentStatus::Running,
+        );
+        gc_agent.created_unix = cell_unix + 2;
+        reg.agents.insert(late_gc.clone(), gc_agent);
+
+        let rx_late = interrupt_sender_for(&late).subscribe();
+        let rx_gc = interrupt_sender_for(&late_gc).subscribe();
+        let mut board = MessageBoard::default();
+        let summary = revert_from(&mut reg, &mut board, &main, cell_exec).unwrap();
+        assert!(summary.contains(&late), "{summary}");
+        assert_eq!(
+            reg.agents.get(&main).unwrap().status,
+            AgentStatus::Running,
+            "revert target itself is never killed"
+        );
+        assert_eq!(
+            reg.agents.get(&early).unwrap().status,
+            AgentStatus::Running,
+            "descendant created before the revert point survives"
+        );
+        assert_eq!(
+            reg.agents.get(&late).unwrap().status,
+            AgentStatus::Killed,
+            "descendant created at the revert point dies even without group-parse text"
+        );
+        assert_eq!(
+            reg.agents.get(&late_gc).unwrap().status,
+            AgentStatus::Killed
+        );
+        assert!(
+            *rx_late.borrow() && *rx_gc.borrow(),
+            "revert kills must signal each descendant's own interrupt channel"
+        );
+        clear_agent_interrupt(&late);
+        clear_agent_interrupt(&late_gc);
+    }
+    #[test]
     fn recompute_group_state_killed_wins_without_running_peer() {
         test_home();
         let mut reg = t_reg();
@@ -3224,28 +3856,29 @@ mod tests {
         );
         tgt.title = "revertme".to_string();
         reg.agents.insert(target.clone(), tgt);
-        reg.agents.insert(
-            g9m.clone(),
-            mk_agent(
-                &template,
-                &g9m,
-                Some(target.as_str()),
-                Some("group-9"),
-                true,
-                AgentStatus::SleepingMonitor,
-            ),
+        // group-9 was spawned BEFORE the revert point: pin its members'
+        // creation stamps to before any notebook cell so the
+        // spawned-after-point descendant rule leaves them alive.
+        let mut g9m_agent = mk_agent(
+            &template,
+            &g9m,
+            Some(target.as_str()),
+            Some("group-9"),
+            true,
+            AgentStatus::SleepingMonitor,
         );
-        reg.agents.insert(
-            g9p.clone(),
-            mk_agent(
-                &template,
-                &g9p,
-                Some(target.as_str()),
-                Some("group-9"),
-                false,
-                AgentStatus::Running,
-            ),
+        g9m_agent.created_unix = 1;
+        reg.agents.insert(g9m.clone(), g9m_agent);
+        let mut g9p_agent = mk_agent(
+            &template,
+            &g9p,
+            Some(target.as_str()),
+            Some("group-9"),
+            false,
+            AgentStatus::Running,
         );
+        g9p_agent.created_unix = 1;
+        reg.agents.insert(g9p.clone(), g9p_agent);
         reg.agents.insert(
             g7m.clone(),
             mk_agent(
@@ -3416,7 +4049,7 @@ mod tests {
         for m in &board.messages {
             assert_eq!(m.from, target);
             assert!(
-                m.body.starts_with("[user] reverted revertme from exec 3"),
+                m.body.starts_with("[user] reverted L") && m.body.contains("from exec 3"),
                 "{}",
                 m.body
             );
@@ -3426,5 +4059,160 @@ mod tests {
         // Unknown target errors without touching the board.
         assert!(revert_from(&mut reg, &mut board, "nope-x", 1).is_err());
         assert_eq!(board.messages.len(), 2);
+    }
+    #[test]
+    fn runner_interrupt_and_pause_signal_main_path() {
+        test_home();
+        let suffix = format!("{}-{}", std::process::id(), now_unix());
+        let id = format!("pause-main-{suffix}");
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let main = reg.create_main_agent(&cwd, "main");
+        let template = reg.agents.get(&main).unwrap().clone();
+        let mut a = template;
+        a.id = id.clone();
+        a.parent = None;
+        a.job_group = None;
+        a.is_monitor = false;
+        a.status = AgentStatus::Running;
+        reg.agents.insert(id.clone(), a);
+        // Main-path helper subscribes to the agent's own registry channel.
+        let rx = runner_interrupt(&id);
+        assert!(!*rx.borrow());
+        assert!(
+            signal_agent_interrupt(&id),
+            "registered by runner_interrupt"
+        );
+        assert!(*rx.borrow());
+        clear_agent_interrupt(&id);
+        assert!(!*rx.borrow());
+        // pause_agent also latches the channel (mid-provider-call abort).
+        reg.pause_agent(&id).unwrap();
+        assert_eq!(reg.agents.get(&id).unwrap().status, AgentStatus::Paused);
+        assert!(*rx.borrow(), "pause_agent must signal own interrupt");
+        clear_agent_interrupt(&id);
+        // Terminal guards: pause/stop/archive never overwrite Completed.
+        reg.agents.get_mut(&id).unwrap().status = AgentStatus::Completed;
+        for msg in [
+            reg.pause_agent(&id).unwrap(),
+            reg.stop_agent(&id).unwrap(),
+            reg.archive_agent(&id).unwrap(),
+        ] {
+            assert!(msg.contains("already terminal"), "{msg}");
+            assert!(msg.contains("COMPLETED"), "{msg}");
+        }
+        assert_eq!(reg.agents.get(&id).unwrap().status, AgentStatus::Completed);
+        // mark_running: Completed/Killed stay; Paused -> Running.
+        assert!(!mark_running(&mut reg, &id));
+        assert_eq!(reg.agents.get(&id).unwrap().status, AgentStatus::Completed);
+        reg.agents.get_mut(&id).unwrap().status = AgentStatus::Killed;
+        assert!(!reg.mark_running(&id));
+        assert_eq!(reg.agents.get(&id).unwrap().status, AgentStatus::Killed);
+        let stop_msg = reg.stop_agent(&id).unwrap();
+        assert!(stop_msg.contains("already terminal"), "{stop_msg}");
+        reg.agents.get_mut(&id).unwrap().status = AgentStatus::Paused;
+        assert!(mark_running(&mut reg, &id));
+        assert_eq!(reg.agents.get(&id).unwrap().status, AgentStatus::Running);
+        clear_agent_interrupt(&id);
+    }
+    #[test]
+    fn wake_seed_history_empty_log_is_fresh_system() {
+        test_home();
+        let suffix = format!("{}-{}", std::process::id(), now_unix());
+        let fresh = format!("wake-seed-fresh-{suffix}");
+        let msgs = wake_seed_history(&fresh, "SYS-PROMPT");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[0].content, "SYS-PROMPT");
+        // Non-empty log without a system event: system is prepended.
+        let seeded = format!("wake-seed-log-{suffix}");
+        {
+            let mut log = crate::session::SessionLog::open(&seeded, &notebook_root()).unwrap();
+            log.append(crate::session::SessionEvent::UserMessage {
+                text: "earlier ask".to_string(),
+            });
+            log.append(crate::session::SessionEvent::AssistantMessage {
+                text: "earlier answer".to_string(),
+                tool_calls: vec![],
+                stream: None,
+            });
+        }
+        let msgs = wake_seed_history(&seeded, "SYS-PROMPT");
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[0].content, "SYS-PROMPT");
+        assert!(msgs.iter().any(|m| m.content == "earlier ask"));
+        assert!(msgs.iter().any(|m| m.content == "earlier answer"));
+    }
+    #[test]
+    fn revert_scoped_to_this_reverts_kills_not_global_killed() {
+        test_home();
+        let suffix = format!("{}-{}", std::process::id(), now_unix());
+        let mut reg = t_reg();
+        let cwd = PathBuf::from("/tmp");
+        let root_id = reg.create_main_agent(&cwd, "root");
+        let template = reg.agents.get(&root_id).unwrap().clone();
+        let target = format!("rev-scope-target-{suffix}");
+        let unrelated_dead = format!("rev-scope-dead-{suffix}");
+        let unrelated_child = format!("rev-scope-child-{suffix}");
+        reg.agents.insert(
+            target.clone(),
+            mk_agent(
+                &template,
+                &target,
+                Some(root_id.as_str()),
+                None,
+                false,
+                AgentStatus::Running,
+            ),
+        );
+        // Previously killed, unrelated to this revert; its child predates
+        // any cell (created_unix = 1) so neither kill ground applies
+        // under scoped semantics. The OLD global-killed-set code killed
+        // the child via ground 1.
+        reg.agents.insert(
+            unrelated_dead.clone(),
+            mk_agent(
+                &template,
+                &unrelated_dead,
+                Some(root_id.as_str()),
+                None,
+                false,
+                AgentStatus::Killed,
+            ),
+        );
+        let mut child = mk_agent(
+            &template,
+            &unrelated_child,
+            Some(unrelated_dead.as_str()),
+            None,
+            false,
+            AgentStatus::Running,
+        );
+        child.created_unix = 1;
+        reg.agents.insert(unrelated_child.clone(), child);
+        let cell_exec;
+        {
+            let mut nb = Notebook::open(&target, &notebook_root()).unwrap();
+            cell_exec = nb.append_tool("shell", Some("r".into()), "ls", "before");
+        }
+        let mut board = MessageBoard::default();
+        let summary = revert_from(&mut reg, &mut board, &target, cell_exec).unwrap();
+        assert_eq!(
+            reg.agents.get(&unrelated_child).unwrap().status,
+            AgentStatus::Running,
+            "descendant of a previously-killed unrelated agent survives"
+        );
+        assert_eq!(
+            reg.agents.get(&unrelated_dead).unwrap().status,
+            AgentStatus::Killed
+        );
+        assert!(
+            !summary.contains(&unrelated_child),
+            "summary must not count the unrelated child: {summary}"
+        );
+        assert_eq!(
+            reg.agents.get(&target).unwrap().status,
+            AgentStatus::Running
+        );
     }
 }

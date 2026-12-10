@@ -87,7 +87,8 @@ impl LiveSession {
         cwd: PathBuf,
         provider: ProviderConfig,
     ) -> Result<Self> {
-        let (interrupt_tx, interrupt_rx) = watch::channel(false);
+        let interrupt_tx = crate::agent::interrupt_sender_for(&agent_id);
+        let interrupt_rx = interrupt_tx.subscribe();
         let runner = make_runner_with_provider(
             host,
             &agent_id,

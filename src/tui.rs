@@ -11,7 +11,7 @@
 //! dead-simple provider setup modal (paste key, discover, pick), and a
 //! per-chat agent graph with a node popup (log / notebook / actions).
 
-use crate::agent::{notebook_root, stage_of, AgentStatus, JobGroupState, Registry, Runner};
+use crate::agent::{notebook_root, AgentStatus, JobGroupState, Registry, Runner};
 use crate::commands::{self, CommandEntry, CommandKind, PickerKind};
 use crate::config::{discover_models_info, presets, Config, ModelInfo, Preset, PriceKind};
 use crate::notebook::Notebook;
@@ -635,7 +635,6 @@ pub struct App {
     // shared runtime state
     registry: Arc<Mutex<Registry>>,
     board: Arc<Mutex<crate::agent::MessageBoard>>,
-    chat_interrupts: HashMap<String, watch::Sender<bool>>,
     watchdog_tx: watch::Sender<bool>,
     tx: mpsc::UnboundedSender<AppEvent>,
     rx: mpsc::UnboundedReceiver<AppEvent>,
@@ -759,7 +758,6 @@ impl App {
             msg_cache: None,
             registry,
             board,
-            chat_interrupts: HashMap::new(),
             watchdog_tx,
             tx,
             rx,
@@ -802,22 +800,28 @@ impl App {
             c.live_tool = None;
             c.live_reasoning.clear();
             c.last_delta_ms = 0;
+            c.turn_started_ms = 0;
+            c.live_expanded = false;
         }
-        // A root left `Running` in the registry by a previous process is
-        // stale (no runner owns it in this process): settle it to
-        // Completed so its sidebar/graph dot never spins on boot.
+        // Any agent left `Running` by a previous process is stale (no
+        // runner owns it in this process): settle ALL of them — roots
+        // and descendants — so no sidebar/graph dot spins on boot.
+        // Paused and already-SleepingMonitor agents are untouched; a
+        // stale Running monitor settles to SleepingMonitor (its resting
+        // state, still wakeable) rather than Completed (terminal here).
         {
-            let roots: Vec<String> = app.chats.iter().map(|c| c.agent_id.clone()).collect();
             let registry = app.registry.clone();
             app.runtime_handle.spawn(async move {
                 let mut reg = registry.lock().await;
                 let mut changed = false;
-                for root in &roots {
-                    if let Some(a) = reg.agents.get_mut(root) {
-                        if a.status == AgentStatus::Running {
-                            a.status = AgentStatus::Completed;
-                            changed = true;
-                        }
+                for a in reg.agents.values_mut() {
+                    if a.status == AgentStatus::Running {
+                        a.status = if a.is_monitor {
+                            AgentStatus::SleepingMonitor
+                        } else {
+                            AgentStatus::Completed
+                        };
+                        changed = true;
                     }
                 }
                 if changed {
@@ -914,19 +918,18 @@ impl App {
         move_chat_to_front(&mut self.chats, chat_id, now_unix_ms());
     }
 
-    fn interrupt_for(&mut self, chat_id: &str) -> watch::Receiver<bool> {
-        self.chat_interrupts
-            .entry(chat_id.to_string())
-            .or_insert_with(|| watch::channel(false).0)
-            .subscribe()
+    /// Main-agent interrupt receiver: the shared per-agent registry
+    /// channel, so Esc/Ctrl-C/Kill all reach the runner mid-call.
+    fn interrupt_for_agent(&self, agent_id: &str) -> watch::Receiver<bool> {
+        crate::agent::runner_interrupt(agent_id)
     }
 
-    fn signal_interrupt(&mut self, chat_id: &str, value: bool) {
-        let tx = self
-            .chat_interrupts
-            .entry(chat_id.to_string())
-            .or_insert_with(|| watch::channel(false).0);
-        let _ = tx.send(value);
+    fn signal_agent(&self, agent_id: &str, value: bool) {
+        if value {
+            crate::agent::signal_agent_interrupt(agent_id);
+        } else {
+            crate::agent::clear_agent_interrupt(agent_id);
+        }
     }
 
     /// Ctrl-C semantics (chat and graph): a second Ctrl-C within 1500 ms
@@ -952,8 +955,6 @@ impl App {
             .collect();
         if any_agent_running || self.active().running {
             let _ = crate::agent::signal_agents_interrupt(&ids);
-            let chat_id = self.active_id.clone();
-            self.signal_interrupt(&chat_id, true);
             self.last_ctrl_c_ms = now;
             self.set_status("interrupted all agents in this chat (Ctrl-C again to exit)");
         } else {
@@ -1002,8 +1003,10 @@ impl App {
     }
 
     fn close_chat(&mut self, chat_id: &str) {
-        self.signal_interrupt(chat_id, true);
-        self.chat_interrupts.remove(chat_id);
+        if let Some(c) = self.chats.iter().find(|c| c.id == chat_id) {
+            let agent_id = c.agent_id.clone();
+            crate::agent::signal_agent_interrupt(&agent_id);
+        }
         if let Some(i) = self.chats.iter().position(|c| c.id == chat_id) {
             self.chats.remove(i);
         }
@@ -1124,7 +1127,11 @@ impl App {
                         job_group: None,
                         title: title2.clone(),
                         task: title2,
-                        status: crate::agent::AgentStatus::Running,
+                        // Idle root: NOT Running (that made every fresh
+                        // chat spin in the sidebar). `start_turn` flips
+                        // it to Running for the turn; TurnDone/Error
+                        // settle it back via `complete_root_async`.
+                        status: crate::agent::AgentStatus::Completed,
                         cwd: cwd.display().to_string(),
                         worktree: None,
                         notebook_dir: notebook_root().join(&agent_id).display().to_string(),
@@ -1195,8 +1202,8 @@ impl App {
             self.msg_version = self.msg_version.wrapping_add(1);
         }
         let scratch = !echo;
-        let interrupt = self.interrupt_for(&chat.id);
-        self.signal_interrupt(&chat.id, false);
+        let interrupt = self.interrupt_for_agent(&chat.agent_id);
+        self.signal_agent(&chat.agent_id, false);
         let tx = self.tx.clone();
         let registry = self.registry.clone();
         let board = self.board.clone();
@@ -1230,10 +1237,19 @@ impl App {
                 system_prompt,
                 max_steps: 60,
             };
+            // Mark the root Running for the turn (sidebar/graph spinner
+            // gate on this + `chat.running`); TurnDone/TurnError settle
+            // it back to Completed. Killed/Archived roots stay terminal.
+            {
+                let mut reg = registry.lock().await;
+                if crate::agent::mark_running(&mut reg, &agent_id) {
+                    let _ = reg.save();
+                }
+            }
             let (dtx, mut drx) = mpsc::channel::<String>(128);
             let tx2 = tx.clone();
             let cid2 = chat_id.clone();
-            tokio::spawn(async move {
+            let fwd = tokio::spawn(async move {
                 while let Some(t) = drx.recv().await {
                     let _ = tx2.send(AppEvent::Delta {
                         chat_id: cid2.clone(),
@@ -1245,7 +1261,16 @@ impl App {
             if hist.is_empty() {
                 hist.push(ChatMessage::system(&runner.system_prompt));
             }
-            match runner.run_turn(&mut hist, &prompt, Some(dtx)).await {
+            let run_result = runner.run_turn(&mut hist, &prompt, Some(dtx)).await;
+            // Drain the delta forwarder BEFORE sending TurnDone: the
+            // forwarder task races this task on the shared `tx`, so
+            // without this the final streamed chunks can land AFTER
+            // TurnDone has already cleared `streaming` and appended the
+            // assistant text (garbled/duplicated order). The sender is
+            // dropped when `run_turn` returns, so this normally completes
+            // immediately; the timeout only guards a leaked clone.
+            let _ = tokio::time::timeout(Duration::from_millis(250), fwd).await;
+            match run_result {
                 Ok(out) => {
                     let _ = tx.send(AppEvent::TurnDone {
                         chat_id,
@@ -1294,7 +1319,7 @@ impl App {
         let tx = self.tx.clone();
         let registry = self.registry.clone();
         let board = self.board.clone();
-        let interrupt = self.interrupt_for(&chat.id);
+        let interrupt = self.interrupt_for_agent(&chat.agent_id);
         let cwd = self.cwd.clone();
         let agent_id = chat.agent_id.clone();
         let chat_id = chat.id.clone();
@@ -1845,14 +1870,11 @@ impl App {
             "wake" | "pause" | "stop" => {
                 let needle = args.trim();
                 if needle.is_empty() {
-                    self.set_status(format!("usage: /{id} <agent-id>"));
+                    self.set_status(format!("usage: /{id} <agent-label>"));
                 } else {
                     let reg = self.graph_registry();
-                    let found = reg
-                        .agents
-                        .keys()
-                        .find(|k| k.as_str() == needle || k.starts_with(needle))
-                        .cloned();
+                    let root = self.active().agent_id.clone();
+                    let found = resolve_typed_agent_ref(&reg, &root, needle);
                     if let Some(agent_id) = found {
                         self.graph_selected = Some(agent_id);
                         self.graph_action(match id {
@@ -1972,7 +1994,12 @@ impl App {
     }
 
     /// Refresh the registry snapshot only when the 20-tick TTL expired.
-    /// A refresh also drops the derived delegate/board spinner cache.
+    /// The snapshot clones the LIVE `Arc<Mutex<Registry>>` via `try_lock`
+    /// (draw is synchronous and must never block on the registry lock):
+    /// if the lock is held elsewhere the stale cache is reused and the
+    /// TTL bumped, so snapshots refresh at most once per 20 ticks; only
+    /// an empty cache with an unavailable lock falls back to a disk load.
+    /// A successful refresh also drops the derived delegate/board cache.
     fn refresh_reg_cache(&mut self) {
         // Wall-clock cache age (anim_tick units): event churn must not
         // make the snapshot look older than it is.
@@ -1983,9 +2010,23 @@ impl App {
             .map(|(_, tick)| now.saturating_sub(*tick) < 20)
             .unwrap_or(false);
         if !fresh {
-            let reg = Registry::load().unwrap_or_default();
-            self.reg_cache = Some((reg, now));
-            self.delegate_cache = None;
+            // Clone inside a tight scope so the guard drops immediately.
+            let snapshot = { self.registry.try_lock().ok().map(|reg| reg.clone()) };
+            match snapshot {
+                Some(reg) => {
+                    self.reg_cache = Some((reg, now));
+                    self.delegate_cache = None;
+                }
+                None => match &mut self.reg_cache {
+                    // Lock held elsewhere: reuse the stale snapshot and
+                    // retry after another TTL window.
+                    Some((_, tick)) => *tick = now,
+                    None => {
+                        self.reg_cache = Some((Registry::load().unwrap_or_default(), now));
+                        self.delegate_cache = None;
+                    }
+                },
+            }
         }
     }
 
@@ -2045,7 +2086,13 @@ impl App {
         let config = self.config.clone();
         let system_prompt = self.system_prompt();
         let active_id = self.active_id.clone();
-        let interrupt = self.interrupt_for(&active_id);
+        let wake_agent_id = self
+            .chats
+            .iter()
+            .find(|c| c.id == active_id)
+            .map(|c| c.agent_id.clone())
+            .unwrap_or_default();
+        let interrupt = self.interrupt_for_agent(&wake_agent_id);
         // Board notification label, resolved from the cached snapshot while
         // the caller still holds no locks; sent below registry -> board.
         let (notify_target, display) = {
@@ -2113,10 +2160,11 @@ impl App {
                 }
                 match res {
                     Ok(m) => {
-                        // No raw ids in the UI: `group-12` -> `G12`, and
-                        // every agent id in the message (e.g. kill lists)
-                        // -> its display label.
-                        let mut shown = m.replace(&gid, &format!("G{}", ui_graph::group_num(&gid)));
+                        // No raw ids in the UI: `group-12` -> its per-level
+                        // ordinal label (`G1`, `G2`, ...), and every agent
+                        // id in the message (e.g. kill lists) -> its
+                        // display label.
+                        let mut shown = m.replace(&gid, &ui_graph::group_ordinal_label(&reg, &gid));
                         let aids: Vec<String> = reg.agents.keys().cloned().collect();
                         for aid in &aids {
                             shown = shown.replace(aid, &ui_graph::display_full(&reg, aid));
@@ -2197,7 +2245,9 @@ impl App {
                                     Err(e) => {
                                         let mut reg2 = registry.lock().await;
                                         if let Some(a2) = reg2.agents.get_mut(&agent_id) {
-                                            a2.status = crate::agent::AgentStatus::Stopped;
+                                            if a2.status == crate::agent::AgentStatus::Running {
+                                                a2.status = crate::agent::AgentStatus::Stopped;
+                                            }
                                         }
                                         let _ = reg2.save();
                                         let _ = tx.send(AppEvent::Msg(format!(
@@ -2507,6 +2557,7 @@ impl App {
         self.config.upsert_provider(prov);
         let _ = self.config.save();
         self.provider_open = false;
+        self.modal.standalone_models = false;
         let (ap, am) = (
             self.config.active_provider.clone(),
             self.config.active_model.clone(),
@@ -2538,7 +2589,7 @@ impl App {
     fn activate_selected_model(&mut self) {
         let model = self
             .modal
-            .selected_model()
+            .effective_model()
             .map(|m| m.id.clone())
             .unwrap_or_default();
         if model.is_empty() {
@@ -2558,34 +2609,34 @@ impl App {
             match ev {
                 AppEvent::Delta { chat_id, text } => {
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
-                        match parse_delta_marker(&text) {
-                            DeltaMarker::Reasoning(chunk) => {
-                                c.live_reasoning.push_str(&chunk);
-                                cap_tail(&mut c.live_reasoning, 16_000);
-                            }
-                            DeltaMarker::ToolStart { name, summary } => {
-                                c.live_tool = Some((name, summary));
-                            }
-                            DeltaMarker::ToolDone { name, .. } => {
-                                let matches_live = c
-                                    .live_tool
-                                    .as_ref()
-                                    .map(|(n, _)| n == &name)
-                                    .unwrap_or(false);
-                                if matches_live || c.live_tool.is_some() {
+                        for seg in delta_segments(&text) {
+                            match seg {
+                                DeltaSeg::Reasoning(chunk) => {
+                                    c.live_reasoning.push_str(&chunk);
+                                    cap_tail(&mut c.live_reasoning, 16_000);
+                                }
+                                DeltaSeg::ToolStart { name, summary } => {
+                                    c.live_tool = Some((name, summary));
+                                }
+                                DeltaSeg::ToolDone { .. } => {
                                     c.live_tool = None;
                                 }
-                            }
-                            DeltaMarker::Text => {
-                                c.streaming.push_str(&text);
-                                c.last_delta_ms = now_ms_local();
+                                DeltaSeg::Text(t) => {
+                                    c.streaming.push_str(&t);
+                                    c.last_delta_ms = now_ms_local();
+                                }
                             }
                         }
                     }
                 }
                 AppEvent::AgentDelta { agent_id, text } => {
                     let buf = self.live_buffers.entry(agent_id).or_default();
-                    buf.push_str(&text);
+                    for seg in delta_segments(&text) {
+                        match seg {
+                            DeltaSeg::Text(t) | DeltaSeg::Reasoning(t) => buf.push_str(&t),
+                            DeltaSeg::ToolStart { .. } | DeltaSeg::ToolDone { .. } => {}
+                        }
+                    }
                     cap_tail(buf, 4000);
                 }
                 AppEvent::OAuthKey(key) => {
@@ -2671,57 +2722,15 @@ impl App {
                         } else {
                             None
                         };
-                        // ONE Thought row per user turn (never per step):
-                        // summary = first line of the assistant text, or
-                        // `called {tools}` when the turn ended tool-only.
-                        // Duration (rendered vs the preceding user row) is
-                        // assistant_ts - user_ts; the expanded body is the
-                        // captured live reasoning, else the full text.
-                        let thought_text = assistant
-                            .as_ref()
-                            .and_then(|a| {
-                                a.text
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .map(|l| l.trim().to_string())
-                            })
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                if tool_rows.is_empty() {
-                                    None
-                                } else {
-                                    let mut names: Vec<&str> = Vec::new();
-                                    for r in &tool_rows {
-                                        if !r.tool_name.is_empty()
-                                            && !names.contains(&r.tool_name.as_str())
-                                        {
-                                            names.push(r.tool_name.as_str());
-                                        }
-                                    }
-                                    Some(format!("called {}", names.join(", ")))
-                                }
-                            });
-                        c.messages.extend(tool_rows);
-                        if let Some(summary) = thought_text {
-                            let mut thought = DisplayMsg::new("assistant", summary);
-                            thought.thought = true;
-                            thought.ts_ms = assistant
-                                .as_ref()
-                                .map(|a| a.ts_ms)
-                                .unwrap_or_else(now_ms_local);
-                            thought.tool_out = if !captured_reasoning.trim().is_empty() {
-                                captured_reasoning
-                            } else {
-                                assistant
-                                    .as_ref()
-                                    .map(|a| a.text.clone())
-                                    .unwrap_or_default()
-                            };
-                            c.messages.push(thought);
-                        }
-                        if let Some(m) = assistant {
-                            c.messages.push(m);
-                        }
+                        // ONE Thought row per turn, then tool rows, then
+                        // the assistant text (chronological: user ->
+                        // thought -> tools -> assistant), matching the
+                        // live Thinking/tool/streaming order.
+                        c.messages.extend(synthesise_turn_messages(
+                            tool_rows,
+                            assistant,
+                            captured_reasoning,
+                        ));
                         if title_job.is_some() {
                             c.title_attempted = true;
                         }
@@ -2757,6 +2766,11 @@ impl App {
                     self.pending_scratch = false;
                     let viewed = self.is_viewed(&chat_id);
                     let human = humanize_error(&error);
+                    let root_agent_id = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .map(|c| c.agent_id.clone());
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
                         c.turn_started_ms = 0;
@@ -2775,6 +2789,9 @@ impl App {
                         }
                         c.messages.push(msg);
                     }
+                    if let Some(agent_id) = root_agent_id {
+                        self.complete_root_async(agent_id);
+                    }
                     self.set_status(truncate_words(&human, 90));
                     self.msg_version = self.msg_version.wrapping_add(1);
                     self.save_chats();
@@ -2785,6 +2802,11 @@ impl App {
                     history,
                 } => {
                     let viewed = self.is_viewed(&chat_id);
+                    let root_agent_id = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .map(|c| c.agent_id.clone());
                     if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
                         c.running = false;
                         c.turn_started_ms = 0;
@@ -2800,6 +2822,9 @@ impl App {
                             "system",
                             format!("Compaction complete.\n{text}"),
                         ));
+                    }
+                    if let Some(agent_id) = root_agent_id {
+                        self.complete_root_async(agent_id);
                     }
                     self.save_chats();
                 }
@@ -3150,16 +3175,21 @@ impl App {
             .nth(ordinal)
             .map(|(i, _)| i);
         let from_exec = first_exec_at_or_after(&chat.agent_id, user.ts_ms);
-        let c = self.active_mut();
-        if let Some(hi) = hist_at {
-            c.history.truncate(hi);
+        {
+            let c = self.active_mut();
+            if let Some(hi) = hist_at {
+                c.history.truncate(hi);
+            }
+            c.messages.truncate(u_idx);
         }
-        c.messages.truncate(u_idx);
         if !regenerate {
-            c.messages.push(DisplayMsg::new(
-                "system",
-                "Reverted to before that message.",
-            ));
+            // Revert puts the user text back in the input box for editing
+            // (no "reverted" system message in the transcript; the status
+            // line reports it). Retry/regenerate never touches the input.
+            self.input = user.text.clone();
+            self.cursor = theme::char_len(&self.input);
+            self.history_idx = None;
+            self.history_draft.clear();
         }
         self.msg_version = self.msg_version.wrapping_add(1);
         self.msg_cache = None;
@@ -3489,21 +3519,6 @@ impl App {
                 }
             }
         }
-        if code == KeyCode::Char('m') && !ctrl && !alt && self.input.is_empty() {
-            let row = self
-                .sidebar_rects
-                .iter()
-                .find(|(_, id)| id == &self.active_id)
-                .map(|(r, _)| *r);
-            self.menu_anchor = row;
-            self.chat_menu = Some(ChatMenu {
-                chat_id: self.active_id.clone(),
-                selected: 0,
-                scroll: 0,
-            });
-            return;
-        }
-
         // Shift+Enter (and Ctrl+J, which some terminals report as
         // Char('\n')) insert a newline instead of submitting. Plain
         // Enter still submits / accepts the autocomplete below.
@@ -3612,8 +3627,8 @@ impl App {
                 // unaffected (board wakes re-wake main naturally).
                 let now = now_ms_local();
                 if self.last_esc_ms > 0 && now.saturating_sub(self.last_esc_ms) <= 600 {
-                    let id = self.active_id.clone();
-                    self.signal_interrupt(&id, true);
+                    let agent_id = self.active().agent_id.clone();
+                    crate::agent::signal_agent_interrupt(&agent_id);
                     self.last_esc_ms = 0;
                     self.set_status("interrupt sent (main agent)");
                 } else {
@@ -3683,7 +3698,7 @@ impl App {
         let reg = self.graph_registry();
         let root = self.active().agent_id.clone();
         let entries = ui_graph::chat_subtree(&reg, &root);
-        let layout = ui_graph::layout_graph3(&entries);
+        let layout = ui_graph::layout_graph3_aligned(&entries);
         let (w, h) = crossterm::terminal::size().unwrap_or((100, 30));
         self.graph_offset = (0, 0);
         self.graph_zoom =
@@ -3854,7 +3869,7 @@ impl App {
         let reg = self.graph_registry();
         let root = self.active().agent_id.clone();
         let entries = ui_graph::chat_subtree(&reg, &root);
-        let layout = ui_graph::layout_graph3(&entries);
+        let layout = ui_graph::layout_graph3_aligned(&entries);
         let mut ids: Vec<String> = layout.agents.iter().map(|a| a.id.clone()).collect();
         ids.extend(layout.groups.iter().map(|g| format!("group:{}", g.gid)));
         if ids.is_empty() {
@@ -4065,9 +4080,11 @@ impl App {
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = matches!(me.kind, MouseEventKind::ScrollDown);
+                // Wheel anywhere in the sidebar column (any y) scrolls
+                // the sidebar — checked before the messages branch.
                 let over_sidebar = self
                     .sidebar_area
-                    .map(|r| rect_contains(r, x, y))
+                    .map(|r| x >= r.x && x < r.x + r.width)
                     .unwrap_or(false);
                 if over_sidebar && self.chat_menu.is_none() {
                     // Wheel anywhere over the sidebar (not just on a chat
@@ -4452,11 +4469,7 @@ impl App {
                     }
                     return;
                 }
-                if up {
-                    self.graph_offset.1 += 2;
-                } else {
-                    self.graph_offset.1 -= 2;
-                }
+                self.graph_offset = graph_offset_after_wheel(self.graph_offset, !up);
                 self.clamp_graph_offset();
             }
             _ => {}
@@ -4576,7 +4589,7 @@ impl App {
                 KeyCode::Enter => {
                     let m = self
                         .modal
-                        .selected_model()
+                        .effective_model()
                         .map(|m| m.id.clone())
                         .unwrap_or_else(|| {
                             let p = self.modal.preset();
@@ -4685,37 +4698,19 @@ impl App {
         self.draw_picker(f);
     }
 
-    /// Effective stage for a chat's sidebar dot: a turn in flight (or a
-    /// running root agent) is `"in progress"`; otherwise the root
-    /// agent's own `stage_of`. Completed/failed/killed roots keep their
-    /// static dots even if a stale descendant record lingers.
-    fn chat_stage(reg: &Registry, chat: &ChatSession) -> &'static str {
-        if chat.running {
-            return "in progress";
-        }
-        reg.agents
-            .get(&chat.agent_id)
-            .map(|a| stage_of(&a.status))
-            .unwrap_or("inactive")
-    }
-
-    /// Sidebar dot for a chat: spins ONLY while this process is running
-    /// the chat (`chat.running`) or its root agent is actually Running.
-    /// A SleepingMonitor root reads as inactive (static `◌`), and a
-    /// stale Running root from a previous process is settled on boot.
+    /// Sidebar dot for a chat: spinner ONLY while this chat is running
+    /// (`chat.running`) or ITS root agent is Running (per-chat gate —
+    /// never a global "anything running" flag); a green `●` ONLY for
+    /// unread chats; otherwise a blank gutter. Stale Running roots are
+    /// settled on boot and fresh roots start Completed, so an idle
+    /// current chat never spins.
     fn chat_dot(reg: &Registry, chat: &ChatSession, at: u64) -> (&'static str, Style) {
-        let root_status = reg.agents.get(&chat.agent_id).map(|a| a.status);
-        let spinning = chat.running || root_status.map(is_spinning_status).unwrap_or(false);
-        if spinning {
-            return (spin_glyph(at), Style::default().fg(Palette::warn()));
-        }
-        match root_status {
-            Some(AgentStatus::Paused)
-            | Some(AgentStatus::SleepingMonitor)
-            | Some(AgentStatus::Archived) => ("◌", Style::default().fg(Palette::fg_subtle())),
-            Some(st) => stage_dot(stage_of(&st), at),
-            None => stage_dot("inactive", at),
-        }
+        let root_running = reg
+            .agents
+            .get(&chat.agent_id)
+            .map(|a| is_spinning_status(a.status))
+            .unwrap_or(false);
+        chat_gutter(chat.running || root_running, chat.unread, at)
     }
 
     fn draw_sidebar_rail(&mut self, f: &mut Frame, area: Rect, _tick: u64) {
@@ -4725,11 +4720,13 @@ impl App {
         self.sidebar_area = Some(area);
         // Collapsed rail is 3 cells wide; the toggle glyph is centred
         // and lights up with the accent colour on hover.
+        // Full rail height x rail width (3) hit rect: any click on the
+        // collapsed rail expands the sidebar.
         let toggle = Rect {
             x: area.x,
             y: area.y,
-            width: area.width,
-            height: 1,
+            width: area.width.min(3),
+            height: area.height,
         };
         self.collapse_rect = Some(toggle);
         let toggle_style = if self.is_hovered(toggle) {
@@ -4739,11 +4736,11 @@ impl App {
         };
         let glyph_x = area.x + area.width / 2;
         f.render_widget(
-            Paragraph::new(Span::styled("›", toggle_style)),
+            Paragraph::new(Span::styled("››", toggle_style)),
             Rect {
-                x: glyph_x,
+                x: area.x + (area.width.saturating_sub(2) / 2),
                 y: area.y,
-                width: 1,
+                width: 2.min(area.width),
                 height: 1,
             },
         );
@@ -4763,21 +4760,7 @@ impl App {
         {
             let y = area.y + 2 + row as u16;
             let c = &self.chats[i];
-            let stage = Self::chat_stage(&reg, c);
-            let (mark, _style) = Self::chat_dot(&reg, c, at);
-            let spinning = c.running
-                || reg
-                    .agents
-                    .get(&c.agent_id)
-                    .map(|a| is_spinning_status(a.status))
-                    .unwrap_or(false);
-            let (mark, style) = if c.unread && !spinning && stage == "inactive" {
-                ("•", theme::accent_text())
-            } else if c.id == self.active_id {
-                (mark, theme::accent_text())
-            } else {
-                (mark, _style)
-            };
+            let (mark, style) = Self::chat_dot(&reg, c, at);
             f.render_widget(
                 Paragraph::new(Span::styled(mark, style)),
                 Rect {
@@ -4833,11 +4816,11 @@ impl App {
             theme::subtle()
         };
         f.render_widget(
-            Paragraph::new(Span::styled("‹", collapse_style)),
+            Paragraph::new(Span::styled("‹‹", collapse_style)),
             Rect {
-                x: collapse.x + 1,
+                x: collapse.x,
                 y: collapse.y,
-                width: 1,
+                width: 2.min(collapse.width),
                 height: 1,
             },
         );
@@ -4931,34 +4914,13 @@ impl App {
                 if y >= area.y + area.height {
                     break;
                 }
-                let (cid, ctitle, cstage, cunread, cglyph, cgutter_style, cspinning) = {
+                let (cid, ctitle, gutter, gutter_style) = {
                     let c = &self.chats[i];
                     let (g, s) = Self::chat_dot(&reg, c, at);
-                    let spinning = c.running
-                        || reg
-                            .agents
-                            .get(&c.agent_id)
-                            .map(|a| is_spinning_status(a.status))
-                            .unwrap_or(false);
-                    (
-                        c.id.clone(),
-                        c.title.clone(),
-                        Self::chat_stage(&reg, c),
-                        c.unread,
-                        g,
-                        s,
-                        spinning,
-                    )
+                    (c.id.clone(), c.title.clone(), g, s)
                 };
                 let active = cid == self.active_id;
                 let is_renaming = self.rename_chat_id.as_deref() == Some(cid.as_str());
-                let (gutter, gutter_style) = (cglyph, cgutter_style);
-                let (gutter, gutter_style) =
-                    if cunread && !cspinning && cstage == "inactive" && !active {
-                        ("•", theme::accent_text())
-                    } else {
-                        (gutter, gutter_style)
-                    };
                 let rail = if active { "›" } else { " " };
                 let r = Rect {
                     x: area.x,
@@ -5990,85 +5952,91 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
 
         let reserved = lines.len() as u16 + 2; // footer + one gap row
         let max_rows = left.height.saturating_sub(reserved) as usize;
-        // Keep the selection inside the window: the offset follows
-        // `discovered_idx` (keys and wheel both just move the index).
-        let header_rows = sections.iter().filter(|(_, m)| !m.is_empty()).count();
-        let cap_models = max_rows.saturating_sub(header_rows).max(1);
-        self.modal.list_offset = scroll_offset_for(
-            self.modal.effective_idx(),
-            self.modal.list_offset,
-            cap_models,
-            self.modal.visible.len(),
-        );
-        let mut drawn = 0usize;
+        // Flat display rows (section headers + models) so the window
+        // is computed in the same units it renders in: `list_offset`
+        // (a flat-row offset) follows `effective_idx()` — hover or
+        // keyboard/wheel selection — every frame, guaranteeing that
+        // row is inside the window. Key/wheel/hover only move the
+        // selection index; this draw-time follow does the rest.
+        #[derive(Clone)]
+        enum PickerRow {
+            Header(String),
+            Model(usize),
+        }
+        let mut flat: Vec<PickerRow> = Vec::new();
         for (label, members) in &sections {
-            if drawn >= max_rows {
-                break;
-            }
-            // Skip section headers whose rows are all scrolled past.
-            let any_visible = members.iter().any(|vi| {
-                self.modal
-                    .visible
-                    .iter()
-                    .position(|v| v == vi)
-                    .map(|pos| pos >= self.modal.list_offset)
-                    .unwrap_or(false)
-            });
-            if !any_visible {
+            if members.is_empty() {
                 continue;
             }
-            lines.push(Line::from(Span::styled(
-                format!("-- {label}"),
-                theme::subtle(),
-            )));
-            drawn += 1;
-            for vi in members {
-                if drawn >= max_rows {
-                    break;
+            flat.push(PickerRow::Header(label.clone()));
+            flat.extend(members.iter().map(|vi| PickerRow::Model(*vi)));
+        }
+        let eff_vi = self.modal.visible.get(self.modal.effective_idx()).copied();
+        let eff_flat = eff_vi
+            .and_then(|vi| {
+                flat.iter()
+                    .position(|r| matches!(r, PickerRow::Model(v) if *v == vi))
+            })
+            .unwrap_or(0);
+        self.modal.list_offset = scroll_offset_for(
+            eff_flat,
+            self.modal.list_offset,
+            max_rows.max(1),
+            flat.len(),
+        );
+        let offset = self.modal.list_offset;
+        let mut drawn = 0usize;
+        for row in flat.iter().skip(offset).take(max_rows.max(1)) {
+            match row {
+                PickerRow::Header(label) => {
+                    lines.push(Line::from(Span::styled(
+                        format!("-- {label}"),
+                        theme::subtle(),
+                    )));
+                    drawn += 1;
                 }
-                let pos = self.modal.visible.iter().position(|v| v == vi).unwrap_or(0);
-                if pos < self.modal.list_offset {
-                    continue;
+                PickerRow::Model(vi) => {
+                    let pos = self.modal.visible.iter().position(|v| v == vi).unwrap_or(0);
+                    let m = &self.modal.discovered[*vi];
+                    let y = left.y + lines.len() as u16;
+                    let row_rect = Rect {
+                        x: left.x,
+                        y,
+                        width: left.width,
+                        height: 1,
+                    };
+                    if y < left.y + left.height {
+                        self.modal_model_rects.push((pos, row_rect));
+                    }
+                    let selected = pos == self.modal.discovered_idx;
+                    let nm = format!(
+                        "{}{}",
+                        if selected { ">" } else { " " },
+                        truncate_words(&m.name, name_w.saturating_sub(1))
+                    );
+                    let ctx = theme::shorten_context(m.context_length.unwrap_or(0));
+                    let price = price_label(m);
+                    let row_text = format!(
+                        "{:<name_w$} {:>ctx_w$} {:>price_w$}",
+                        nm,
+                        ctx,
+                        price,
+                        name_w = name_w,
+                        ctx_w = ctx_w,
+                        price_w = price_w
+                    );
+                    let style = if selected {
+                        chip_style()
+                    } else if self.is_hovered(row_rect) {
+                        chip_hover_style()
+                    } else if m.deprecated {
+                        theme::subtle()
+                    } else {
+                        theme::body()
+                    };
+                    lines.push(Line::from(Span::styled(row_text, style)));
+                    drawn += 1;
                 }
-                let m = &self.modal.discovered[*vi];
-                let y = left.y + lines.len() as u16;
-                let row_rect = Rect {
-                    x: left.x,
-                    y,
-                    width: left.width,
-                    height: 1,
-                };
-                if y < left.y + left.height {
-                    self.modal_model_rects.push((pos, row_rect));
-                }
-                let selected = pos == self.modal.discovered_idx;
-                let nm = format!(
-                    "{}{}",
-                    if selected { ">" } else { " " },
-                    truncate_words(&m.name, name_w.saturating_sub(1))
-                );
-                let ctx = theme::shorten_context(m.context_length.unwrap_or(0));
-                let price = price_label(m);
-                let row = format!(
-                    "{:<name_w$} {:>ctx_w$} {:>price_w$}",
-                    nm,
-                    ctx,
-                    price,
-                    name_w = name_w,
-                    ctx_w = ctx_w,
-                    price_w = price_w
-                );
-                let style = if selected {
-                    chip_style()
-                } else if self.is_hovered(row_rect) {
-                    chip_hover_style()
-                } else if m.deprecated {
-                    theme::subtle()
-                } else {
-                    theme::body()
-                };
-                lines.push(Line::from(Span::styled(row, style)));
-                drawn += 1;
             }
         }
         if drawn == 0 {
@@ -6233,7 +6201,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         let reg = self.graph_registry();
         let root = self.active().agent_id.clone();
         let entries = ui_graph::chat_subtree(&reg, &root);
-        let layout = ui_graph::layout_graph3(&entries);
+        let layout = ui_graph::layout_graph3_aligned(&entries);
         // Selection ids: agent ids verbatim, groups as `group:{gid}`.
         let selection_valid = self
             .graph_selected
@@ -6328,60 +6296,49 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
             }
         }
 
-        // 2) Edges from the flat layout (`layout_graph3`): orthogonal
-        //    routes in the gutters between boxes — delegator -> lead
-        //    crosses the group top border (the border cell is overdrawn
-        //    with `┬` after the group rects in step 3), peer -> lead
-        //    rises through the gutter between the lead and peer rows
-        //    on a horizontal bus.
+        // 2) Edges (bands first, then edges, then groups, then agents):
+        // orthogonal routes in the gutters between boxes. Group rects
+        // are NEVER edge endpoints: the synthetic `(gid, lead)` edges
+        // are skipped — the delegator -> lead route crosses the group
+        // top border at the lead's centre column, where step 3
+        // overdraws the `┬` junction on that border row.
         {
             let buf = f.buffer_mut();
-            // (from_cx, from_top, from_bottom, to_cx, to_top, to_bottom, upward, to_is_lead)
-            #[allow(clippy::type_complexity)]
-            let mut routes: Vec<(i32, i32, i32, i32, i32, i32, bool, String)> = Vec::new();
-            let anchor = |id: &str,
-                          screen: &std::collections::HashMap<String, (i32, i32, i32, i32)>|
-             -> Option<(i32, i32, i32)> {
-                screen
-                    .get(id)
-                    .map(|&(sx, sy, w, h)| (sx + w / 2, sy, sy + h - 1))
-            };
+            let group_gids: std::collections::HashSet<&str> =
+                layout.groups.iter().map(|g| g.gid.as_str()).collect();
+            let lead_group: std::collections::HashMap<&str, &ui_graph::GroupSlot> = layout
+                .groups
+                .iter()
+                .filter(|g| !g.lead_id.is_empty())
+                .map(|g| (g.lead_id.as_str(), g))
+                .collect();
             for (from, to) in &layout.edges {
-                let (Some(fa), Some(ta)) = (
-                    anchor(from, &screen_rects).or_else(|| anchor(from, &group_screen)),
-                    anchor(to, &screen_rects).or_else(|| anchor(to, &group_screen)),
-                ) else {
+                if group_gids.contains(from.as_str()) {
+                    continue;
+                }
+                let (Some(fa), Some(ta)) = (screen_rects.get(from), screen_rects.get(to)) else {
                     continue;
                 };
-                let upward = (ta.1 + ta.2) / 2 < (fa.1 + fa.2) / 2;
-                routes.push((fa.0, fa.1, fa.2, ta.0, ta.1, ta.2, upward, to.clone()));
-            }
-            for &(ax, a_top, a_bottom, bx, b_top, b_bottom, upward, ref _to) in &routes {
-                let (points, c1, c2): (Vec<(i32, i32)>, char, char) = if upward {
-                    let mut chan = a_top - 1;
-                    if chan <= b_bottom {
-                        chan = (a_top + b_bottom) / 2;
+                let (ax, a_top, a_bottom) = (fa.0 + fa.2 / 2, fa.1, fa.1 + fa.3 - 1);
+                let (bx, b_top, b_bottom) = (ta.0 + ta.2 / 2, ta.1, ta.1 + ta.3 - 1);
+                let (kind, group_top) = match lead_group.get(to.as_str()) {
+                    Some(g) if g.member_ids.iter().any(|m| m == from) => {
+                        (GraphEdgeKind::PeerToLead, b_top)
                     }
-                    let g1 = if bx > ax { '└' } else { '┘' };
-                    let g2 = if bx > ax { '┘' } else { '└' };
-                    (
-                        vec![(ax, a_top), (ax, chan), (bx, chan), (bx, b_bottom)],
-                        g1,
-                        g2,
-                    )
-                } else {
-                    let mut chan = a_bottom + 1;
-                    if chan >= b_top {
-                        chan = (a_bottom + b_top) / 2;
+                    Some(g) => (
+                        GraphEdgeKind::DelegatorToLead,
+                        group_screen.get(&g.gid).map(|r| r.1).unwrap_or(b_top),
+                    ),
+                    None => {
+                        if (ta.1 + ta.3) / 2 >= (fa.1 + fa.3) / 2 {
+                            (GraphEdgeKind::PlainDown, b_top)
+                        } else {
+                            (GraphEdgeKind::PlainUp, b_top)
+                        }
                     }
-                    let g1 = if bx > ax { '┌' } else { '┐' };
-                    let g2 = if bx > ax { '└' } else { '┘' };
-                    (
-                        vec![(ax, a_bottom), (ax, chan), (bx, chan), (bx, b_top)],
-                        g1,
-                        g2,
-                    )
                 };
+                let (points, c1, c2) =
+                    graph_edge_points(kind, ax, a_top, a_bottom, bx, b_top, b_bottom, group_top);
                 for seg in points.windows(2) {
                     let (x1, y1) = seg[0];
                     let (x2, y2) = seg[1];
@@ -6399,7 +6356,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         }
                     }
                 }
-                if points.len() == 4 {
+                if points.len() == 4 && ax != bx {
                     edge_cell(
                         buf,
                         points[1].0 as i16,
@@ -6606,13 +6563,24 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         let mut lines = vec![Line::from(Span::styled("Board", theme::accent_text()))];
         let tail_start = filtered.len().saturating_sub(20);
         for m in &filtered[tail_start..] {
-            let arrow = if m.from == id {
+            let from_here = m.from == id
+                || group_members
+                    .as_ref()
+                    .map(|mem| mem.contains(&m.from))
+                    .unwrap_or(false);
+            let to_here = m.to == id
+                || group_members
+                    .as_ref()
+                    .map(|mem| mem.contains(&m.to))
+                    .unwrap_or(false);
+            let arrow = if from_here && !to_here {
                 "\u{2192}"
-            } else if m.to == id {
+            } else if to_here && !from_here {
                 "\u{2190}"
             } else {
                 "\u{25b8}"
             };
+            let incoming = to_here && !from_here;
             let first = m
                 .body
                 .lines()
@@ -6624,10 +6592,22 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 ui_graph::display_label(reg, &m.from),
                 ui_graph::display_label(reg, &m.to),
             );
-            lines.push(Line::from(Span::styled(
-                truncate_words(&text, width.max(8)),
-                theme::muted(),
-            )));
+            let text = truncate_words(&text, width.max(8));
+            if incoming {
+                // Incoming to this agent/group: chat user-row treatment
+                // (accent_soft wash, full width).
+                let style = Style::default()
+                    .fg(Palette::fg())
+                    .bg(Palette::accent_soft());
+                let mut padded = text;
+                let n = theme::char_len(&padded);
+                if n < width {
+                    padded.push_str(&" ".repeat(width - n));
+                }
+                lines.push(Line::from(Span::styled(padded, style)));
+            } else {
+                lines.push(Line::from(Span::styled(text, theme::muted())));
+            }
         }
         lines.push(Line::from(""));
         lines
@@ -6817,7 +6797,11 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 if is_group {
                     if let Some(g) = reg.groups.get(gid) {
                         lines.push(Line::from(Span::styled(
-                            format!("G{} · {}", ui_graph::group_num(&g.id), g.state.label()),
+                            format!(
+                                "{} · {}",
+                                ui_graph::group_ordinal_label(reg, &g.id),
+                                g.state.label()
+                            ),
                             theme::accent_text(),
                         )));
                         lines.push(Line::from(Span::styled(
@@ -7486,16 +7470,16 @@ fn is_spinning_status(st: AgentStatus) -> bool {
     matches!(st, AgentStatus::Running)
 }
 
-/// Stage-gated status dot: spinner only while `"in progress"`, otherwise
-/// a static colored dot per stage (single char, never animated).
-/// Status-level gating lives in [`status_stage_dot`]/`chat_dot`.
-fn stage_dot(stage: &str, tick: u64) -> (&'static str, Style) {
-    match stage {
-        "in progress" => (spin_glyph(tick), Style::default().fg(Palette::warn())),
-        "successful" => ("●", Style::default().fg(Palette::success())),
-        "failed" => ("●", Style::default().fg(Palette::error())),
-        "killed" => ("●", Style::default().fg(Palette::fg_subtle())),
-        _ => ("·", Style::default().fg(Palette::fg_subtle())),
+/// Pure sidebar-gutter logic: running (this chat's root Running or the
+/// chat turn live) spins; else unread shows a green dot; else blank.
+/// `tick` is the wall-clock [`anim_tick`].
+fn chat_gutter(running_root: bool, unread: bool, tick: u64) -> (&'static str, Style) {
+    if running_root {
+        (spin_glyph(tick), Style::default().fg(Palette::warn()))
+    } else if unread {
+        ("●", Style::default().fg(Palette::success()))
+    } else {
+        (" ", Style::default())
     }
 }
 
@@ -7525,6 +7509,7 @@ enum DeltaMarker {
     Text,
 }
 
+#[allow(dead_code)]
 fn parse_delta_marker(text: &str) -> DeltaMarker {
     if let Some(rest) = text.strip_prefix("\u{1}REASON:") {
         return DeltaMarker::Reasoning(rest.to_string());
@@ -7542,6 +7527,70 @@ fn parse_delta_marker(text: &str) -> DeltaMarker {
         return DeltaMarker::ToolDone { name, status };
     }
     DeltaMarker::Text
+}
+
+/// One ordered piece of a delta chunk after marker stripping.
+#[derive(Debug, Clone, PartialEq)]
+enum DeltaSeg {
+    Text(String),
+    Reasoning(String),
+    ToolStart { name: String, summary: String },
+    ToolDone { name: String, status: String },
+}
+
+/// Split a delta chunk into ordered segments, stripping every marker
+/// (`\u{1}REASON:`, `\u{1}TOOL:name:summary`, `\u{2}TOOL:name:status`)
+/// wherever it appears, so plain streaming text never leaks a marker
+/// and reasoning/tool text never lands in the transcript. A segment
+/// runs until the next marker start, preserving received order.
+fn delta_segments(text: &str) -> Vec<DeltaSeg> {
+    const MARKERS: [&str; 3] = ["\u{1}REASON:", "\u{1}TOOL:", "\u{2}TOOL:"];
+    let mut out: Vec<DeltaSeg> = Vec::new();
+    let mut rest = text;
+    loop {
+        let mut best: Option<(usize, &str)> = None;
+        for marker in MARKERS {
+            if let Some(i) = rest.find(marker) {
+                if best.map(|(b, _)| i < b).unwrap_or(true) {
+                    best = Some((i, marker));
+                }
+            }
+        }
+        let Some((idx, marker)) = best else {
+            if !rest.is_empty() {
+                out.push(DeltaSeg::Text(rest.to_string()));
+            }
+            break;
+        };
+        if idx > 0 {
+            out.push(DeltaSeg::Text(rest[..idx].to_string()));
+        }
+        let after = &rest[idx + marker.len()..];
+        let end = after.find(&['\u{1}', '\u{2}'][..]).unwrap_or(after.len());
+        let seg = &after[..end];
+        if marker == "\u{1}REASON:" {
+            if !seg.is_empty() {
+                out.push(DeltaSeg::Reasoning(seg.to_string()));
+            }
+        } else {
+            let mut parts = seg.splitn(2, ':');
+            let name = parts.next().unwrap_or("").to_string();
+            let tail = parts.next().unwrap_or("").to_string();
+            if marker == "\u{1}TOOL:" {
+                out.push(DeltaSeg::ToolStart {
+                    name,
+                    summary: tail,
+                });
+            } else {
+                out.push(DeltaSeg::ToolDone { name, status: tail });
+            }
+        }
+        if end >= after.len() {
+            break;
+        }
+        rest = &after[end..];
+    }
+    out
 }
 
 /// Message wheel: `scroll` is the offset-from-bottom. Wheel down moves
@@ -7572,6 +7621,17 @@ fn sidebar_scroll_after_wheel(current: usize, down: bool) -> usize {
         current.saturating_add(2)
     } else {
         current.saturating_sub(2)
+    }
+}
+
+/// Graph wheel: `screen_pos` maps `screen = (graph - offset) * zoom +
+/// origin`, and dragging down (dy > 0) does `offset.y -= dy` so content
+/// follows the mouse. Wheel down must equal drag down: offset.y -= 2.
+fn graph_offset_after_wheel(offset: (i32, i32), down: bool) -> (i32, i32) {
+    if down {
+        (offset.0, offset.1.saturating_sub(2))
+    } else {
+        (offset.0, offset.1.saturating_add(2))
     }
 }
 
@@ -7897,12 +7957,77 @@ fn graph_status_color(s: AgentStatus) -> ratatui::style::Color {
     }
 }
 
-/// Short popup label: `G{n}` for groups, `display_label` for agents.
+/// Short popup label: `G{n}` (per-level group ordinal) for groups,
+/// `display_label` for agents.
 fn popup_short_label(reg: &Registry, id: &str) -> String {
     if let Some(gid) = id.strip_prefix("group:") {
-        format!("G{}", ui_graph::group_num(gid))
+        ui_graph::group_ordinal_label(reg, gid)
     } else {
         ui_graph::display_label(reg, id)
+    }
+}
+
+/// The single id in `ids` whose label (per `label_of`) equals `needle`, or
+/// `None` when there is no match or the label is ambiguous in `ids`.
+fn unique_matching_label(
+    ids: &[String],
+    needle: &str,
+    mut label_of: impl FnMut(&str) -> String,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    for id in ids {
+        if label_of(id) == needle {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(id.clone());
+        }
+    }
+    found
+}
+
+/// Resolve a typed `/wake|/pause|/stop` argument to an agent id: exact raw
+/// id first, then a full label (`L1G1A1`) or short label (`A1`) that is
+/// unique within the active chat's subtree, then a globally unique full
+/// label, then a unique raw-id prefix. Ambiguous labels/prefixes resolve
+/// to `None` rather than guessing.
+fn resolve_typed_agent_ref(reg: &Registry, root_agent_id: &str, needle: &str) -> Option<String> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    if reg.agents.contains_key(needle) {
+        return Some(needle.to_string());
+    }
+    let subtree_ids: Vec<String> = ui_graph::chat_subtree(reg, root_agent_id)
+        .iter()
+        .filter(|e| e.role != ui_graph::GraphRole::Boundary)
+        .map(|e| e.id.clone())
+        .collect();
+    if let Some(id) =
+        unique_matching_label(&subtree_ids, needle, |id| ui_graph::display_full(reg, id))
+    {
+        return Some(id);
+    }
+    if let Some(id) =
+        unique_matching_label(&subtree_ids, needle, |id| ui_graph::display_label(reg, id))
+    {
+        return Some(id);
+    }
+    let all_ids: Vec<String> = reg.agents.keys().cloned().collect();
+    if let Some(id) = unique_matching_label(&all_ids, needle, |id| ui_graph::display_full(reg, id))
+    {
+        return Some(id);
+    }
+    let mut prefixed: Vec<&String> = reg
+        .agents
+        .keys()
+        .filter(|k| k.starts_with(needle))
+        .collect();
+    prefixed.sort();
+    match prefixed.as_slice() {
+        [only] => Some((*only).clone()),
+        _ => None,
     }
 }
 
@@ -7991,6 +8116,70 @@ fn summarize_tool_args(tool: &str, args: &serde_json::Value) -> String {
         raw
     };
     truncate_words(&first_line(&raw), 120)
+}
+
+/// Chronological per-turn synthesis: exactly one Thought row (summary =
+/// first assistant line, else `called {tools}`, else first reasoning
+/// line), then the tool rows, then the assistant text. Thought duration
+/// renders from assistant_ts - user_ts; its expanded body is the
+/// captured live reasoning, else the full assistant text.
+fn synthesise_turn_messages(
+    tool_rows: Vec<DisplayMsg>,
+    assistant: Option<DisplayMsg>,
+    captured_reasoning: String,
+) -> Vec<DisplayMsg> {
+    let thought_text = assistant
+        .as_ref()
+        .and_then(|a| {
+            a.text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if tool_rows.is_empty() {
+                None
+            } else {
+                let mut names: Vec<&str> = Vec::new();
+                for r in &tool_rows {
+                    if !r.tool_name.is_empty() && !names.contains(&r.tool_name.as_str()) {
+                        names.push(r.tool_name.as_str());
+                    }
+                }
+                Some(format!("called {}", names.join(", ")))
+            }
+        })
+        .or_else(|| {
+            captured_reasoning
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+        })
+        .or_else(|| assistant.as_ref().map(|_| String::new()));
+    let mut out: Vec<DisplayMsg> = Vec::new();
+    if let Some(summary) = thought_text {
+        let mut thought = DisplayMsg::new("assistant", summary);
+        thought.thought = true;
+        thought.ts_ms = assistant
+            .as_ref()
+            .map(|a| a.ts_ms)
+            .unwrap_or_else(now_ms_local);
+        thought.tool_out = if !captured_reasoning.trim().is_empty() {
+            captured_reasoning
+        } else {
+            assistant
+                .as_ref()
+                .map(|a| a.text.clone())
+                .unwrap_or_default()
+        };
+        out.push(thought);
+    }
+    out.extend(tool_rows);
+    if let Some(m) = assistant {
+        out.push(m);
+    }
+    out
 }
 
 /// Synthesise tool DisplayMsgs from a history slice: each tool call a
@@ -8399,6 +8588,75 @@ fn status_style(s: AgentStatus) -> Style {
 /// Draw one graph edge cell in `border_dim`, clipped to the canvas. The
 /// style patch changes only the foreground, preserving the cell background
 /// (canvas bg outside a boundary, surface inside it).
+/// Edge route classification for the graph draw (see step 2 there).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GraphEdgeKind {
+    /// Outside delegator -> group lead: down to the gutter row just
+    /// above the group (`group_top - 1`), across to the lead centre,
+    /// then down through the group top border (`┬` drawn in step 3)
+    /// to the lead's top centre.
+    DelegatorToLead,
+    /// Peer (below the lead, same group) -> lead: up to the bus row
+    /// between the rows (`lead_bottom + 1`), across, then up to the
+    /// lead's bottom centre.
+    PeerToLead,
+    /// Plain parent -> child (or reverse): gutter midway rule.
+    PlainDown,
+    PlainUp,
+}
+
+/// Orthogonal route points + corner glyphs at points[1]/points[2].
+/// Corners are only meaningful when `ax != bx` (a straight vertical
+/// route draws no corners).
+#[allow(clippy::too_many_arguments)]
+fn graph_edge_points(
+    kind: GraphEdgeKind,
+    ax: i32,
+    a_top: i32,
+    a_bottom: i32,
+    bx: i32,
+    b_top: i32,
+    b_bottom: i32,
+    group_top: i32,
+) -> (Vec<(i32, i32)>, char, char) {
+    match kind {
+        GraphEdgeKind::DelegatorToLead | GraphEdgeKind::PlainDown => {
+            let mut chan = if kind == GraphEdgeKind::DelegatorToLead {
+                group_top - 1
+            } else {
+                a_bottom + 1
+            };
+            if chan <= a_bottom || chan >= b_top {
+                chan = (a_bottom + b_top) / 2;
+            }
+            let g1 = if bx > ax { '┌' } else { '┐' };
+            let g2 = if bx > ax { '└' } else { '┘' };
+            (
+                vec![(ax, a_bottom), (ax, chan), (bx, chan), (bx, b_top)],
+                g1,
+                g2,
+            )
+        }
+        GraphEdgeKind::PeerToLead | GraphEdgeKind::PlainUp => {
+            let mut chan = if kind == GraphEdgeKind::PeerToLead {
+                b_bottom + 1
+            } else {
+                a_top - 1
+            };
+            if chan >= a_top || chan <= b_bottom {
+                chan = (a_top + b_bottom) / 2;
+            }
+            let g1 = if bx > ax { '┌' } else { '┐' };
+            let g2 = if bx > ax { '┘' } else { '└' };
+            (
+                vec![(ax, a_top), (ax, chan), (bx, chan), (bx, b_bottom)],
+                g1,
+                g2,
+            )
+        }
+    }
+}
+
 fn edge_cell(buf: &mut Buffer, x: i16, y: i16, ch: char, area: Rect, bottom: u16) {
     if !in_canvas(x, y, area, bottom) {
         return;
@@ -9131,14 +9389,11 @@ fn price_side_label(kind: PriceKind, v: Option<f64>) -> String {
 
 /// PRICE column: both directions, e.g. `in $0.15/M · out $0.60/M`.
 fn price_label(m: &ModelInfo) -> String {
-    match m.price_kind {
-        PriceKind::Fixed => format!(
-            "in {} · out {}",
-            theme::format_price(m.prompt_price),
-            theme::format_price(m.completion_price)
-        ),
-        kind => price_side_label(kind, m.prompt_price),
-    }
+    format!(
+        "in {} · out {}",
+        price_side_label(m.price_kind, m.prompt_price),
+        price_side_label(m.price_kind, m.completion_price)
+    )
 }
 
 fn centered_box(area: Rect, w: u16, h: u16) -> Rect {
@@ -9287,13 +9542,14 @@ mod tests {
         let entries = ui_graph::chat_subtree(&reg, "main");
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, vec!["main", "a", "b"]);
-        let layout = ui_graph::layout_graph(&entries);
-        let root = layout.nodes.iter().find(|n| n.entry.id == "main").unwrap();
-        let a = layout.nodes.iter().find(|n| n.entry.id == "a").unwrap();
-        let b = layout.nodes.iter().find(|n| n.entry.id == "b").unwrap();
-        assert_eq!(root.y_off, 0);
-        assert!(a.y_off > root.y_off && b.y_off > root.y_off);
-        assert_ne!(a.cx, b.cx);
+        let layout = ui_graph::layout_graph3_aligned(&entries);
+        let slot = |id: &str| layout.agents.iter().find(|a| a.id == id).unwrap();
+        let root = slot("main");
+        let a = slot("a");
+        let b = slot("b");
+        assert_eq!(root.y, 0);
+        assert!(a.y > root.y && b.y > root.y);
+        assert_ne!(a.x + a.w / 2, b.x + b.w / 2);
         assert!(layout.extent.0 > 0 && layout.extent.1 > 0);
     }
 
@@ -9328,15 +9584,73 @@ mod tests {
         assert!(entries
             .iter()
             .any(|e| e.id == "group:g" && e.role == GraphRole::Boundary));
-        let layout = ui_graph::layout_graph(&entries);
-        assert_eq!(layout.boundaries.len(), 1);
-        let b = &layout.boundaries[0];
+        let layout = ui_graph::layout_graph3_aligned(&entries);
+        assert_eq!(layout.groups.len(), 1);
+        let b = &layout.groups[0];
         assert_eq!(b.member_ids.len(), 2);
         assert_eq!(b.lead_id, "lead");
-        let lead_node = layout.nodes.iter().find(|n| n.entry.id == "lead").unwrap();
-        let (x, y) = ui_graph::node_center(lead_node);
+        let lead_slot = layout.agents.iter().find(|a| a.id == "lead").unwrap();
+        let (x, y) = (lead_slot.x + lead_slot.w / 2, lead_slot.y + lead_slot.h / 2);
         assert!(x >= b.rect.x && x < b.rect.x + b.rect.w);
         assert!(y >= b.rect.y && y < b.rect.y + b.rect.h);
+    }
+
+    #[test]
+    fn resolve_typed_agent_ref_labels_and_raw() {
+        let _home = test_home();
+        let mut reg = Registry::default();
+        reg.agents
+            .insert("main".into(), make_agent("main", 0, None));
+        let mut lead = make_agent("lead", 1, Some("main"));
+        lead.is_monitor = true;
+        lead.job_group = Some("group-94".into());
+        reg.agents.insert("lead".into(), lead);
+        let mut peer = make_agent("peer1", 1, Some("main"));
+        peer.job_group = Some("group-94".into());
+        reg.agents.insert("peer1".into(), peer);
+        reg.groups.insert(
+            "group-94".into(),
+            crate::agent::JobGroup {
+                id: "group-94".into(),
+                parent_agent: "main".into(),
+                state: JobGroupState::Running,
+                monitor: Some("lead".into()),
+                peers: vec!["peer1".into()],
+                task: "group task".into(),
+                disjoint_paths: vec![],
+                worktree_isolated: false,
+                created_unix: 0,
+            },
+        );
+
+        // Full label and unique short label resolve within the subtree.
+        assert_eq!(
+            resolve_typed_agent_ref(&reg, "main", "L1G1A1").as_deref(),
+            Some("peer1")
+        );
+        assert_eq!(
+            resolve_typed_agent_ref(&reg, "main", "A1").as_deref(),
+            Some("peer1")
+        );
+        // Root label resolves too.
+        assert_eq!(
+            resolve_typed_agent_ref(&reg, "main", "L0G0A0").as_deref(),
+            Some("main")
+        );
+        // Ambiguous short label (root A0 and lead A0) does not guess.
+        assert!(resolve_typed_agent_ref(&reg, "main", "A0").is_none());
+        // Exact raw id and unique raw prefix still work.
+        assert_eq!(
+            resolve_typed_agent_ref(&reg, "main", "peer1").as_deref(),
+            Some("peer1")
+        );
+        assert_eq!(
+            resolve_typed_agent_ref(&reg, "main", "pee").as_deref(),
+            Some("peer1")
+        );
+        // Unknown / empty input resolves to nothing.
+        assert!(resolve_typed_agent_ref(&reg, "main", "L9G9A9").is_none());
+        assert!(resolve_typed_agent_ref(&reg, "main", "  ").is_none());
     }
 
     #[test]
@@ -9789,10 +10103,6 @@ mod tests {
         assert_eq!(status_stage_dot(AgentStatus::Paused, 0).0, "◌");
         assert_eq!(status_stage_dot(AgentStatus::SleepingMonitor, 0).0, "◌");
         assert_eq!(status_stage_dot(AgentStatus::Archived, 0).0, "◌");
-        assert_eq!(stage_dot("successful", 0).0, "●");
-        assert_eq!(stage_dot("failed", 0).0, "●");
-        assert_eq!(stage_dot("killed", 0).0, "●");
-        assert_eq!(stage_dot("inactive", 0).0, "·");
     }
 
     #[test]
@@ -9869,6 +10179,84 @@ mod tests {
         assert_eq!(sidebar_scroll_after_wheel(4, true), 6);
         assert_eq!(sidebar_scroll_after_wheel(4, false), 2);
         assert_eq!(sidebar_scroll_after_wheel(0, false), 0);
+    }
+
+    #[test]
+    fn chat_gutter_rules() {
+        // Running wins over unread and rotates with the tick.
+        let (g0, s0) = chat_gutter(true, false, 0);
+        assert_eq!(g0, spin_glyph(0));
+        assert_eq!(s0.fg, Some(Palette::warn()));
+        assert_ne!(chat_gutter(true, true, 0).0, chat_gutter(true, true, 2).0);
+        assert_eq!(chat_gutter(true, true, 0).0, spin_glyph(0));
+        // Idle + unread: green success dot, tick-invariant.
+        let (g, s) = chat_gutter(false, true, 0);
+        assert_eq!(g, "●");
+        assert_eq!(s.fg, Some(Palette::success()));
+        assert_eq!(chat_gutter(false, true, 0).0, chat_gutter(false, true, 9).0);
+        // Idle + read: blank gutter (no dot at all).
+        assert_eq!(chat_gutter(false, false, 0).0, " ");
+        assert_eq!(chat_gutter(false, false, 7).0, " ");
+    }
+
+    #[test]
+    fn graph_wheel_down_matches_drag_down() {
+        // screen_pos subtracts offset; drag down does offset -= dy, so
+        // wheel down must decrease offset.y (content follows down).
+        assert_eq!(graph_offset_after_wheel((10, 20), true), (10, 18));
+        assert_eq!(graph_offset_after_wheel((10, 20), false), (10, 22));
+        assert_eq!(graph_offset_after_wheel((0, 0), true), (0, -2));
+    }
+
+    #[test]
+    fn delta_segments_strip_markers_in_order() {
+        assert_eq!(
+            delta_segments("plain"),
+            vec![DeltaSeg::Text("plain".into())]
+        );
+        assert_eq!(delta_segments(""), Vec::<DeltaSeg>::new());
+        let segs =
+            delta_segments("hi\u{1}REASON:think hard\u{1}TOOL:shell:ls -la\u{2}TOOL:shell:done");
+        assert_eq!(
+            segs,
+            vec![
+                DeltaSeg::Text("hi".into()),
+                DeltaSeg::Reasoning("think hard".into()),
+                DeltaSeg::ToolStart {
+                    name: "shell".into(),
+                    summary: "ls -la".into()
+                },
+                DeltaSeg::ToolDone {
+                    name: "shell".into(),
+                    status: "done".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn synthesise_turn_order_thought_tools_assistant() {
+        let mut tool = DisplayMsg::new("tool", "↳ shell: ls");
+        tool.tool_name = "shell".into();
+        tool.tool_cmd = "ls".into();
+        let assistant = DisplayMsg::new("assistant", "done\nsecond line");
+        let out = synthesise_turn_messages(vec![tool], Some(assistant), "because".into());
+        assert_eq!(out.len(), 3);
+        assert!(out[0].thought, "first row must be the Thought row");
+        assert_eq!(out[0].text, "done");
+        assert_eq!(out[0].tool_out, "because");
+        assert_eq!(out[1].role, "tool");
+        assert_eq!(out[2].role, "assistant");
+        assert!(!out[2].thought);
+
+        // Tool-only turn: Thought summary falls back to called tools.
+        let mut tool2 = DisplayMsg::new("tool", "↳ grep: x");
+        tool2.tool_name = "grep".into();
+        let out2 = synthesise_turn_messages(vec![tool2], None, String::new());
+        assert_eq!(out2.len(), 2);
+        assert!(out2[0].thought);
+        assert_eq!(out2[0].text, "called grep");
+        assert_eq!(out2[1].role, "tool");
     }
 
     #[test]
@@ -10127,17 +10515,17 @@ mod tests {
             price_kind: PriceKind::Free,
             ..base.clone()
         };
-        assert_eq!(price_label(&free), "Free");
+        assert_eq!(price_label(&free), "in Free · out Free");
         let dynm = ModelInfo {
             price_kind: PriceKind::Dynamic,
             ..base.clone()
         };
-        assert_eq!(price_label(&dynm), "Dynamic");
+        assert_eq!(price_label(&dynm), "in Dynamic · out Dynamic");
         let unk = ModelInfo {
             price_kind: PriceKind::Unknown,
             ..base
         };
-        assert_eq!(price_label(&unk), "—");
+        assert_eq!(price_label(&unk), "in — · out —");
     }
 
     #[test]

@@ -103,6 +103,8 @@ USAGE
   agent0 mcp test <name>     connect and list the server's tools
   (install/refresh the `agent0` command itself via scripts/install.sh;
    the launcher auto-updates to the latest CI build at most every 6h)
+  (install/refresh the `agent0` command itself via scripts/install.sh;
+   the launcher auto-updates to the latest CI build at most every 6h)
   agent0 --version           print version
   agent0 --help              this help
 
@@ -271,7 +273,7 @@ async fn run_headless(cwd: &std::path::Path, prompt: &str, profile: Option<&str>
     let _ = registry.save();
     let agent_id = registry.create_main_agent(cwd, "headless run");
     let nb = notebook::Notebook::open(&agent_id, &agent::notebook_root())?;
-    let (_tx, interrupt_rx) = watch::channel(false);
+    let interrupt_rx = agent::runner_interrupt(&agent_id);
     let system_prompt = agent::build_system_prompt(cwd);
     let registry_arc = Arc::new(Mutex::new(registry));
     let board_arc = Arc::new(Mutex::new(agent::MessageBoard::load()));

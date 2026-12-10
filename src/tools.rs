@@ -86,9 +86,9 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         exec("group_set_state", "Set a job group's lifecycle state: RUNNING | STOPPED | COMPLETED | ARCHIVED.",
             p(&[("group_id", s("Job group id")), ("state", s("RUNNING|STOPPED|COMPLETED|ARCHIVED"))]), &["group_id", "state"]),
         exec("board_send", "Send a message on the scoped board (parent<->child or same-group peers only; otherwise routed via your group monitor/parent). Delivered with the recipient's next tool result (run-then-deliver).",
-            p(&[("to", s("Recipient agent id (or \"lead\"/\"parent\")")), ("message", s("Message body"))]), &["to", "message"]),
+            p(&[("to", s("Recipient agent id, display label (L1G1A1 / A1), or \"lead\"/\"parent\"")), ("message", s("Message body"))]), &["to", "message"]),
         exec("delegate", "Delegate work: creates a Job Group. Give a goal + agent count and the group's Monitor/Lead splits it into per-peer assignments via the board before peers start; or pass explicit peer_tasks. >=2 agents adds a Monitor. Returns group/agent ids immediately.",
-            p(&[("task", s("Overall delegated task / group goal")), ("agents", json!({"type":"integer","description":"Number of peers when peer_tasks omitted: Monitor splits goal into one subtask per peer (min 1; >=2 adds Monitor)"})), ("peer_tasks", json!({"type":"array","items":{"type":"string"},"description":"Explicit per-peer tasks (optional; overrides agents). 1 = single agent; >=2 adds a sleeping Monitor"})), ("worktree_isolated", json!({"type":"boolean","description":"Use git worktrees for concurrent writers (default true for >1 peer)"})), ("disjoint_paths", json!({"type":"array","items":{"type":"string"},"description":"Disjoint path sets per peer when not worktree-isolating"}))]), &["task"]),
+            p(&[("task", s("Overall delegated task / group goal")), ("agents", json!({"type":"integer","description":"Number of peers when peer_tasks omitted: Monitor splits goal into one subtask per peer (min 1; >=2 adds Monitor)"})), ("peer_tasks", json!({"type":"array","items":{"type":"string"},"description":"Explicit per-peer tasks (optional; overrides agents). 1 = single agent; >=2 adds a sleeping Monitor"})), ("worktree_isolated", json!({"type":"boolean","description":"Use git worktrees for concurrent writers (default true for >1 peer when cwd is a git work tree; otherwise degrades to shared cwd)"})), ("disjoint_paths", json!({"type":"array","items":{"type":"string"},"description":"Disjoint path sets per peer when not worktree-isolating"}))]), &["task"]),
         exec("escalate_to_lead", "Wake your job group's Monitor/Lead with a message (stall, conflict, boundary question).",
             p(&[("message", s("What needs the lead"))]), &["message"]),
         exec("wake_agent", "Wake a preserved sub-agent (injects paused-mid-run vs after-parent-completed lifecycle note; it re-verifies files).",
@@ -573,6 +573,70 @@ fn resolve(cwd: &Path, p: &str) -> PathBuf {
     }
 }
 
+/// True when `cwd` is inside a git work tree (`git rev-parse
+/// --is-inside-work-tree` == "true"). Used by the delegate arm: worktree
+/// isolation only defaults on in a git cwd, so a non-git cwd degrades to
+/// shared-cwd running instead of failing the whole delegate preflight.
+fn is_git_work_tree(cwd: &Path) -> bool {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(cwd)
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
+/// Resolve a model-supplied recipient reference to a registry agent id:
+/// raw id, `display_full` (`L1G1A1`, matched globally), or short
+/// `display_label` (`A1`, matched within the caller's scope: same job
+/// group, direct children, parent, group monitor — short labels restart
+/// per group so they are only unambiguous in scope). Case-insensitive
+/// for the label forms. Returns None when nothing matches.
+fn resolve_agent_ref(to_raw: &str, caller_id: &str, reg: &Registry) -> Option<String> {
+    if reg.agents.contains_key(to_raw) {
+        return Some(to_raw.to_string());
+    }
+    let caller = reg.agents.get(caller_id);
+    let caller_gid = caller.and_then(|a| a.job_group.clone());
+    let caller_monitor = reg.monitor_of(caller_id);
+    let in_scope = |a: &crate::agent::AgentState| {
+        a.id == caller_id
+            || a.parent.as_deref() == Some(caller_id)
+            || caller
+                .and_then(|c| c.parent.as_deref())
+                .map(|p| p == a.id.as_str())
+                .unwrap_or(false)
+            || caller_monitor.as_deref() == Some(a.id.as_str())
+            || matches!((&a.job_group, &caller_gid), (Some(g1), Some(g2)) if g1 == g2)
+    };
+    let mut ids: Vec<String> = reg.agents.keys().cloned().collect();
+    ids.sort();
+    // Scoped display_full, then scoped display_label, then global full.
+    for scoped_only in [true, false] {
+        for id in &ids {
+            let a = &reg.agents[id];
+            if scoped_only && !in_scope(a) {
+                continue;
+            }
+            if crate::ui_graph::display_full(reg, id).eq_ignore_ascii_case(to_raw) {
+                return Some(id.clone());
+            }
+        }
+        if scoped_only {
+            for id in &ids {
+                let a = &reg.agents[id];
+                if !in_scope(a) {
+                    continue;
+                }
+                if crate::ui_graph::display_label(reg, id).eq_ignore_ascii_case(to_raw) {
+                    return Some(id.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Lexical normalization: collapse `.`/`..` without touching the filesystem,
 /// so `slice/../escape` cannot pass the disjoint-path prefix check.
 fn normalize_path(p: &Path) -> PathBuf {
@@ -855,39 +919,57 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             let message = arg_str(args, "message");
             // 11g: a sleeping monitor recipient gets a real runner after the
             // send (guards dropped first — wake locks registry/board itself).
-            let (result, wake_mid) = {
+            // Same for a sleeping monitor the message was ROUTED VIA
+            // (cross-group / peer<->delegator scoping): the queued mail
+            // would otherwise sit undelivered while the monitor sleeps.
+            let (result, wake_mids, sender_full) = {
                 let mut reg = runner.registry.lock().await;
+                let sender_full = crate::ui_graph::display_full(&reg, &runner.agent_id);
                 let to = resolve_recipient_locked(&to_raw, runner, &reg);
-                let wake_mid = match reg.agents.get(&to) {
-                    Some(a)
-                        if a.is_monitor
-                            && a.status == crate::agent::AgentStatus::SleepingMonitor =>
-                    {
-                        Some(to.clone())
-                    }
-                    _ => None,
+                let is_sleeping_monitor = |reg: &Registry, id: &str| {
+                    matches!(
+                        reg.agents.get(id),
+                        Some(a)
+                            if a.is_monitor
+                                && a.status == crate::agent::AgentStatus::SleepingMonitor
+                    )
+                };
+                let direct_wake = if is_sleeping_monitor(&reg, &to) {
+                    Some(to.clone())
+                } else {
+                    None
                 };
                 let mut board = runner.board.lock().await;
+                let mut routed_via: Option<String> = None;
                 let result: Result<(String, bool), anyhow::Error> =
                     match board.send(&runner.agent_id, &to, &message, &reg) {
-                        Ok(text) => Ok((text, false)),
+                        Ok(text) => {
+                            routed_via = board.messages.last().and_then(|m| m.routed_via.clone());
+                            Ok((text, false))
+                        }
                         Err(e) => Ok((format!("ERROR: {e:#}"), false)),
                     };
                 reg.touch(&runner.agent_id);
                 // Only wake on a successful send.
-                let wake_mid = if result
+                let send_ok = result
                     .as_ref()
                     .map(|(t, _)| t.starts_with("board:"))
-                    .unwrap_or(false)
-                {
-                    wake_mid
-                } else {
-                    None
-                };
-                (result, wake_mid)
+                    .unwrap_or(false);
+                let mut wake_mids: Vec<(String, String)> = Vec::new();
+                if send_ok {
+                    for cand in [direct_wake, routed_via].into_iter().flatten() {
+                        if is_sleeping_monitor(&reg, &cand)
+                            && !wake_mids.iter().any(|(id, _)| id == &cand)
+                        {
+                            let full = crate::ui_graph::display_full(&reg, &cand);
+                            wake_mids.push((cand, full));
+                        }
+                    }
+                }
+                (result, wake_mids, sender_full)
             };
             let mut result = result?;
-            if let Some(mid) = wake_mid {
+            for (mid, mid_full) in &wake_mids {
                 let ok = crate::agent::wake_monitor_runner(
                     runner.registry.clone(),
                     runner.board.clone(),
@@ -895,12 +977,14 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     runner.config.clone(),
                     runner.interrupt.clone(),
                     runner.system_prompt.clone(),
-                    &mid,
-                    &format!("board message from {}", runner.agent_id),
+                    mid,
+                    &format!("board message from {} ({})", sender_full, runner.agent_id),
                 )
                 .await;
                 if ok {
-                    result.0.push_str(&format!("\nmonitor {mid} woken"));
+                    result
+                        .0
+                        .push_str(&format!("\nmonitor {mid_full} ({mid}) woken"));
                 }
             }
             Ok(result)
@@ -933,11 +1017,19 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             if peer_tasks.is_empty() && agents == 0 {
                 anyhow::bail!("delegate: peer_tasks must be non-empty or agents >= 1");
             }
-            let worktree_iso = args
-                .get("worktree_isolated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(agents.max(peer_tasks.len()) > 1);
-            let summary = crate::agent::delegate_flow(
+            // Worktree default: true for >1 peer ONLY in a git work tree.
+            // Non-git cwd degrades to shared-cwd (with a note) instead of
+            // failing the whole delegate at the worktree preflight; an
+            // explicit `worktree_isolated: true` still fails there (correct).
+            let eff_agents = agents.max(peer_tasks.len());
+            let (worktree_iso, degraded) =
+                match args.get("worktree_isolated").and_then(|v| v.as_bool()) {
+                    Some(b) => (b, false),
+                    None if eff_agents > 1 && is_git_work_tree(&cwd) => (true, false),
+                    None if eff_agents > 1 => (false, true),
+                    None => (false, false),
+                };
+            let mut summary = crate::agent::delegate_flow(
                 runner,
                 crate::agent::DelegateRequest {
                     goal: task,
@@ -949,12 +1041,19 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             )
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
+            if degraded {
+                summary.push_str(
+                    "\nworktree isolation unavailable (non-git cwd); running in shared cwd",
+                );
+            }
             Ok((summary, false))
         }
         "escalate_to_lead" => {
             let message = arg_str(args, "message");
             let lead;
             let text;
+            let lead_full;
+            let self_full;
             {
                 let reg = runner.registry.lock().await;
                 lead = reg
@@ -965,6 +1064,8 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                             .and_then(|a| a.parent.clone())
                     })
                     .ok_or_else(|| anyhow::anyhow!("no lead/parent to escalate to"))?;
+                lead_full = crate::ui_graph::display_full(&reg, &lead);
+                self_full = crate::ui_graph::display_full(&reg, &runner.agent_id);
                 let mut board = runner.board.lock().await;
                 text = board.send(
                     &runner.agent_id,
@@ -988,16 +1089,19 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     runner.interrupt.clone(),
                     runner.system_prompt.clone(),
                     &lead,
-                    &format!("escalate_to_lead from {}: {message}", runner.agent_id),
+                    &format!(
+                        "escalate_to_lead from {} ({}): {message}",
+                        self_full, runner.agent_id
+                    ),
                 )
                 .await;
                 if ok {
-                    format!("\nlead {lead} runner woken")
+                    format!("\nlead {lead_full} ({lead}) runner woken")
                 } else {
-                    format!("\nlead {lead} already running")
+                    format!("\nlead {lead_full} ({lead}) already running")
                 }
             } else {
-                format!("\nlead {lead} notified via board")
+                format!("\nlead {lead_full} ({lead}) notified via board")
             };
             Ok((format!("{text}{spawned_note}"), false))
         }
@@ -1054,12 +1158,14 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         a.is_monitor,
                         a.wake_note.clone().unwrap_or_default(),
                         a.paused_mid_run,
+                        crate::ui_graph::display_full(&reg, &agent_id),
                     )
                 });
                 (msg, resume)
             };
             let mut note = msg;
-            if let Some((task, agent_cwd, is_monitor, wake_note, was_paused)) = resume {
+            if let Some((task, agent_cwd, is_monitor, wake_note, was_paused, target_full)) = resume
+            {
                 // 11k: tail of the target's notebook (read-only open).
                 let tail = Notebook::load_existing(&agent_id, &crate::agent::notebook_root())
                     .map(|nb| {
@@ -1070,7 +1176,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 let tail_section = if tail.trim().is_empty() {
                     String::new()
                 } else {
-                    format!("\n\nRecent notebook tail for {agent_id}:\n{tail}")
+                    format!("\n\nRecent notebook tail for {target_full} ({agent_id}):\n{tail}")
                 };
                 let prompt = if is_monitor {
                     format!("{task}\n\n{wake_note}{tail_section}")
@@ -1089,25 +1195,30 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     runner.system_prompt.clone(),
                     agent_id.clone(),
                 ) {
-                    Ok(_) => note.push_str(&format!("\nspawned runner for {agent_id}")),
+                    Ok(_) => {
+                        note.push_str(&format!("\nspawned runner for {target_full} ({agent_id})"))
+                    }
                     Err(e) => {
-                        // Revert optimistic RUNNING flip (zombie-Running guard).
+                        // Revert optimistic RUNNING flip (zombie-Running
+                        // guard) — Running-only: an agent killed meanwhile
+                        // must stay Killed, never revert to Paused/Stopped.
                         let mut reg = runner.registry.lock().await;
-                        if let Some(a) = reg.agents.get_mut(&agent_id) {
-                            a.status = if was_paused {
-                                crate::agent::AgentStatus::Paused
-                            } else {
-                                crate::agent::AgentStatus::Stopped
-                            };
-                        }
+                        let left = match reg.agents.get_mut(&agent_id) {
+                            Some(a) => {
+                                if a.status == crate::agent::AgentStatus::Running {
+                                    a.status = if was_paused {
+                                        crate::agent::AgentStatus::Paused
+                                    } else {
+                                        crate::agent::AgentStatus::Stopped
+                                    };
+                                }
+                                a.status
+                            }
+                            None => crate::agent::AgentStatus::Stopped,
+                        };
                         let _ = reg.save();
                         note.push_str(&format!(
-                            "\nspawn FAILED ({e:#}); agent {agent_id} left {:?}",
-                            if was_paused {
-                                crate::agent::AgentStatus::Paused
-                            } else {
-                                crate::agent::AgentStatus::Stopped
-                            }
+                            "\nspawn FAILED ({e:#}); agent {target_full} ({agent_id}) left {left:?}"
                         ));
                     }
                 }
@@ -1158,7 +1269,8 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 for id in &members {
                     if let Some(a) = reg.agents.get(id) {
                         lines.push(format!(
-                            "- {} [{}]{} task: {}",
+                            "- {} ({}) [{}]{} task: {}",
+                            crate::ui_graph::display_full(&reg, &a.id),
                             a.id,
                             a.status.label(),
                             if a.is_monitor { " (monitor)" } else { "" },
@@ -1167,7 +1279,11 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     }
                 }
             } else {
-                lines.push(format!("children of {}:", runner.agent_id));
+                lines.push(format!(
+                    "children of {} ({}):",
+                    crate::ui_graph::display_full(&reg, &runner.agent_id),
+                    runner.agent_id
+                ));
                 let mut kids: Vec<&crate::agent::AgentState> = reg
                     .agents
                     .values()
@@ -1176,7 +1292,8 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 kids.sort_by(|x, y| x.id.cmp(&y.id));
                 for a in kids {
                     lines.push(format!(
-                        "- {} [{}]{} task: {}",
+                        "- {} ({}) [{}]{} task: {}",
+                        crate::ui_graph::display_full(&reg, &a.id),
                         a.id,
                         a.status.label(),
                         if a.is_monitor { " (monitor)" } else { "" },
@@ -1267,7 +1384,7 @@ fn resolve_recipient_locked(to_raw: &str, runner: &Runner, reg: &Registry) -> St
             .get(&runner.agent_id)
             .and_then(|a| a.parent.clone())
             .unwrap_or_else(|| to_raw.to_string()),
-        _ => to_raw.to_string(),
+        _ => resolve_agent_ref(to_raw, &runner.agent_id, reg).unwrap_or_else(|| to_raw.to_string()),
     }
 }
 
@@ -1570,6 +1687,84 @@ mod tests {
     fn no_insert_tool_exists() {
         let names: Vec<String> = tool_definitions().iter().map(|t| t.name.clone()).collect();
         assert!(!names.iter().any(|n| n.contains("insert")));
+    }
+    fn t_state(
+        id: &str,
+        parent: Option<&str>,
+        group: Option<&str>,
+        is_monitor: bool,
+        created_unix: u64,
+    ) -> crate::agent::AgentState {
+        crate::agent::AgentState {
+            id: id.to_string(),
+            level: if parent.is_none() { 0 } else { 1 },
+            parent: parent.map(|s| s.to_string()),
+            job_group: group.map(|s| s.to_string()),
+            title: id.to_string(),
+            task: id.to_string(),
+            status: crate::agent::AgentStatus::Running,
+            cwd: "/tmp".to_string(),
+            worktree: None,
+            notebook_dir: String::new(),
+            is_monitor,
+            paused_mid_run: false,
+            created_unix,
+            last_activity_unix: created_unix,
+            wake_note: None,
+            compact_requested: false,
+        }
+    }
+    #[test]
+    fn resolve_agent_ref_display_forms() {
+        let mut reg = Registry::default();
+        reg.agents
+            .insert("agent-1".into(), t_state("agent-1", None, None, false, 1));
+        reg.agents.insert(
+            "agent-2".into(),
+            t_state("agent-2", Some("agent-1"), Some("group-9"), true, 10),
+        );
+        reg.agents.insert(
+            "agent-3".into(),
+            t_state("agent-3", Some("agent-1"), Some("group-9"), false, 11),
+        );
+        reg.agents.insert(
+            "agent-4".into(),
+            t_state("agent-4", Some("agent-1"), Some("group-9"), false, 12),
+        );
+        // Naming sanity: lead A0, peers A1/A2 within group-9 at level 1.
+        assert_eq!(crate::ui_graph::display_full(&reg, "agent-3"), "L1G1A1");
+        assert_eq!(crate::ui_graph::display_full(&reg, "agent-4"), "L1G1A2");
+        // Raw id passthrough.
+        assert_eq!(
+            resolve_agent_ref("agent-4", "agent-3", &reg).as_deref(),
+            Some("agent-4")
+        );
+        // display_full (any case) resolves globally.
+        assert_eq!(
+            resolve_agent_ref("L1G1A2", "agent-3", &reg).as_deref(),
+            Some("agent-4")
+        );
+        assert_eq!(
+            resolve_agent_ref("l1g1a1", "agent-3", &reg).as_deref(),
+            Some("agent-3")
+        );
+        // Short A-label resolves within the caller's group scope.
+        assert_eq!(
+            resolve_agent_ref("A2", "agent-3", &reg).as_deref(),
+            Some("agent-4")
+        );
+        assert_eq!(
+            resolve_agent_ref("A0", "agent-4", &reg).as_deref(),
+            Some("agent-2")
+        );
+        // Unknown refs stay unresolved (caller falls back to raw text,
+        // which board_send then rejects with its usual error).
+        assert_eq!(resolve_agent_ref("A9", "agent-3", &reg), None);
+        assert_eq!(resolve_agent_ref("nope", "agent-3", &reg), None);
+    }
+    #[test]
+    fn non_git_cwd_is_not_work_tree() {
+        assert!(!is_git_work_tree(Path::new("/nonexistent-agent0-dir-xyz")));
     }
     // silence unused warnings for helpers used at runtime
     #[test]

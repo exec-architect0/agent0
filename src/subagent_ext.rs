@@ -13,7 +13,9 @@
 //! registry, but execute outside the harness (Codex / Claude Code CLIs,
 //! an ACP agent over NDJSON stdio, or a sibling `agent0 sdk` server).
 
-use crate::agent::{notebook_root, AgentState, AgentStatus, Registry, Runner};
+use crate::agent::{
+    interrupt_sender_for, notebook_root, AgentState, AgentStatus, Registry, Runner,
+};
 use crate::config::{now_unix, which};
 use crate::notebook::Notebook;
 use crate::provider::{ChatMessage, ToolCall, ToolDef};
@@ -236,6 +238,24 @@ async fn set_status_if_running(
     }
 }
 
+/// Interrupt settle for external children: `Killed` unless the child
+/// already `Completed` (a finished external run is never rewritten).
+async fn set_killed_unless_completed(registry: &Arc<Mutex<Registry>>, child_id: &str) {
+    let mut reg = registry.lock().await;
+    let mut changed = false;
+    if let Some(a) = reg.agents.get_mut(child_id) {
+        if a.status != AgentStatus::Completed {
+            a.status = AgentStatus::Killed;
+            a.paused_mid_run = false;
+            a.last_activity_unix = now_unix();
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = reg.save();
+    }
+}
+
 fn append_external_note(child_id: &str, tool: &str, kind: ExternalKind, text: &str) {
     if let Ok(mut nb) = Notebook::open(child_id, &notebook_root()) {
         nb.append_note(tool, None, kind.as_str(), text);
@@ -299,7 +319,10 @@ pub async fn fork_subagent(runner: &Runner, task: &str) -> Result<String, String
         board: runner.board.clone(),
         registry: runner.registry.clone(),
         config: runner.config.clone(),
-        interrupt: runner.interrupt.clone(),
+        // Own channel (like spawn_subagent_streaming): the fork must NOT
+        // inherit the parent's receiver, or a parent interrupt would
+        // cascade into the child.
+        interrupt: interrupt_sender_for(&child_id).subscribe(),
         system_prompt: runner.system_prompt.clone(),
         max_steps: runner.max_steps,
     };
@@ -667,7 +690,11 @@ async fn run_acp(runner: &Runner, prompt: &str) -> Result<String, String> {
 /// Run `prompt` on an external provider as a registered child agent.
 /// On completion the child is marked `Completed` (if still `Running`)
 /// and the final output is noted in its notebook. Output is capped at
-/// 12 000 chars; the whole run times out after 600s.
+/// 12 000 chars; the whole run times out after 600s. Signalling the
+/// child's own interrupt channel (`interrupt_sender_for(child_id)`,
+/// via kill/pause/stop) aborts the wait — the child process is killed
+/// (kill_on_drop), the agent is marked `Killed`, and `Err("interrupted")`
+/// is returned.
 pub async fn run_external(
     runner: &Runner,
     kind: ExternalKind,
@@ -677,7 +704,12 @@ pub async fn run_external(
     register_child(runner, &child_id, prompt).await?;
     append_external_note(&child_id, "external_prompt", kind, prompt);
 
-    let result = match tokio::time::timeout(Duration::from_secs(EXTERNAL_TIMEOUT_SECS), async {
+    // Own interrupt channel: signalling `child_id` (kill/pause/stop via
+    // the registry) aborts the wait below. All provider futures own
+    // their child process with `kill_on_drop(true)`, so dropping the
+    // losing future on interrupt kills the external process too.
+    let own_rx = interrupt_sender_for(&child_id).subscribe();
+    let provider_fut = async {
         match kind {
             ExternalKind::Codex | ExternalKind::ClaudeCode => {
                 run_cli_capture(runner, kind, prompt).await
@@ -685,11 +717,16 @@ pub async fn run_external(
             ExternalKind::Acp => run_acp(runner, prompt).await,
             ExternalKind::Sdk => run_sdk(runner, prompt).await,
         }
-    })
-    .await
-    {
-        Ok(r) => r,
-        Err(_) => Err("external provider timed out".to_string()),
+    };
+    let result = tokio::select! {
+        biased;
+        _ = crate::agent::wait_interrupt(own_rx) => Err("interrupted".to_string()),
+        r = tokio::time::timeout(Duration::from_secs(EXTERNAL_TIMEOUT_SECS), provider_fut) => {
+            match r {
+                Ok(r) => r,
+                Err(_) => Err("external provider timed out".to_string()),
+            }
+        }
     };
 
     match result {
@@ -702,6 +739,18 @@ pub async fn run_external(
                 &cap_chars(&output, NOTE_CAP_CHARS),
             );
             Ok(cap_chars(&output, OUTPUT_CAP_CHARS))
+        }
+        Err(e) if e == "interrupted" => {
+            // Interrupted (kill/pause/stop signalled the child's own
+            // channel): Killed, never Stopped.
+            set_killed_unless_completed(&runner.registry, &child_id).await;
+            append_external_note(
+                &child_id,
+                "external_result",
+                kind,
+                &cap_chars(&e, NOTE_CAP_CHARS),
+            );
+            Err(e)
         }
         Err(e) => {
             set_status_if_running(&runner.registry, &child_id, AgentStatus::Stopped).await;
@@ -816,11 +865,17 @@ pub async fn execute(runner: &Runner, call: &ToolCall) -> Option<String> {
                 return Some("error: subagent_fork requires a non-empty task".to_string());
             }
             Some(match fork_subagent(runner, task).await {
-                Ok(child_id) => format!(
-                    "subagent forked: {child_id} (parent {}, task: {})",
-                    runner.agent_id,
-                    cap_chars(task, 200)
-                ),
+                Ok(child_id) => {
+                    let named = {
+                        let reg = runner.registry.lock().await;
+                        crate::agent::display_named(&reg, &child_id)
+                    };
+                    format!(
+                        "subagent forked: {named} (parent {}, task: {})",
+                        runner.agent_id,
+                        cap_chars(task, 200)
+                    )
+                }
                 Err(e) => format!("error: {e}"),
             })
         }
