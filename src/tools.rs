@@ -612,6 +612,9 @@ fn resolve_agent_ref(to_raw: &str, caller_id: &str, reg: &Registry) -> Option<St
     let mut ids: Vec<String> = reg.agents.keys().cloned().collect();
     ids.sort();
     // Scoped display_full, then scoped display_label, then global full.
+    // Within the scoped label pass, same-group members win over the
+    // delegating parent: bare "A0" means the caller's group lead, not the
+    // root (whose label is also A0 but outranks nothing in-group).
     for scoped_only in [true, false] {
         for id in &ids {
             let a = &reg.agents[id];
@@ -623,11 +626,21 @@ fn resolve_agent_ref(to_raw: &str, caller_id: &str, reg: &Registry) -> Option<St
             }
         }
         if scoped_only {
-            for id in &ids {
-                let a = &reg.agents[id];
-                if !in_scope(a) {
-                    continue;
+            let mut scoped: Vec<&String> =
+                ids.iter().filter(|id| in_scope(&reg.agents[*id])).collect();
+            scoped.sort_by_key(|id| {
+                let a = &reg.agents[*id];
+                let same_group =
+                    matches!((&a.job_group, &caller_gid), (Some(g1), Some(g2)) if g1 == g2);
+                if same_group {
+                    0
+                } else if a.id == caller_id {
+                    1
+                } else {
+                    2
                 }
+            });
+            for id in scoped {
                 if crate::ui_graph::display_label(reg, id).eq_ignore_ascii_case(to_raw) {
                     return Some(id.clone());
                 }
