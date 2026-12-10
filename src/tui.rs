@@ -3782,6 +3782,27 @@ impl App {
         self.menu_anchor = None;
     }
 
+    /// Zoom while keeping the graph point under the canvas centre
+    /// fixed. Without this, zooming from a zoom-1-centred offset
+    /// flings a small graph offscreen (blank canvas) — centre math in
+    /// `draw_graph` only runs on enter/fit.
+    fn zoom_graph(&mut self, delta: i32) {
+        let old = i64::from(self.graph_zoom.clamp(1, 3));
+        let new = (old + i64::from(delta)).clamp(1, 3);
+        if new == old {
+            return;
+        }
+        let (w, h) = crossterm::terminal::size().unwrap_or((100, 30));
+        let cw = i64::from(w.saturating_sub(4));
+        let ch = i64::from(h.saturating_sub(5));
+        let gx = i64::from(self.graph_offset.0) + cw / 2 / old;
+        let gy = i64::from(self.graph_offset.1) + ch / 2 / old;
+        self.graph_offset.0 = i32::try_from(gx - cw / 2 / new).unwrap_or(i32::MAX);
+        self.graph_offset.1 = i32::try_from(gy - ch / 2 / new).unwrap_or(i32::MAX);
+        self.graph_zoom = u8::try_from(new).unwrap_or(3);
+        self.clamp_graph_offset();
+    }
+
     fn graph_fit(&mut self) {
         let reg = self.graph_registry();
         let root = self.active().agent_id.clone();
@@ -3885,11 +3906,12 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.graph_offset.0 -= 4,
             KeyCode::Up | KeyCode::Char('k') => self.graph_offset.1 += 2,
             KeyCode::Down | KeyCode::Char('j') => self.graph_offset.1 -= 2,
-            KeyCode::Char('+' | '=') => self.graph_zoom = self.graph_zoom.saturating_add(1).min(3),
-            KeyCode::Char('-' | '_') => self.graph_zoom = self.graph_zoom.saturating_sub(1).max(1),
+            KeyCode::Char('+' | '=') => self.zoom_graph(1),
+            KeyCode::Char('-' | '_') => self.zoom_graph(-1),
             KeyCode::Char('0') => {
                 self.graph_offset = (0, 0);
                 self.graph_zoom = 1;
+                self.graph_center_pending = true;
             }
             KeyCode::Char('f') => self.graph_fit(),
             KeyCode::Tab => self.cycle_graph_selection(1),
