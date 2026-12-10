@@ -8291,6 +8291,15 @@ fn scrub_raw_group_ids(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
+        if text[i..].starts_with("job group group-") {
+            let rest = &text[i + "job group group-".len()..];
+            let ndig = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if ndig > 0 {
+                out.push_str("job group");
+                i += "job group group-".len() + ndig;
+                continue;
+            }
+        }
         if text[i..].starts_with("group-") {
             let rest = &text[i + 6..];
             let ndig = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -8795,7 +8804,7 @@ fn edge_cell(buf: &mut Buffer, x: i16, y: i16, ch: char, area: Rect, bottom: u16
     }
     let cell = &mut buf[(x as u16, y as u16)];
     cell.set_char(ch);
-    cell.set_style(Style::default().fg(Palette::border_dim()));
+    cell.set_style(Style::default().fg(Palette::fg_muted()));
 }
 
 fn in_canvas(x: i16, y: i16, area: Rect, bottom: u16) -> bool {
