@@ -4284,8 +4284,9 @@ impl App {
                         return;
                     }
                     // Message rows: double-click a user message opens
-                    // Message Actions; thought rows toggle on click;
-                    // tool/error rows toggle on double-click.
+                    // Message Actions; thought/tool/error rows toggle
+                    // on double-click only (a single-click toggle made
+                    // a double-click open+close instantly).
                     if let Some(mi) = self.msg_at_screen(x, y) {
                         let now = std::time::Instant::now();
                         let double = matches!(
@@ -4305,7 +4306,7 @@ impl App {
                             });
                             return;
                         }
-                        if thought || ((is_tool || role == "error") && double) {
+                        if (thought || is_tool || role == "error") && double {
                             let c = self.active_mut();
                             if let Some(m) = c.messages.get_mut(mi) {
                                 m.expanded = !m.expanded;
