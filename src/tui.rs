@@ -3458,13 +3458,14 @@ impl App {
 
     /// Pure key mapping for the graph toggle. G only works on an empty input;
     /// Ctrl-G works anywhere; Alt-G works even while typing.
-    fn graph_toggle_key(code: KeyCode, mods: KeyModifiers, input_empty: bool) -> bool {
+    /// Graph toggle is Ctrl/Alt+G ONLY. A bare `G` shortcut on empty
+    /// input hijacked any sentence starting with a capital G into the
+    /// graph view, where following letters fired popup actions
+    /// (p=pause, a=archive, k=kill) — typing must never do that.
+    fn graph_toggle_key(code: KeyCode, mods: KeyModifiers) -> bool {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
         let alt = mods.contains(KeyModifiers::ALT);
-        if ctrl || alt {
-            return matches!(code, KeyCode::Char('g' | 'G'));
-        }
-        matches!(code, KeyCode::Char('G')) && input_empty
+        (ctrl || alt) && matches!(code, KeyCode::Char('g' | 'G'))
     }
 
     /// Text width used by the last input draw (falls back to terminal size).
@@ -3577,18 +3578,16 @@ impl App {
             self.start_compaction();
             return;
         }
-        if Self::graph_toggle_key(code, mods, self.input.is_empty()) {
+        if Self::graph_toggle_key(code, mods) {
             self.enter_graph();
             return;
         }
-        // F1 opens Help anywhere in the chat view (even mid-draft); `?`
-        // keeps its empty-input gating. Modal/palette/picker/menus/rename
-        // above keep priority, and the autocomplete overlay does too.
+        // F1 opens Help anywhere in the chat view (even mid-draft).
+        // No bare-printable shortcuts (`?`, `G`): a sentence starting
+        // with that character must type normally, not switch views.
+        // Modal/palette/picker/menus/rename above keep priority, and
+        // the autocomplete overlay does too.
         if code == KeyCode::F(1) && self.cmd_overlay.is_none() && !self.popup_open {
-            self.view = View::Help;
-            return;
-        }
-        if self.input.is_empty() && code == KeyCode::Char('?') {
             self.view = View::Help;
             return;
         }
@@ -5677,8 +5676,8 @@ Alt+1..9            switch chat
 right-click / ⋯     chat actions (Pin, Rename, Archive, Delete)
 Ctrl-C              hard-interrupt running chat (idle: quit)
 Alt+C / /compact    compact context now
-Ctrl-G / Alt+G      agent graph (G also works on empty input)
-F1 (anywhere) or ?  this help (? needs empty input)
+Ctrl-G / Alt+G      agent graph
+F1 (anywhere)      this help (also /help)
 
 Graph: drag / HJKL / arrows pan · +/- zoom · f fit · 0 reset
        Tab cycles nodes · Enter/double-click opens node popup
@@ -8282,6 +8281,25 @@ fn summarize_tool_args(tool: &str, args: &serde_json::Value) -> String {
             }
         ),
         "glob" => format!("glob {}", get("pattern")),
+        "todo_write" => {
+            let n = args
+                .get("todos")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let first = args
+                .get("todos")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|t| t.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if first.is_empty() {
+                format!("{n} todo(s)")
+            } else {
+                format!("{n} todo(s): {first}")
+            }
+        }
         "board_send" => format!("board->{}: {}", get("to"), get("message")),
         "delegate" => get("task").to_string(),
         _ => get("command").to_string(),
@@ -9876,40 +9894,25 @@ mod tests {
 
     #[test]
     fn graph_toggle_key_mapping() {
+        assert!(App::graph_toggle_key(KeyCode::Char('G'), KeyModifiers::ALT));
+        assert!(App::graph_toggle_key(KeyCode::Char('g'), KeyModifiers::ALT));
         assert!(App::graph_toggle_key(
             KeyCode::Char('G'),
-            KeyModifiers::ALT,
-            false
+            KeyModifiers::CONTROL
         ));
-        assert!(App::graph_toggle_key(
-            KeyCode::Char('g'),
-            KeyModifiers::ALT,
-            false
-        ));
-        assert!(App::graph_toggle_key(
-            KeyCode::Char('G'),
-            KeyModifiers::CONTROL,
-            false
-        ));
-        assert!(App::graph_toggle_key(
-            KeyCode::Char('G'),
-            KeyModifiers::NONE,
-            true
-        ));
+        // Bare G/g never toggle: typing a sentence starting with "G"
+        // must land in the input, not the graph view.
         assert!(!App::graph_toggle_key(
             KeyCode::Char('G'),
-            KeyModifiers::NONE,
-            false
+            KeyModifiers::NONE
         ));
         assert!(!App::graph_toggle_key(
             KeyCode::Char('g'),
-            KeyModifiers::NONE,
-            true
+            KeyModifiers::NONE
         ));
         assert!(!App::graph_toggle_key(
-            KeyCode::Char('g'),
-            KeyModifiers::NONE,
-            false
+            KeyCode::Char('x'),
+            KeyModifiers::ALT
         ));
     }
 
