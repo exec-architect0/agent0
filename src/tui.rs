@@ -1692,6 +1692,16 @@ impl App {
                 self.config.active_provider.clear();
                 self.config.active_model.clear();
                 let _ = self.config.save();
+                // Per-chat bindings resurrect the provider in
+                // `provider_for_chat` (chat.provider_id overrides the
+                // cleared active pointer), so disconnect must clear
+                // them too — otherwise the next send silently runs
+                // against the supposedly disconnected provider.
+                for c in &mut self.chats {
+                    c.provider_id.clear();
+                    c.model.clear();
+                }
+                self.save_chats();
                 self.add_system("Provider disconnected. Use /provider to reconnect.");
                 self.set_status("provider disconnected");
             }
