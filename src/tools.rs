@@ -611,6 +611,25 @@ fn resolve_agent_ref(to_raw: &str, caller_id: &str, reg: &Registry) -> Option<St
     };
     let mut ids: Vec<String> = reg.agents.keys().cloned().collect();
     ids.sort();
+    // Model-facing labels are scoped to the caller's chat root (prompts
+    // and board texts issue `display_full_scoped` forms), so resolution
+    // must match scoped labels first: matching only global forms made a
+    // second chat's `L1G1A1` (scoped) fail against its monitor's global
+    // `L1G2A0` — and, worse, silently match the FIRST chat's peer in the
+    // global pass. Root = top of the caller's parent chain.
+    let root_id = {
+        let mut cur = caller_id.to_string();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        seen.insert(cur.clone());
+        loop {
+            match reg.agents.get(&cur).and_then(|a| a.parent.clone()) {
+                Some(parent) if seen.insert(parent.clone()) => cur = parent,
+                _ => break,
+            }
+        }
+        cur
+    };
+    let caller_parent = caller.and_then(|c| c.parent.clone());
     // Scoped display_full, then scoped display_label, then global full.
     // Within the scoped label pass, same-group members win over the
     // delegating parent: bare "A0" means the caller's group lead, not the
@@ -621,7 +640,12 @@ fn resolve_agent_ref(to_raw: &str, caller_id: &str, reg: &Registry) -> Option<St
             if scoped_only && !in_scope(a) {
                 continue;
             }
-            if crate::ui_graph::display_full(reg, id).eq_ignore_ascii_case(to_raw) {
+            let label = if scoped_only {
+                crate::ui_graph::display_full_scoped(reg, &root_id, id)
+            } else {
+                crate::ui_graph::display_full(reg, id)
+            };
+            if label.eq_ignore_ascii_case(to_raw) {
                 return Some(id.clone());
             }
         }
@@ -641,8 +665,28 @@ fn resolve_agent_ref(to_raw: &str, caller_id: &str, reg: &Registry) -> Option<St
                 }
             });
             for id in scoped {
-                if crate::ui_graph::display_label(reg, id).eq_ignore_ascii_case(to_raw) {
+                if crate::ui_graph::display_label_scoped(reg, &root_id, id)
+                    .eq_ignore_ascii_case(to_raw)
+                {
                     return Some(id.clone());
+                }
+            }
+            // Delegator-scope pass: a peer's spawn prompt was scoped to
+            // its delegating parent, whose subtree numbering can differ
+            // from chat-root numbering for nested subgroups. Match the
+            // parent-scoped full label for in-scope agents next.
+            if let Some(parent_id) = &caller_parent {
+                if parent_id != &root_id {
+                    for id in &ids {
+                        if !in_scope(&reg.agents[id]) {
+                            continue;
+                        }
+                        if crate::ui_graph::display_full_scoped(reg, parent_id, id)
+                            .eq_ignore_ascii_case(to_raw)
+                        {
+                            return Some(id.clone());
+                        }
+                    }
                 }
             }
         }
@@ -1768,6 +1812,65 @@ mod tests {
         assert_eq!(
             resolve_agent_ref("A0", "agent-4", &reg).as_deref(),
             Some("agent-2")
+        );
+        // Second chat: global ordinal for group-10 is G2 (group-9 sorts
+        // first globally), but scoped to agent-10's chat it is G1 — the
+        // form its prompts issue. Resolution must prefer the scoped
+        // form and never land on the first chat's peer.
+        reg.agents.insert(
+            "agent-10".into(),
+            t_state("agent-10", None, None, false, 20),
+        );
+        reg.agents.insert(
+            "agent-11".into(),
+            t_state("agent-11", Some("agent-10"), Some("group-10"), true, 21),
+        );
+        reg.agents.insert(
+            "agent-12".into(),
+            t_state("agent-12", Some("agent-10"), Some("group-10"), false, 22),
+        );
+        reg.agents.insert(
+            "agent-13".into(),
+            t_state("agent-13", Some("agent-10"), Some("group-10"), false, 23),
+        );
+        for (gid, parent, monitor, peers) in [
+            ("group-9", "agent-1", "agent-2", vec!["agent-3", "agent-4"]),
+            (
+                "group-10",
+                "agent-10",
+                "agent-11",
+                vec!["agent-12", "agent-13"],
+            ),
+        ] {
+            reg.groups.insert(
+                gid.to_string(),
+                crate::agent::JobGroup {
+                    id: gid.to_string(),
+                    parent_agent: parent.to_string(),
+                    state: crate::agent::JobGroupState::Running,
+                    monitor: Some(monitor.to_string()),
+                    peers: peers.into_iter().map(str::to_string).collect(),
+                    task: gid.to_string(),
+                    disjoint_paths: vec![],
+                    worktree_isolated: false,
+                    created_unix: 1,
+                },
+            );
+        }
+        assert_eq!(crate::ui_graph::display_full(&reg, "agent-12"), "L1G2A1");
+        assert_eq!(
+            crate::ui_graph::display_full_scoped(&reg, "agent-10", "agent-12"),
+            "L1G1A1"
+        );
+        assert_eq!(
+            resolve_agent_ref("L1G1A1", "agent-13", &reg).as_deref(),
+            Some("agent-12"),
+            "scoped label resolves inside the caller's chat"
+        );
+        assert_eq!(
+            resolve_agent_ref("L1G1A0", "agent-10", &reg).as_deref(),
+            Some("agent-11"),
+            "root resolves its own monitor by scoped label"
         );
         // Unknown refs stay unresolved (caller falls back to raw text,
         // which board_send then rejects with its usual error).
