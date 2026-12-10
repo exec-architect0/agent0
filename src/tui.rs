@@ -1590,7 +1590,7 @@ impl App {
                 self.add_system(format!(
                     "chat {} · agent {} · {} · {} · ctx {} tokens · pinned={} · archived={}",
                     title,
-                    ui_graph::display_full_scoped(&reg, &root, &agent_id),
+                    ui_graph::display_full_scoped(&reg, &agent_id, &agent_id),
                     segment,
                     if running { "running" } else { "idle" },
                     last_usage,
@@ -2132,18 +2132,25 @@ impl App {
                 Some(gid) => match reg.groups.get(gid) {
                     Some(g) => {
                         let target = g.monitor.clone().unwrap_or_else(|| g.parent_agent.clone());
-                        let label = ui_graph::display_full(&reg, &target);
+                        let root_id = self.active().agent_id.clone();
+                        let label = ui_graph::display_full_scoped(&reg, &root_id, &target);
                         (target, label)
                     }
-                    None => (
-                        agent_id.clone(),
-                        ui_graph::display_full_scoped(&reg, &root, &agent_id),
-                    ),
+                    None => {
+                        let root_id = self.active().agent_id.clone();
+                        (
+                            agent_id.clone(),
+                            ui_graph::display_full_scoped(&reg, &root_id, &agent_id),
+                        )
+                    }
                 },
-                None => (
-                    agent_id.clone(),
-                    ui_graph::display_full_scoped(&reg, &root, &agent_id),
-                ),
+                None => {
+                    let root_id = self.active().agent_id.clone();
+                    (
+                        agent_id.clone(),
+                        ui_graph::display_full_scoped(&reg, &root_id, &agent_id),
+                    )
+                }
             }
         };
         let action_str: &'static str = match action {

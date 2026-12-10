@@ -1819,8 +1819,14 @@ impl Runner {
                         | AgentStatus::Killed => {
                             let st = format!("{:?}", a.status).to_lowercase();
                             drop(reg);
-                            self.mirror(crate::session::SessionEvent::TurnEnd { reason: st });
-                            return Err(anyhow!("agent {} is {:?}", self.agent_id, a.status));
+                            self.mirror(crate::session::SessionEvent::TurnEnd {
+                                reason: st.clone(),
+                            });
+                            return Err(anyhow!(
+                                "agent {} is {}",
+                                self.agent_id,
+                                st.to_uppercase()
+                            ));
                         }
                         _ => {}
                     }
@@ -1828,18 +1834,27 @@ impl Runner {
                         if let Some(g) = reg.groups.get(&gid) {
                             match g.state {
                                 JobGroupState::Stopped => {
+                                    self.mirror(crate::session::SessionEvent::TurnEnd {
+                                        reason: "group:stopped".to_string(),
+                                    });
                                     return Err(anyhow!(
                                         "agent {} group {gid} is STOPPED",
                                         self.agent_id
                                     ));
                                 }
                                 JobGroupState::Archived => {
+                                    self.mirror(crate::session::SessionEvent::TurnEnd {
+                                        reason: "group:archived".to_string(),
+                                    });
                                     return Err(anyhow!(
                                         "agent {} group {gid} is ARCHIVED",
                                         self.agent_id
                                     ));
                                 }
                                 JobGroupState::Killed => {
+                                    self.mirror(crate::session::SessionEvent::TurnEnd {
+                                        reason: "group:killed".to_string(),
+                                    });
                                     return Err(anyhow!(
                                         "agent {} group {gid} is KILLED",
                                         self.agent_id
@@ -1991,8 +2006,14 @@ impl Runner {
                         ) {
                             let st = format!("{:?}", a.status).to_lowercase();
                             drop(reg);
-                            self.mirror(crate::session::SessionEvent::TurnEnd { reason: st });
-                            return Err(anyhow!("agent {} is {:?}", self.agent_id, a.status));
+                            self.mirror(crate::session::SessionEvent::TurnEnd {
+                                reason: st.clone(),
+                            });
+                            return Err(anyhow!(
+                                "agent {} is {}",
+                                self.agent_id,
+                                st.to_uppercase()
+                            ));
                         }
                     }
                 }
@@ -2502,8 +2523,10 @@ pub fn format_delegate_summary(
         .iter()
         .filter_map(|pid| {
             peers.iter().position(|p| p == pid).map(|i| {
-                let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
-                full.clone()
+                peer_fulls
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| "L?G?A?".to_string())
             })
         })
         .collect();
@@ -2546,7 +2569,8 @@ pub async fn delegate_flow(
         disjoint_paths,
         worktree_isolated,
     } = req;
-    let effective_tasks: Vec<String> = if peer_tasks.is_empty() {
+    let explicit_tasks = !peer_tasks.is_empty();
+    let effective_tasks: Vec<String> = if !explicit_tasks {
         vec![goal.clone(); agents.max(1)]
     } else {
         peer_tasks
@@ -2615,7 +2639,7 @@ pub async fn delegate_flow(
                     effective_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
                 ));
             }
-            if peer_tasks.is_empty() {
+            if !explicit_tasks {
                 roster.push_str(
                     "Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label. Confirm boundaries/disjoint paths, then finish and sleep.",
                 );
@@ -2630,7 +2654,7 @@ pub async fn delegate_flow(
             }
             let _ = reg.save();
         }
-        let assignment_prompt = if peer_tasks.is_empty() {
+        let assignment_prompt = if !explicit_tasks {
             format!(
                 "You are the Monitor/Lead (message board coordinator) for this group. Goal: {goal}. Agents: {peer_count}. Peers: {}. Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label. Then finish and sleep.",
                 peer_named_list.join(", ")
