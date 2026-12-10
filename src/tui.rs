@@ -5660,7 +5660,7 @@ Ctrl-N / Ctrl-B     new chat / toggle sidebar
 Alt-P               pin active chat
 Ctrl-W              close active chat
 Alt+1..9            switch chat
-m / right-click     chat actions (Pin, Rename, Archive, Delete)
+right-click / ⋯     chat actions (Pin, Rename, Archive, Delete)
 Ctrl-C              hard-interrupt running chat (idle: quit)
 Alt+C / /compact    compact context now
 Ctrl-G / Alt+G      agent graph (G also works on empty input)
@@ -5668,7 +5668,7 @@ F1 (anywhere) or ?  this help (? needs empty input)
 
 Graph: drag / HJKL / arrows pan · +/- zoom · f fit · 0 reset
        Tab cycles nodes · Enter/double-click opens node popup
-       popup: 1/2/3 tabs · P pause · S stop · W wake · A archive
+       popup: 1/2/3 tabs · P pause · S stop · W wake · A archive · K kill
 
 Only one ember accent marks active things. Status lives on the
 bottom line. Notebook tools are on-demand; raw log is immutable.";
