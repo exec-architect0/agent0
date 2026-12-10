@@ -3612,6 +3612,12 @@ mod tests {
             .create_job_group(&main, "t", &["a".into(), "b".into()], &[], false, &cwd)
             .unwrap();
         let monitor = monitor.unwrap();
+        // Interrupt channels are process-global keyed by agent id, and
+        // agent ids repeat across parallel tests — clear stale latches
+        // from sibling tests before asserting initial state.
+        clear_agent_interrupt(&monitor);
+        clear_agent_interrupt(&peers[0]);
+        clear_agent_interrupt(&peers[1]);
         let rx_monitor = interrupt_sender_for(&monitor).subscribe();
         let rx_p0 = interrupt_sender_for(&peers[0]).subscribe();
         let rx_p1 = interrupt_sender_for(&peers[1]).subscribe();
