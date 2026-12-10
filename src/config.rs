@@ -393,6 +393,44 @@ pub fn make_private_dir(p: &std::path::Path) {
     }
 }
 
+/// When true, [`elog!`] writes to `$AGENT0_HOME/state/agent0.log`
+/// instead of stderr. The TUI sets this for its whole lifetime:
+/// background/library code writing to fd 2 while the alternate screen
+/// is up corrupts the frame permanently (ratatui diffing never
+/// repaints cells it believes are unchanged), e.g. subagent
+/// stopped/merge notices and LSP server stderr passthrough.
+static STDERR_QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_stderr_quiet(q: bool) {
+    STDERR_QUIET.store(q, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn elog(args: std::fmt::Arguments<'_>) {
+    if STDERR_QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        let path = state_dir().join("agent0.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{args}");
+        }
+    } else {
+        eprintln!("{args}");
+    }
+}
+
+#[macro_export]
+macro_rules! elog {
+    ($($t:tt)*) => {
+        $crate::config::elog(::std::format_args!($($t)*))
+    };
+}
+
 pub fn home_dir() -> PathBuf {
     if let Ok(h) = std::env::var("AGENT0_HOME") {
         return PathBuf::from(h);

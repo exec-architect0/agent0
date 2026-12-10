@@ -505,9 +505,10 @@ fn advance_after_fire(task: &ScheduleTask, fired_at_ms: u64) -> ScheduleTask {
         _ => match compute_next(&task.kind, &task.spec, fired_at_ms) {
             Ok(ms) => next.next_ms = ms,
             Err(e) => {
-                eprintln!(
+                crate::elog!(
                     "[schedule {}] cannot advance ({}): {e}; disabled",
-                    task.id, task.kind
+                    task.id,
+                    task.kind
                 );
                 next.enabled = false;
             }
@@ -566,7 +567,7 @@ pub async fn schedule_loop(
                         routed_via: None,
                     });
                     if let Err(e) = board_guard.save() {
-                        eprintln!("[schedule {}] board save failed: {e:#}", task.id);
+                        crate::elog!("[schedule {}] board save failed: {e:#}", task.id);
                     }
                 }
             } else {
@@ -588,7 +589,7 @@ pub async fn schedule_loop(
                     system_prompt.clone(),
                     new_id.clone(),
                 ) {
-                    eprintln!("[schedule {}] spawn failed: {e:#}", task.id);
+                    crate::elog!("[schedule {}] spawn failed: {e:#}", task.id);
                 }
             }
 
@@ -600,7 +601,7 @@ pub async fn schedule_loop(
                 *slot = advance_after_fire(slot, fired_at);
             }
             if let Err(e) = save_tasks_to(&path, &tasks) {
-                eprintln!("[schedule {}] persist failed: {e}", task.id);
+                crate::elog!("[schedule {}] persist failed: {e}", task.id);
             }
         }
     }

@@ -877,7 +877,7 @@ pub(crate) async fn pkce_loopback(
         auth_url.push_str(&extra.join("&"));
     }
 
-    eprintln!("OAuth: open {auth_url}");
+    crate::elog!("OAuth: open {auth_url}");
     if let Ok(b) = std::env::var("BROWSER") {
         let quoted = auth_url.replace('\'', "'\\''");
         let _ = std::process::Command::new("sh")
@@ -940,9 +940,10 @@ async fn resolve_oauth_token(cfg: &McpServerConfig) -> String {
                     return fresh.access_token;
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::elog!(
                         "[mcp] OAuth refresh for {} failed: {:#} (reauthenticating)",
-                        cfg.name, e
+                        cfg.name,
+                        e
                     );
                 }
             }
@@ -957,7 +958,7 @@ async fn resolve_oauth_token(cfg: &McpServerConfig) -> String {
                     tok.access_token
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::elog!(
                         "[mcp] OAuth token exchange for {} failed: {:#} (continuing unauthenticated)",
                         cfg.name, e
                     );
@@ -966,9 +967,10 @@ async fn resolve_oauth_token(cfg: &McpServerConfig) -> String {
             }
         }
         Err(e) => {
-            eprintln!(
+            crate::elog!(
                 "[mcp] OAuth loopback for {} failed: {:#} (continuing unauthenticated)",
-                cfg.name, e
+                cfg.name,
+                e
             );
             String::new()
         }
@@ -1313,10 +1315,10 @@ pub async fn connect_all(cfgs: &[McpServerConfig]) -> HashMap<String, McpClient>
         }
         match McpClient::connect(cfg).await {
             Ok(c) => {
-                eprintln!("[mcp] connected {}", cfg.name);
+                crate::elog!("[mcp] connected {}", cfg.name);
                 map.insert(cfg.name.clone(), c);
             }
-            Err(e) => eprintln!("[mcp] {} failed: {:#}", cfg.name, e),
+            Err(e) => crate::elog!("[mcp] {} failed: {:#}", cfg.name, e),
         }
     }
     map

@@ -113,14 +113,14 @@ fn read_map(path: &Path) -> HashMap<String, String> {
             .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
             .collect(),
         Ok(_) => {
-            eprintln!(
+            crate::elog!(
                 "credentials: {} is not a JSON object; ignoring",
                 path.display()
             );
             HashMap::new()
         }
         Err(e) => {
-            eprintln!("credentials: corrupt {} ({e}); ignoring", path.display());
+            crate::elog!("credentials: corrupt {} ({e}); ignoring", path.display());
             HashMap::new()
         }
     }

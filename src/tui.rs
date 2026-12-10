@@ -2963,6 +2963,9 @@ impl App {
     }
 
     pub async fn run(&mut self) -> Result<()> {
+        // The TUI owns fd 2 while the alternate screen is up: library
+        // warnings go to agent0.log, never the terminal (see config::elog).
+        crate::config::set_stderr_quiet(true);
         enable_raw_mode()?;
         let mut stdout = std::io::stdout();
         execute!(
@@ -2982,6 +2985,7 @@ impl App {
             crossterm::event::DisableBracketedPaste
         )?;
         terminal.show_cursor()?;
+        crate::config::set_stderr_quiet(false);
         result
     }
 

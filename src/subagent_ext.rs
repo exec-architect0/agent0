@@ -334,7 +334,7 @@ pub async fn fork_subagent(runner: &Runner, task: &str) -> Result<String, String
         match child_runner.run_turn(&mut history, &task_owned, None).await {
             Ok(_) => set_status_if_running(&registry, &spawned_id, AgentStatus::Completed).await,
             Err(e) => {
-                eprintln!("[subagent {spawned_id}] stopped: {e:#}");
+                crate::elog!("[subagent {spawned_id}] stopped: {e:#}");
                 set_status_if_running(&registry, &spawned_id, AgentStatus::Stopped).await;
             }
         }

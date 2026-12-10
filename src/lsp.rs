@@ -124,7 +124,7 @@ impl LspClient {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    eprintln!("[lsp stderr] {line}");
+                    crate::elog!("[lsp stderr] {line}");
                 }
             });
         }

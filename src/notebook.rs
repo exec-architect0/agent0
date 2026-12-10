@@ -108,7 +108,7 @@ impl Notebook {
             let v: serde_json::Value = match serde_json::from_str(&s) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("[notebook] WARNING: {} corrupt ({e}); treating as empty — raw_log.jsonl preserved", nb_path.display());
+                    crate::elog!("[notebook] WARNING: {} corrupt ({e}); treating as empty — raw_log.jsonl preserved", nb_path.display());
                     serde_json::json!({})
                 }
             };
@@ -199,7 +199,7 @@ impl Notebook {
         // G4: persist the bump immediately — a crash between reserve and
         // record must not let a reopened notebook reissue this exec_id.
         if let Err(e) = self.save() {
-            eprintln!(
+            crate::elog!(
                 "[notebook] WARNING: reserve persist failed for {}: {e:#}",
                 self.agent_id
             );
@@ -233,7 +233,7 @@ impl Notebook {
         // Keep cells in exec order.
         self.cells.sort_by_key(|c| c.exec_id);
         if let Err(e) = self.save() {
-            eprintln!(
+            crate::elog!(
                 "[notebook] WARNING: save failed for {}: {e:#}",
                 self.agent_id
             );
@@ -276,24 +276,24 @@ impl Notebook {
             {
                 Ok(mut f) => {
                     if let Err(e) = writeln!(f, "{line}") {
-                        eprintln!(
+                        crate::elog!(
                             "[notebook] WARNING: raw log append failed (exec {}): {e}",
                             entry.exec_id
                         );
                     } else if let Err(e) = f.sync_data() {
                         // G9: fsync so the immutable log survives a crash.
-                        eprintln!(
+                        crate::elog!(
                             "[notebook] WARNING: raw log fsync failed (exec {}): {e}",
                             entry.exec_id
                         );
                     }
                 }
-                Err(e) => eprintln!(
+                Err(e) => crate::elog!(
                     "[notebook] WARNING: raw log open failed (exec {}): {e}",
                     entry.exec_id
                 ),
             },
-            Err(e) => eprintln!(
+            Err(e) => crate::elog!(
                 "[notebook] WARNING: raw log serialize failed (exec {}): {e}",
                 entry.exec_id
             ),

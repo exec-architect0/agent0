@@ -1723,7 +1723,7 @@ impl Runner {
                 log.append(event);
             }
             Err(e) => {
-                eprintln!(
+                crate::elog!(
                     "[session] WARNING: mirror open failed for {}: {e:#}",
                     self.agent_id
                 )
@@ -2480,7 +2480,7 @@ pub async fn wake_monitor_runner(
         Err(e) => {
             // Revert the optimistic Running flip: a zombie Running monitor
             // would never be re-woken by the watchdog (audit fix).
-            eprintln!("[monitor {monitor_id}] spawn failed, back to sleep: {e:#}");
+            crate::elog!("[monitor {monitor_id}] spawn failed, back to sleep: {e:#}");
             let mut reg = registry.lock().await;
             if let Some(a) = reg.agents.get_mut(monitor_id) {
                 if a.status == AgentStatus::Running {
@@ -3097,7 +3097,7 @@ pub fn spawn_subagent_streaming(
                                 }
                             }
                             Err(e) => {
-                                eprintln!("[subagent {pid_full}] merge task failed: {e}");
+                                crate::elog!("[subagent {pid_full}] merge task failed: {e}");
                             }
                         }
                     }
@@ -3172,7 +3172,7 @@ pub fn spawn_subagent_streaming(
                 }
                 let pid_full = crate::ui_graph::display_full(&reg, &pid);
                 let _ = reg.save();
-                eprintln!("[subagent {pid_full}] stopped: {e:#}");
+                crate::elog!("[subagent {pid_full}] stopped: {e:#}");
             }
         }
         // Runner finished: leave this agent's channel un-signalled for a

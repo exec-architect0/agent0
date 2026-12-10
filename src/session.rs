@@ -264,7 +264,7 @@ pub fn migrate_lines(version: u32, lines: Vec<String>) -> Result<Vec<String>> {
         match serde_json::from_str::<Value>(line) {
             Ok(v) => values.push(v),
             Err(e) => {
-                eprintln!("[session] WARNING: skipping corrupt line during migration: {e}")
+                crate::elog!("[session] WARNING: skipping corrupt line during migration: {e}")
             }
         }
     }
@@ -339,7 +339,7 @@ impl SessionLog {
                                     event,
                                 });
                             }
-                            Err(_) => eprintln!(
+                            Err(_) => crate::elog!(
                                 "[session] WARNING: skipping corrupt line {} in {}: {e}",
                                 idx,
                                 path.display()
@@ -402,19 +402,19 @@ impl SessionLog {
                 match OpenOptions::new().create(true).append(true).open(&path) {
                     Ok(mut f) => {
                         if let Err(e) = writeln!(f, "{line}") {
-                            eprintln!(
+                            crate::elog!(
                                 "[session] WARNING: append failed for {} (seq {seq}): {e}",
                                 self.agent_id
                             );
                         }
                     }
-                    Err(e) => eprintln!(
+                    Err(e) => crate::elog!(
                         "[session] WARNING: append open failed for {} (seq {seq}): {e}",
                         self.agent_id
                     ),
                 }
             }
-            Err(e) => eprintln!("[session] WARNING: serialize failed (seq {seq}): {e}"),
+            Err(e) => crate::elog!("[session] WARNING: serialize failed (seq {seq}): {e}"),
         }
         self.events.push(env);
         seq
@@ -518,7 +518,7 @@ impl SessionLog {
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 if target.exists() {
-                    eprintln!(
+                    crate::elog!(
                         "[session] WARNING: v{CURRENT_FORMAT_VERSION} generation appeared during publish; keeping existing {}",
                         target.display()
                     );
