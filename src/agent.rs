@@ -3863,8 +3863,8 @@ mod tests {
         assert!(summary.contains(&late), "{summary}");
         assert_eq!(
             reg.agents.get(&main).unwrap().status,
-            AgentStatus::Running,
-            "revert target itself is never killed"
+            AgentStatus::Completed,
+            "revert target itself is never killed (roots rest Completed)"
         );
         assert_eq!(
             reg.agents.get(&early).unwrap().status,
