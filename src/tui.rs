@@ -3499,6 +3499,9 @@ impl App {
                     self.rename_buffer.clear();
                     self.set_status("rename cancelled");
                 }
+                KeyCode::Char('u') if ctrl => {
+                    self.rename_buffer.clear();
+                }
                 KeyCode::Backspace => {
                     self.rename_buffer.pop();
                 }
@@ -3741,6 +3744,25 @@ impl App {
                     }
                     self.cursor = self.input.chars().count();
                 }
+            }
+            // Readline-style line editing: U kills to start, K kills to
+            // end, A/E jump to start/end of input. (Ctrl+W stays bound
+            // to close-chat above, so no word-kill arm here.)
+            KeyCode::Char('u') if ctrl => {
+                let mut chars: Vec<char> = self.input.chars().collect();
+                chars.drain(..self.cursor.min(chars.len()));
+                self.cursor = 0;
+                self.input = chars.into_iter().collect();
+            }
+            KeyCode::Char('k') if ctrl => {
+                let cur = self.cursor;
+                let mut chars: Vec<char> = self.input.chars().collect();
+                chars.truncate(cur.min(chars.len()));
+                self.input = chars.into_iter().collect();
+            }
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => {
+                self.cursor = self.input.chars().count();
             }
             KeyCode::Char(ch) if !ctrl && !alt => self.insert_input(&ch.to_string()),
             _ => {}
