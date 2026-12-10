@@ -3274,7 +3274,7 @@ mod tests {
         let msg = board
             .send(&peers[0], &main2, "cross group hello", &reg)
             .unwrap();
-        assert!(msg.contains(&monitor));
+        assert!(msg.contains("L1G1A0"), "{msg}");
         let last = board.messages.last().unwrap();
         assert_eq!(last.to, monitor);
         assert_eq!(last.routed_via.as_deref(), Some(monitor.as_str()));
@@ -3304,7 +3304,7 @@ mod tests {
         let text = board
             .send(&peers[0], &main, "need parent input", &reg)
             .unwrap();
-        assert!(text.contains(&monitor), "{text}");
+        assert!(text.contains("L1G1A0"), "{text}");
         let last = board.messages.last().unwrap();
         assert_eq!(last.to, monitor);
         assert_eq!(last.routed_via.as_deref(), Some(monitor.as_str()));
@@ -3314,7 +3314,7 @@ mod tests {
         let text = board
             .send(&main, &peers[1], "peer instructions", &reg)
             .unwrap();
-        assert!(text.contains(&monitor), "{text}");
+        assert!(text.contains("L1G1A0"), "{text}");
         let last = board.messages.last().unwrap();
         assert_eq!(last.to, monitor);
         assert_eq!(last.routed_via.as_deref(), Some(monitor.as_str()));
@@ -3322,7 +3322,7 @@ mod tests {
 
         // Peer -> monitor stays direct.
         let text = board.send(&peers[0], &monitor, "status", &reg).unwrap();
-        assert!(text.contains(&monitor), "{text}");
+        assert!(text.contains("L1G1A0"), "{text}");
         let last = board.messages.last().unwrap();
         assert_eq!(last.to, monitor);
         assert!(last.routed_via.is_none());
@@ -3533,7 +3533,7 @@ mod tests {
         let mut expected = vec![main.as_str(), monitor.as_str()];
         expected.sort();
         assert_eq!(tos, expected);
-        let expected_body = format!("[user] pause A1 ({})", peers[0]);
+        let expected_body = "[user] pause A1".to_string();
         assert!(board.messages.iter().all(|m| m.body == expected_body));
 
         // Monitor as target: parent only (monitor does not notify itself).
@@ -3543,10 +3543,7 @@ mod tests {
         assert_eq!(board.messages.len(), 1);
         assert_eq!(board.messages[0].to, main);
         assert_eq!(board.messages[0].from, monitor);
-        assert_eq!(
-            board.messages[0].body,
-            format!("[user] stop A0 ({monitor})")
-        );
+        assert_eq!(board.messages[0].body, "[user] stop A0");
 
         // Unknown target and groupless root queue nothing.
         assert_eq!(
@@ -3577,7 +3574,7 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(board.messages[0].to, main);
         assert_eq!(board.messages[0].from, "plain-1");
-        assert_eq!(board.messages[0].body, "[user] pause A1 (plain-1)");
+        assert_eq!(board.messages[0].body, "[user] pause A1");
     }
     #[test]
     fn stage_of_maps_every_status() {
@@ -3764,16 +3761,10 @@ mod tests {
         );
         // Revert-compatibility: group token recoverable from cell text.
         assert!(extract_group_ids(&s) == vec!["group-7".to_string()], "{s}");
-        assert!(s.contains("monitor: L1G1A0 (agent-50)"), "{s}");
-        assert!(
-            s.contains("peers: L1G1A1 (agent-51), L1G1A2 (agent-52)"),
-            "{s}"
-        );
-        // Display label precedes the raw id (primary, not parenthesized-only).
-        assert!(
-            s.find("L1G1A1").unwrap() < s.find("agent-51").unwrap(),
-            "{s}"
-        );
+        assert!(s.contains("monitor: L1G1A0"), "{s}");
+        assert!(s.contains("peers: L1G1A1, L1G1A2"), "{s}");
+        // No raw agent ids in model-visible summaries at all.
+        assert!(!s.contains("agent-51") && !s.contains("agent-52"), "{s}");
         let single = format_delegate_summary(
             "group-3",
             None,
@@ -3789,7 +3780,7 @@ mod tests {
             "\nworktree isolation unavailable (non-git cwd); running in shared cwd",
         );
         assert!(single.contains("(none — single agent)"), "{single}");
-        assert!(single.contains("peers: L1G1A0 (agent-9)"), "{single}");
+        assert!(single.contains("peers: L1G1A0"), "{single}");
         assert!(
             single.contains("worktree isolation unavailable"),
             "{single}"
