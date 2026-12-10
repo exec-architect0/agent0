@@ -409,6 +409,228 @@ pub fn group_ordinal_label(reg: &Registry, gid: &str) -> String {
     format!("G{}", group_ordinal(reg, gid))
 }
 
+fn scoped_agent_ids(reg: &Registry, root_agent_id: &str) -> std::collections::HashSet<String> {
+    chat_subtree(reg, root_agent_id)
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
+}
+
+fn per_level_group_ordinal_scoped(
+    reg: &Registry,
+    gid: &str,
+    fallback_parent_level: u32,
+    scoped: &std::collections::HashSet<String>,
+) -> u32 {
+    let parent_level = |group: &crate::agent::JobGroup| {
+        reg.agents
+            .get(&group.parent_agent)
+            .map(|a| a.level)
+            .unwrap_or(fallback_parent_level)
+    };
+    let eligible = |candidate: &str| {
+        candidate == gid
+            || scoped.contains(candidate)
+            || reg
+                .groups
+                .get(candidate)
+                .map(|group| {
+                    scoped.contains(&group.parent_agent)
+                        || group
+                            .monitor
+                            .as_deref()
+                            .map(|id| scoped.contains(id))
+                            .unwrap_or(false)
+                        || group.peers.iter().any(|id| scoped.contains(id))
+                })
+                .unwrap_or(false)
+    };
+    let target_parent_level = reg
+        .groups
+        .get(gid)
+        .map(&parent_level)
+        .unwrap_or(fallback_parent_level);
+    let mut gids: Vec<&str> = reg
+        .groups
+        .iter()
+        .filter(|(key, group)| parent_level(group) == target_parent_level && eligible(key.as_str()))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !gids.contains(&gid) {
+        gids.push(gid);
+    }
+    gids.sort_by(|a, b| group_num(a).cmp(&group_num(b)).then_with(|| a.cmp(b)));
+    gids.iter()
+        .position(|g| *g == gid)
+        .map(|p| u32::try_from(p).unwrap_or(u32::MAX).saturating_add(1))
+        .unwrap_or(1)
+}
+
+fn naming_of_scoped(
+    reg: &Registry,
+    agent_id: &str,
+    scoped: &std::collections::HashSet<String>,
+) -> Option<(u32, u32, u32)> {
+    let agent = reg.agents.get(agent_id)?;
+    let level = agent.level;
+    if agent.parent.is_none() && agent.job_group.is_none() {
+        return Some((level, 0, 0));
+    }
+    if let Some(gid) = &agent.job_group {
+        let groupnum = per_level_group_ordinal_scoped(reg, gid, level.saturating_sub(1), scoped);
+        let mut siblings: Vec<&crate::agent::AgentState> = reg
+            .agents
+            .values()
+            .filter(|a| a.job_group.as_deref() == Some(gid.as_str()) && scoped.contains(&a.id))
+            .collect();
+        siblings.sort_by(|a, b| {
+            a.created_unix
+                .cmp(&b.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(group) = reg.groups.get(gid) {
+            let lead = group
+                .monitor
+                .clone()
+                .or_else(|| group.peers.first().cloned());
+            if lead.as_deref() == Some(agent_id) {
+                return Some((level, groupnum, 0));
+            }
+            let mut idx: u32 = 1;
+            for peer in &group.peers {
+                if lead.as_deref() == Some(peer.as_str()) {
+                    continue;
+                }
+                if peer == agent_id {
+                    return Some((level, groupnum, idx));
+                }
+                idx = idx.saturating_add(1);
+            }
+            if agent.is_monitor && group.monitor.is_none() {
+                return Some((level, groupnum, 0));
+            }
+            let listed_nonlead = u32::try_from(
+                group
+                    .peers
+                    .iter()
+                    .filter(|p| lead.as_deref() != Some(p.as_str()))
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+            let mut unlisted_all: Vec<&crate::agent::AgentState> = siblings
+                .iter()
+                .copied()
+                .filter(|a| {
+                    !group.peers.contains(&a.id) && group.monitor.as_deref() != Some(a.id.as_str())
+                })
+                .collect();
+            unlisted_all.sort_by(|a, b| {
+                a.created_unix
+                    .cmp(&b.created_unix)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let self_pos = unlisted_all
+                .iter()
+                .position(|a| a.id == agent_id)
+                .map(|p| u32::try_from(p).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            return Some((
+                level,
+                groupnum,
+                listed_nonlead.saturating_add(1).saturating_add(self_pos),
+            ));
+        }
+        let lead_id = siblings
+            .iter()
+            .find(|a| a.is_monitor)
+            .or_else(|| siblings.first())
+            .map(|a| a.id.clone());
+        if lead_id.as_deref() == Some(agent_id) {
+            return Some((level, groupnum, 0));
+        }
+        let pos = siblings
+            .iter()
+            .filter(|a| lead_id.as_deref() != Some(a.id.as_str()))
+            .position(|a| a.id == agent_id)
+            .map(|p| u32::try_from(p).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        return Some((level, groupnum, pos.saturating_add(1)));
+    }
+    if let Some(parent) = &agent.parent {
+        let mut plain: Vec<&crate::agent::AgentState> = reg
+            .agents
+            .values()
+            .filter(|a| {
+                a.parent.as_deref() == Some(parent.as_str())
+                    && a.job_group.is_none()
+                    && scoped.contains(&a.id)
+            })
+            .collect();
+        plain.sort_by(|a, b| {
+            a.created_unix
+                .cmp(&b.created_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let pos = plain
+            .iter()
+            .position(|a| a.id == agent_id)
+            .map(|p| u32::try_from(p).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        return Some((level, 0, pos.saturating_add(1)));
+    }
+    Some((level, 0, 0))
+}
+
+pub fn display_label_scoped(reg: &Registry, root_agent_id: &str, agent_id: &str) -> String {
+    let scoped = scoped_agent_ids(reg, root_agent_id);
+    match naming_of_scoped(reg, agent_id, &scoped) {
+        Some((_, _, idx)) => format!("A{idx}"),
+        None => "A?".to_string(),
+    }
+}
+
+pub fn display_full_scoped(reg: &Registry, root_agent_id: &str, agent_id: &str) -> String {
+    let scoped = scoped_agent_ids(reg, root_agent_id);
+    match naming_of_scoped(reg, agent_id, &scoped) {
+        Some((lvl, gnum, idx)) => format!("L{lvl}G{gnum}A{idx}"),
+        None => "L?G?A?".to_string(),
+    }
+}
+
+pub fn group_ordinal_scoped(reg: &Registry, root_agent_id: &str, gid: &str) -> u32 {
+    let scoped = scoped_agent_ids(reg, root_agent_id);
+    let fallback_parent_level = reg
+        .groups
+        .get(gid)
+        .and_then(|g| {
+            reg.agents
+                .get(&g.parent_agent)
+                .map(|a| a.level)
+                .or_else(|| {
+                    let member = g
+                        .monitor
+                        .as_deref()
+                        .or_else(|| g.peers.first().map(String::as_str));
+                    member
+                        .and_then(|mid| reg.agents.get(mid))
+                        .map(|a| a.level.saturating_sub(1))
+                })
+        })
+        .or_else(|| {
+            reg.agents
+                .values()
+                .filter(|a| a.job_group.as_deref() == Some(gid) && scoped.contains(&a.id))
+                .map(|a| a.level.saturating_sub(1))
+                .min()
+        })
+        .unwrap_or(0);
+    per_level_group_ordinal_scoped(reg, gid, fallback_parent_level, &scoped)
+}
+
+pub fn group_ordinal_label_scoped(reg: &Registry, root_agent_id: &str, gid: &str) -> String {
+    format!("G{}", group_ordinal_scoped(reg, root_agent_id, gid))
+}
+
 // ---------------- Layout ----------------
 
 pub const NODE_H: i32 = 3;

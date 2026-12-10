@@ -773,7 +773,7 @@ pub fn display_named(reg: &Registry, agent_id: &str) -> String {
     if full == "L?G?A?" {
         agent_id.to_string()
     } else {
-        format!("{full} ({agent_id})")
+        full.to_string()
     }
 }
 
@@ -790,8 +790,36 @@ pub fn display_name_map(reg: &Registry) -> HashMap<String, String> {
 /// alone when the id is absent from the snapshot).
 pub fn named_from_map(names: &HashMap<String, String>, agent_id: &str) -> String {
     match names.get(agent_id) {
-        Some(full) if full != "L?G?A?" => format!("{full} ({agent_id})"),
+        Some(full) if full != "L?G?A?" => full.to_string(),
         _ => agent_id.to_string(),
+    }
+}
+
+pub fn display_named_scoped(reg: &Registry, root_agent_id: &str, agent_id: &str) -> String {
+    crate::ui_graph::display_full_scoped(reg, root_agent_id, agent_id)
+}
+
+pub fn display_name_map_scoped(reg: &Registry, root_agent_id: &str) -> HashMap<String, String> {
+    crate::ui_graph::chat_subtree(reg, root_agent_id)
+        .into_iter()
+        .filter(|entry| entry.role != crate::ui_graph::GraphRole::Boundary)
+        .map(|entry| {
+            (
+                entry.id.clone(),
+                crate::ui_graph::display_full_scoped(reg, root_agent_id, &entry.id),
+            )
+        })
+        .collect()
+}
+
+pub fn named_from_map_scoped(
+    names: &HashMap<String, String>,
+    _root_agent_id: &str,
+    agent_id: &str,
+) -> String {
+    match names.get(agent_id) {
+        Some(full) if full != "L?G?A?" => full.clone(),
+        _ => "A?".to_string(),
     }
 }
 
@@ -1292,7 +1320,7 @@ impl MessageBoard {
     }
 }
 
-/// Queue a `[user] {action} {display} ({target_id})` board notification for a
+/// Queue a `[user] {action} {display}` board notification for a
 /// user action on `target_id`.
 ///
 /// Recipients are the target's parent (if any) plus the target's group
@@ -1316,7 +1344,7 @@ pub fn notify_user_action(
     let parent = target.parent.clone();
     let delegator_sender = parent.clone().unwrap_or_else(|| target_id.to_string());
     let monitor = reg.monitor_of(target_id).filter(|m| m != target_id);
-    let body = format!("[user] {action} {display} ({target_id})");
+    let body = format!("[user] {action} {display}");
 
     let mut recipients: Vec<String> = Vec::new();
     if let Some(p) = &parent {
@@ -1707,6 +1735,9 @@ impl Runner {
     /// G5: at the watermark, give the model one tool-less call to state
     /// exactly where things stand, so the compaction handoff is grounded.
     pub async fn stabilize(&self, history: &mut Vec<ChatMessage>) {
+        self.mirror(crate::session::SessionEvent::UserMessage {
+            text: "[stabilize] Context watermark reached: finish the current sub-step, summarize exact state (files changed, last command result, next action) in one short message, then stop.".to_string(),
+        });
         history.push(ChatMessage::user(
             "[stabilize] Context watermark reached: finish the current sub-step, summarize exact state (files changed, last command result, next action) in one short message, then stop.",
         ));
@@ -1715,6 +1746,11 @@ impl Runner {
             r = complete(&self.provider, history, &[], None) => r.ok(),
         };
         if let Some(reply) = reply {
+            self.mirror(crate::session::SessionEvent::AssistantMessage {
+                text: reply.text.clone(),
+                tool_calls: vec![],
+                stream: None,
+            });
             history.push(ChatMessage::assistant(&reply.text));
         }
     }
@@ -1764,6 +1800,9 @@ impl Runner {
         let mut delivered_this_step = false;
         for _step in 0..self.max_steps {
             if *self.interrupt.borrow() {
+                self.mirror(crate::session::SessionEvent::TurnEnd {
+                    reason: "interrupted".to_string(),
+                });
                 return Err(anyhow!("interrupted by user"));
             }
             // Lifecycle control: Pause/Stop/Archive from the graph (or a tool)
@@ -1774,17 +1813,14 @@ impl Runner {
                 let mut reg = self.registry.lock().await;
                 if let Some(a) = reg.agents.get(&self.agent_id) {
                     match a.status {
-                        AgentStatus::Paused => {
-                            return Err(anyhow!("agent {} is PAUSED", self.agent_id));
-                        }
-                        AgentStatus::Stopped => {
-                            return Err(anyhow!("agent {} is STOPPED", self.agent_id));
-                        }
-                        AgentStatus::Archived => {
-                            return Err(anyhow!("agent {} is ARCHIVED", self.agent_id));
-                        }
-                        AgentStatus::Killed => {
-                            return Err(anyhow!("agent {} is KILLED", self.agent_id));
+                        AgentStatus::Paused
+                        | AgentStatus::Stopped
+                        | AgentStatus::Archived
+                        | AgentStatus::Killed => {
+                            let st = format!("{:?}", a.status).to_lowercase();
+                            drop(reg);
+                            self.mirror(crate::session::SessionEvent::TurnEnd { reason: st });
+                            return Err(anyhow!("agent {} is {:?}", self.agent_id, a.status));
                         }
                         _ => {}
                     }
@@ -1937,6 +1973,9 @@ impl Runner {
             let mut batch_compacted = false;
             for call in &reply.tool_calls {
                 if *self.interrupt.borrow() {
+                    self.mirror(crate::session::SessionEvent::TurnEnd {
+                        reason: "interrupted".to_string(),
+                    });
                     return Err(anyhow!("interrupted by user"));
                 }
                 // Pause/Stop take effect between tools in the same batch too.
@@ -1950,6 +1989,9 @@ impl Runner {
                                 | AgentStatus::Archived
                                 | AgentStatus::Killed
                         ) {
+                            let st = format!("{:?}", a.status).to_lowercase();
+                            drop(reg);
+                            self.mirror(crate::session::SessionEvent::TurnEnd { reason: st });
                             return Err(anyhow!("agent {} is {:?}", self.agent_id, a.status));
                         }
                     }
@@ -2043,7 +2085,7 @@ impl Runner {
                         let mut board = self.board.lock().await;
                         for (sid, mid, sid_full) in &wakes {
                             let note = format!(
-                                "WATCHDOG: agent {sid_full} ({sid}) has stalled; lead woken to check boundaries/conflicts."
+                                "WATCHDOG: agent {sid_full}  has stalled; lead woken to check boundaries/conflicts."
                             );
                             let _ = board.send(sid, mid, &note, &reg);
                         }
@@ -2059,7 +2101,7 @@ impl Runner {
                         self.system_prompt.clone(),
                         mid,
                         &format!(
-                            "stall watchdog: peer {sid_full} ({sid}) idle beyond {}s",
+                            "stall watchdog: peer {sid_full}  idle beyond {}s",
                             cfg.stall_watchdog_secs
                         ),
                     )
@@ -2080,6 +2122,9 @@ impl Runner {
             }
             let _ = usage;
         }
+        self.mirror(crate::session::SessionEvent::TurnEnd {
+            reason: "max_steps".to_string(),
+        });
         Ok(RunOutcome {
             text: "(stopped: max steps reached)".to_string(),
             history: history.clone(),
@@ -2226,7 +2271,7 @@ pub async fn watchdog_scan(
                 // Only queue stall notes for genuine stall wakes (conflict
                 // wakes already carry their CONFLICT: mail in the prompt).
                 let note = format!(
-                    "WATCHDOG: agent {sid_full} ({sid}) has stalled; lead woken to check boundaries/conflicts."
+                    "WATCHDOG: agent {sid_full}  has stalled; lead woken to check boundaries/conflicts."
                 );
                 if !b
                     .messages
@@ -2247,7 +2292,7 @@ pub async fn watchdog_scan(
             interrupt.clone(),
             system_prompt.clone(),
             mid,
-            &format!("watchdog: peer {sid_full} ({sid}) stalled or CONFLICT pending (check board)"),
+            &format!("watchdog: peer {sid_full} stalled or CONFLICT pending (check board)"),
         )
         .await;
     }
@@ -2450,7 +2495,7 @@ pub fn format_delegate_summary(
     extra_note: &str,
 ) -> String {
     let monitor_line = match monitor {
-        Some((mid, full)) => format!("{full} ({mid})"),
+        Some((_mid, full)) => full.to_string(),
         None => "(none — single agent)".to_string(),
     };
     let peer_parts: Vec<String> = spawned
@@ -2458,7 +2503,7 @@ pub fn format_delegate_summary(
         .filter_map(|pid| {
             peers.iter().position(|p| p == pid).map(|i| {
                 let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
-                format!("{full} ({pid})")
+                full.clone()
             })
         })
         .collect();
@@ -2529,19 +2574,19 @@ pub async fn delegate_flow(
         (
             monitor_id
                 .as_ref()
-                .map(|id| crate::ui_graph::display_full(&reg, id)),
+                .map(|id| crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, id)),
             peers
                 .iter()
-                .map(|pid| crate::ui_graph::display_full(&reg, pid))
+                .map(|pid| crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, pid))
                 .collect::<Vec<String>>(),
         )
     };
     let peer_named_list: Vec<String> = peers
         .iter()
         .enumerate()
-        .map(|(i, pid)| {
+        .map(|(i, _pid)| {
             let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
-            format!("{full} ({pid})")
+            full.to_string()
         })
         .collect();
 
@@ -2553,7 +2598,7 @@ pub async fn delegate_flow(
         {
             let mut reg = runner.registry.lock().await;
             let mut roster = format!(
-                "You are the Monitor/Lead (message board coordinator) for job group {gid}. Goal: {goal}\nAgents: {peer_count}\nPeers:\n"
+                "You are the Monitor/Lead (message board coordinator) for this group. Goal: {goal}\nAgents: {peer_count}\nPeers:\n"
             );
             for (i, pid) in peers.iter().enumerate() {
                 let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
@@ -2564,24 +2609,38 @@ pub async fn delegate_flow(
                     .or_else(|| reg.agents.get(pid).and_then(|a| a.worktree.clone()))
                     .or_else(|| reg.agents.get(pid).map(|a| a.cwd.clone()))
                     .unwrap_or_else(|| runner.cwd.display().to_string());
+                let _ = pid;
                 roster.push_str(&format!(
-                    "- {full} ({pid}): {} (slice: {slice})\n",
+                    "- {full}: {} (slice: {slice})\n",
                     effective_tasks.get(i).map(|s| s.as_str()).unwrap_or("")
                 ));
             }
-            roster.push_str(
-                "Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label/id. Confirm boundaries/disjoint paths, then finish and sleep.",
-            );
+            if peer_tasks.is_empty() {
+                roster.push_str(
+                    "Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label. Confirm boundaries/disjoint paths, then finish and sleep.",
+                );
+            } else {
+                roster.push_str(
+                    "The per-peer tasks above are explicit assignments from the delegator. Do NOT re-split or re-delegate them; confirm boundaries/disjoint paths with each peer via the board, then finish and sleep.",
+                );
+            }
             if let Some(m) = reg.agents.get_mut(mid) {
                 m.task = roster;
                 m.last_activity_unix = now_unix();
             }
             let _ = reg.save();
         }
-        let assignment_prompt = format!(
-            "You are the Monitor/Lead (message board coordinator) for group {gid}. Goal: {goal}. Agents: {peer_count}. Peers: {}. Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label or id. Then finish and sleep.",
-            peer_named_list.join(", ")
-        );
+        let assignment_prompt = if peer_tasks.is_empty() {
+            format!(
+                "You are the Monitor/Lead (message board coordinator) for this group. Goal: {goal}. Agents: {peer_count}. Peers: {}. Split the goal into one concrete subtask per peer and send each peer its assignment via board_send to their display label. Then finish and sleep.",
+                peer_named_list.join(", ")
+            )
+        } else {
+            format!(
+                "You are the Monitor/Lead (message board coordinator) for this group. Goal: {goal}. Agents: {peer_count}. Peers: {}. The per-peer tasks in your roster are explicit assignments: do NOT re-split or re-delegate them. Confirm boundaries/disjoint paths with each peer via the board, then finish and sleep.",
+                peer_named_list.join(", ")
+            )
+        };
         let woken = wake_monitor_runner(
             runner.registry.clone(),
             runner.board.clone(),
@@ -2694,10 +2753,9 @@ pub async fn delegate_flow(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| agent_cwd.display().to_string());
         let bodies = &bodies_by_peer[i];
-        let monitor_named = match (&monitor_id, &monitor_full) {
-            (Some(mid), Some(full)) => format!("{full} ({mid})"),
-            (Some(mid), None) => mid.clone(),
-            (None, _) => "(none)".to_string(),
+        let monitor_named = match &monitor_full {
+            Some(full) => full.clone(),
+            None => "(none)".to_string(),
         };
         let siblings_named: Vec<String> = peer_named_list
             .iter()
@@ -2746,7 +2804,7 @@ pub async fn delegate_flow(
             }
             Err(e) => {
                 let full = peer_fulls.get(i).map(|s| s.as_str()).unwrap_or("L?G?A?");
-                spawn_failures.push(format!("{full} ({pid}): {e:#}"));
+                spawn_failures.push(format!("{full}: {e:#}"));
             }
         }
     }
@@ -2977,7 +3035,7 @@ pub fn spawn_subagent_streaming(
                                 nb.append_note(
                                     "worktree_merge",
                                     None,
-                                    &format!("merge {pid} worktree"),
+                                    &format!("merge {pid_full} worktree"),
                                     &msg,
                                 );
                             }
@@ -2986,7 +3044,7 @@ pub fn spawn_subagent_streaming(
                                 nb.append_note(
                                     "worktree_merge",
                                     None,
-                                    &format!("merge {pid} worktree CONFLICT"),
+                                    &format!("merge {pid_full} worktree CONFLICT"),
                                     &format!("{e:#}"),
                                 );
                                 drop(nb);
@@ -2999,13 +3057,13 @@ pub fn spawn_subagent_streaming(
                                     let _ = b.send(
                                         &pid,
                                         &rec,
-                                        &format!("merge conflict for {pid_full} ({pid}): {e:#}"),
+                                        &format!("merge conflict for {pid_full}: {e:#}"),
                                         &reg,
                                     );
                                 }
                             }
                             Err(e) => {
-                                eprintln!("[subagent {pid_full} ({pid})] merge task failed: {e}");
+                                eprintln!("[subagent {pid_full}] merge task failed: {e}");
                             }
                         }
                     }
@@ -3033,7 +3091,7 @@ pub fn spawn_subagent_streaming(
                             if let Some(mid) = &monitor_to_wake {
                                 let pid_full = crate::ui_graph::display_full(&reg, &pid);
                                 let mut board = board.lock().await;
-                                let _ = board.send(&pid, mid, &format!("peer {pid_full} ({pid}) finished; group {gid} COMPLETED — all peers finished; monitor may wrap up."), &reg);
+                                let _ = board.send(&pid, mid, &format!("peer {pid_full} finished; group completed — all peers finished; monitor may wrap up."), &reg);
                             }
                         }
                     }
@@ -3080,7 +3138,7 @@ pub fn spawn_subagent_streaming(
                 }
                 let pid_full = crate::ui_graph::display_full(&reg, &pid);
                 let _ = reg.save();
-                eprintln!("[subagent {pid_full} ({pid})] stopped: {e:#}");
+                eprintln!("[subagent {pid_full}] stopped: {e:#}");
             }
         }
         // Runner finished: leave this agent's channel un-signalled for a

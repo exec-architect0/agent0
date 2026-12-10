@@ -805,14 +805,15 @@ impl App {
         }
         // Any agent left `Running` by a previous process is stale (no
         // runner owns it in this process): settle ALL of them — roots
-        // and descendants — so no sidebar/graph dot spins on boot.
-        // Paused and already-SleepingMonitor agents are untouched; a
-        // stale Running monitor settles to SleepingMonitor (its resting
-        // state, still wakeable) rather than Completed (terminal here).
-        {
-            let registry = app.registry.clone();
-            app.runtime_handle.spawn(async move {
-                let mut reg = registry.lock().await;
+        // and descendants — BEFORE the first draw, so no sidebar/graph
+        // dot spins on boot. `App::new` runs inside the async runtime,
+        // so `blocking_lock` would panic: use `try_lock` (uncontended at
+        // startup — nothing else holds the registry yet) and fall back
+        // to the async settle task if the lock is somehow held.
+        // Paused and already-Sleeping agents untouched; a stale Running
+        // monitor settles to SleepingMonitor (still wakeable).
+        match app.registry.try_lock() {
+            Ok(mut reg) => {
                 let mut changed = false;
                 for a in reg.agents.values_mut() {
                     if a.status == AgentStatus::Running {
@@ -827,7 +828,28 @@ impl App {
                 if changed {
                     let _ = reg.save();
                 }
-            });
+                app.reg_cache = Some((reg.clone(), anim_tick()));
+            }
+            Err(_) => {
+                let registry = app.registry.clone();
+                app.runtime_handle.spawn(async move {
+                    let mut reg = registry.lock().await;
+                    let mut changed = false;
+                    for a in reg.agents.values_mut() {
+                        if a.status == AgentStatus::Running {
+                            a.status = if a.is_monitor {
+                                AgentStatus::SleepingMonitor
+                            } else {
+                                AgentStatus::Completed
+                            };
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = reg.save();
+                    }
+                });
+            }
         }
         if app.chats.is_empty() {
             app.new_chat_inner("Main chat");
@@ -1568,7 +1590,7 @@ impl App {
                 self.add_system(format!(
                     "chat {} · agent {} · {} · {} · ctx {} tokens · pinned={} · archived={}",
                     title,
-                    ui_graph::display_full(&reg, &agent_id),
+                    ui_graph::display_full_scoped(&reg, &root, &agent_id),
                     segment,
                     if running { "running" } else { "idle" },
                     last_usage,
@@ -1786,7 +1808,7 @@ impl App {
             "notebook" => {
                 let aid = self.active().agent_id.clone();
                 let reg = self.graph_registry();
-                let label = ui_graph::display_full(&reg, &aid);
+                let label = ui_graph::display_full_scoped(&reg, &aid, &aid);
                 let text = Notebook::load_existing(&aid, &notebook_root())
                     .map(|n| n.last_cells_text(10))
                     .unwrap_or_else(|| "No notebook yet for this chat.".into());
@@ -1795,7 +1817,7 @@ impl App {
             "raw" => {
                 let aid = self.active().agent_id.clone();
                 let reg = self.graph_registry();
-                let label = ui_graph::display_full(&reg, &aid);
+                let label = ui_graph::display_full_scoped(&reg, &aid, &aid);
                 let path = Notebook::load_existing(&aid, &notebook_root())
                     .map(|n| n.raw_log_path())
                     .unwrap_or_else(|| notebook_root().join(&aid).join("raw_log.jsonl"));
@@ -1846,10 +1868,11 @@ impl App {
             "graph" => self.enter_graph(),
             "agents" => {
                 let reg = self.graph_registry();
-                let mut options: Vec<String> = reg
-                    .agents
-                    .keys()
-                    .map(|id| ui_graph::display_full(&reg, id))
+                let root_id = self.active().agent_id.clone();
+                let mut options: Vec<String> = ui_graph::chat_subtree(&reg, &root_id)
+                    .into_iter()
+                    .filter(|e| e.role != ui_graph::GraphRole::Boundary)
+                    .map(|e| ui_graph::display_full_scoped(&reg, &root_id, &e.id))
                     .collect();
                 options.sort();
                 options.dedup();
@@ -1890,13 +1913,19 @@ impl App {
             }
             "tasks" => {
                 let reg = self.graph_registry();
+                let root_id = self.active().agent_id.clone();
+                let subtree_ids: std::collections::HashSet<String> = ui_graph::chat_subtree(&reg, &root_id)
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
                 let mut rows: Vec<String> = reg
                     .agents
                     .iter()
+                    .filter(|(id, _)| subtree_ids.contains(*id))
                     .map(|(id, a)| {
                         format!(
                             "{} · {} · L{} · {}",
-                            ui_graph::display_full(&reg, id),
+                            ui_graph::display_full_scoped(&reg, &root_id, id),
                             theme::truncate_silent(&a.title, 32),
                             a.level,
                             a.status.label()
@@ -2106,9 +2135,15 @@ impl App {
                         let label = ui_graph::display_full(&reg, &target);
                         (target, label)
                     }
-                    None => (agent_id.clone(), ui_graph::display_full(&reg, &agent_id)),
+                    None => (
+                        agent_id.clone(),
+                        ui_graph::display_full_scoped(&reg, &root, &agent_id),
+                    ),
                 },
-                None => (agent_id.clone(), ui_graph::display_full(&reg, &agent_id)),
+                None => (
+                    agent_id.clone(),
+                    ui_graph::display_full_scoped(&reg, &root, &agent_id),
+                ),
             }
         };
         let action_str: &'static str = match action {
@@ -2164,10 +2199,21 @@ impl App {
                         // ordinal label (`G1`, `G2`, ...), and every agent
                         // id in the message (e.g. kill lists) -> its
                         // display label.
-                        let mut shown = m.replace(&gid, &ui_graph::group_ordinal_label(&reg, &gid));
+                        let root_for_gid = reg
+                            .groups
+                            .get(&gid)
+                            .map(|g| g.parent_agent.clone())
+                            .unwrap_or_default();
+                        let mut shown = m.replace(
+                            &gid,
+                            &ui_graph::group_ordinal_label_scoped(&reg, &root_for_gid, &gid),
+                        );
                         let aids: Vec<String> = reg.agents.keys().cloned().collect();
                         for aid in &aids {
-                            shown = shown.replace(aid, &ui_graph::display_full(&reg, aid));
+                            shown = shown.replace(
+                                aid,
+                                &ui_graph::display_full_scoped(&reg, &root_for_gid, aid),
+                            );
                         }
                         let _ = tx.send(AppEvent::Msg(shown));
                     }
@@ -4085,7 +4131,7 @@ impl App {
                 let over_sidebar = self
                     .sidebar_area
                     .map(|r| x >= r.x && x < r.x + r.width)
-                    .unwrap_or(false);
+                    .unwrap_or_else(|| x < 32);
                 if over_sidebar && self.chat_menu.is_none() {
                     // Wheel anywhere over the sidebar (not just on a chat
                     // row) scrolls the chat list. Record the active chat
@@ -6587,10 +6633,11 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("")
                 .trim();
+            let root_id = self.active().agent_id.clone();
             let text = format!(
                 "{arrow} {} \u{25b8} {}: {first}",
-                ui_graph::display_label(reg, &m.from),
-                ui_graph::display_label(reg, &m.to),
+                ui_graph::display_label_scoped(reg, &root_id, &m.from),
+                ui_graph::display_label_scoped(reg, &root_id, &m.to),
             );
             let text = truncate_words(&text, width.max(8));
             if incoming {
@@ -6620,13 +6667,15 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
         self.footer_rects.clear();
         f.render_widget(Clear, area);
         let title = {
+            let root = self.active().agent_id.clone();
             let sel = self.graph_selected.as_deref().unwrap_or("none");
+            let root_id = self.active().agent_id.clone();
             let full = if sel.starts_with("group:") {
-                popup_short_label(reg, sel)
+                popup_short_label(reg, &root_id, sel)
             } else {
-                ui_graph::display_full(reg, sel)
+                ui_graph::display_full_scoped(reg, &root_id, sel)
             };
-            let label = popup_short_label(reg, sel);
+            let label = popup_short_label(reg, &root_id, sel);
             let raw_title = if full.is_empty() {
                 format!(" Agent — {label} ")
             } else if label.is_empty() || full == label {
@@ -6799,7 +6848,7 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                         lines.push(Line::from(Span::styled(
                             format!(
                                 "{} · {}",
-                                ui_graph::group_ordinal_label(reg, &g.id),
+                                ui_graph::group_ordinal_label_scoped(reg, &g.parent_agent, &g.id),
                                 g.state.label()
                             ),
                             theme::accent_text(),
@@ -7959,11 +8008,11 @@ fn graph_status_color(s: AgentStatus) -> ratatui::style::Color {
 
 /// Short popup label: `G{n}` (per-level group ordinal) for groups,
 /// `display_label` for agents.
-fn popup_short_label(reg: &Registry, id: &str) -> String {
+fn popup_short_label(reg: &Registry, root_agent_id: &str, id: &str) -> String {
     if let Some(gid) = id.strip_prefix("group:") {
-        ui_graph::group_ordinal_label(reg, gid)
+        ui_graph::group_ordinal_label_scoped(reg, root_agent_id, gid)
     } else {
-        ui_graph::display_label(reg, id)
+        ui_graph::display_label_scoped(reg, root_agent_id, id)
     }
 }
 
@@ -8004,14 +8053,14 @@ fn resolve_typed_agent_ref(reg: &Registry, root_agent_id: &str, needle: &str) ->
         .filter(|e| e.role != ui_graph::GraphRole::Boundary)
         .map(|e| e.id.clone())
         .collect();
-    if let Some(id) =
-        unique_matching_label(&subtree_ids, needle, |id| ui_graph::display_full(reg, id))
-    {
+    if let Some(id) = unique_matching_label(&subtree_ids, needle, |id| {
+        ui_graph::display_full_scoped(reg, root_agent_id, id)
+    }) {
         return Some(id);
     }
-    if let Some(id) =
-        unique_matching_label(&subtree_ids, needle, |id| ui_graph::display_label(reg, id))
-    {
+    if let Some(id) = unique_matching_label(&subtree_ids, needle, |id| {
+        ui_graph::display_label_scoped(reg, root_agent_id, id)
+    }) {
         return Some(id);
     }
     let all_ids: Vec<String> = reg.agents.keys().cloned().collect();

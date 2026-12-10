@@ -937,7 +937,8 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             // would otherwise sit undelivered while the monitor sleeps.
             let (result, wake_mids, sender_full) = {
                 let mut reg = runner.registry.lock().await;
-                let sender_full = crate::ui_graph::display_full(&reg, &runner.agent_id);
+                let sender_full =
+                    crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &runner.agent_id);
                 let to = resolve_recipient_locked(&to_raw, runner, &reg);
                 let is_sleeping_monitor = |reg: &Registry, id: &str| {
                     matches!(
@@ -974,7 +975,8 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         if is_sleeping_monitor(&reg, &cand)
                             && !wake_mids.iter().any(|(id, _)| id == &cand)
                         {
-                            let full = crate::ui_graph::display_full(&reg, &cand);
+                            let full =
+                                crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &cand);
                             wake_mids.push((cand, full));
                         }
                     }
@@ -991,13 +993,11 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     runner.interrupt.clone(),
                     runner.system_prompt.clone(),
                     mid,
-                    &format!("board message from {} ({})", sender_full, runner.agent_id),
+                    &format!("board message from {}", sender_full),
                 )
                 .await;
                 if ok {
-                    result
-                        .0
-                        .push_str(&format!("\nmonitor {mid_full} ({mid}) woken"));
+                    result.0.push_str(&format!("\nmonitor {mid_full} woken"));
                 }
             }
             Ok(result)
@@ -1077,8 +1077,9 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                             .and_then(|a| a.parent.clone())
                     })
                     .ok_or_else(|| anyhow::anyhow!("no lead/parent to escalate to"))?;
-                lead_full = crate::ui_graph::display_full(&reg, &lead);
-                self_full = crate::ui_graph::display_full(&reg, &runner.agent_id);
+                lead_full = crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &lead);
+                self_full =
+                    crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &runner.agent_id);
                 let mut board = runner.board.lock().await;
                 text = board.send(
                     &runner.agent_id,
@@ -1109,12 +1110,12 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 )
                 .await;
                 if ok {
-                    format!("\nlead {lead_full} ({lead}) runner woken")
+                    format!("\nlead {lead_full} runner woken")
                 } else {
-                    format!("\nlead {lead_full} ({lead}) already running")
+                    format!("\nlead {lead_full} already running")
                 }
             } else {
-                format!("\nlead {lead_full} ({lead}) notified via board")
+                format!("\nlead {lead_full} notified via board")
             };
             Ok((format!("{text}{spawned_note}"), false))
         }
@@ -1171,7 +1172,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         a.is_monitor,
                         a.wake_note.clone().unwrap_or_default(),
                         a.paused_mid_run,
-                        crate::ui_graph::display_full(&reg, &agent_id),
+                        crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &agent_id),
                     )
                 });
                 (msg, resume)
@@ -1189,7 +1190,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 let tail_section = if tail.trim().is_empty() {
                     String::new()
                 } else {
-                    format!("\n\nRecent notebook tail for {target_full} ({agent_id}):\n{tail}")
+                    format!("\n\nRecent notebook tail for {target_full}:\n{tail}")
                 };
                 let prompt = if is_monitor {
                     format!("{task}\n\n{wake_note}{tail_section}")
@@ -1208,9 +1209,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     runner.system_prompt.clone(),
                     agent_id.clone(),
                 ) {
-                    Ok(_) => {
-                        note.push_str(&format!("\nspawned runner for {target_full} ({agent_id})"))
-                    }
+                    Ok(_) => note.push_str(&format!("\nspawned runner for {target_full}")),
                     Err(e) => {
                         // Revert optimistic RUNNING flip (zombie-Running
                         // guard) — Running-only: an agent killed meanwhile
@@ -1231,7 +1230,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                         };
                         let _ = reg.save();
                         note.push_str(&format!(
-                            "\nspawn FAILED ({e:#}); agent {target_full} ({agent_id}) left {left:?}"
+                            "\nspawn FAILED ({e:#}); agent {target_full} left {left:?}"
                         ));
                     }
                 }
@@ -1283,7 +1282,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                     if let Some(a) = reg.agents.get(id) {
                         lines.push(format!(
                             "- {} ({}) [{}]{} task: {}",
-                            crate::ui_graph::display_full(&reg, &a.id),
+                            crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &a.id),
                             a.id,
                             a.status.label(),
                             if a.is_monitor { " (monitor)" } else { "" },
@@ -1294,7 +1293,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
             } else {
                 lines.push(format!(
                     "children of {} ({}):",
-                    crate::ui_graph::display_full(&reg, &runner.agent_id),
+                    crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &runner.agent_id),
                     runner.agent_id
                 ));
                 let mut kids: Vec<&crate::agent::AgentState> = reg
@@ -1306,7 +1305,7 @@ async fn execute(runner: &Runner, tool: &str, args: &Value) -> Result<(String, b
                 for a in kids {
                     lines.push(format!(
                         "- {} ({}) [{}]{} task: {}",
-                        crate::ui_graph::display_full(&reg, &a.id),
+                        crate::ui_graph::display_full_scoped(&reg, &runner.agent_id, &a.id),
                         a.id,
                         a.status.label(),
                         if a.is_monitor { " (monitor)" } else { "" },
