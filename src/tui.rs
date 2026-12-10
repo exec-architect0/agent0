@@ -6900,9 +6900,11 @@ bottom line. Notebook tools are on-demand; raw log is immutable.";
                     self.popup_scroll = 0;
                 }
                 if node_cache_stale(&self.node_cache, &id, tick) {
-                    let text = Notebook::load_existing(&id, &notebook_root())
-                        .map(|n| n.last_cells_text(20))
-                        .unwrap_or_else(|| "No notebook yet for this agent.".to_string());
+                    let text = scrub_raw_group_ids(
+                        &Notebook::load_existing(&id, &notebook_root())
+                            .map(|n| n.last_cells_text(20))
+                            .unwrap_or_else(|| "No notebook yet for this agent.".to_string()),
+                    );
                     self.node_cache = Some((id.clone(), tick, text));
                 }
                 let cached = self
