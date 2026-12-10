@@ -1231,7 +1231,7 @@ impl App {
                 cwd,
                 notebook: Arc::new(Mutex::new(nb)),
                 board,
-                registry,
+                registry: registry.clone(),
                 config,
                 interrupt,
                 system_prompt,
