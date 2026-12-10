@@ -5456,12 +5456,19 @@ impl App {
         };
         let centered_x =
             |len: usize| -> u16 { box_area.x + (box_area.width.saturating_sub(len as u16)) / 2 };
+        // Clamp every rect to the messages area: at narrow widths the
+        // full-length text rects extend past the buffer and ratatui
+        // panics indexing (width, y). Paragraph truncates to the rect.
+        let fit_w = |x: u16, len: usize| -> u16 {
+            (len as u16).min((area.x + area.width).saturating_sub(x))
+        };
+        let qx = centered_x(question.chars().count());
         f.render_widget(
             Paragraph::new(Span::styled(question, theme::body())),
             Rect {
-                x: centered_x(question.chars().count()),
+                x: qx,
                 y: box_area.y,
-                width: question.chars().count() as u16,
+                width: fit_w(qx, question.chars().count()),
                 height: 1,
             },
         );
@@ -5473,26 +5480,29 @@ impl App {
             let r = Rect {
                 x,
                 y: box_area.y + 1,
-                width: text.chars().count() as u16,
+                width: fit_w(x, text.chars().count()),
                 height: 1,
             };
-            f.render_widget(
-                Paragraph::new(Span::styled(text.clone(), self.chip_style_at(r))),
-                r,
-            );
-            match id {
-                "ask" => self.empty_ask_rect = Some(r),
-                "new" => self.empty_new_rect = Some(r),
-                _ => {}
+            if r.width > 0 {
+                f.render_widget(
+                    Paragraph::new(Span::styled(text.clone(), self.chip_style_at(r))),
+                    r,
+                );
+                match id {
+                    "ask" => self.empty_ask_rect = Some(r),
+                    "new" => self.empty_new_rect = Some(r),
+                    _ => {}
+                }
             }
             x += text.chars().count() as u16 + 1;
         }
+        let hx = centered_x(hint.chars().count());
         f.render_widget(
             Paragraph::new(Span::styled(hint, theme::subtle())),
             Rect {
-                x: centered_x(hint.chars().count()),
+                x: hx,
                 y: box_area.y + 2,
-                width: hint.chars().count() as u16,
+                width: fit_w(hx, hint.chars().count()),
                 height: 1,
             },
         );
