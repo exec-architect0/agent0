@@ -266,7 +266,10 @@ impl Registry {
                 job_group: None,
                 title: title.to_string(),
                 task: title.to_string(),
-                status: AgentStatus::Running,
+                // Idle at birth: a fresh chat root has no runner, so it
+                // must never read Running (sidebar/graph spinner) until
+                // `mark_root_running` flips it at turn start.
+                status: AgentStatus::Completed,
                 cwd: cwd.display().to_string(),
                 worktree: None,
                 notebook_dir: nb_dir.display().to_string(),
@@ -745,17 +748,24 @@ impl Registry {
 
 /// Start-of-turn transition to `Running` for `id`: sets `Running`
 /// (clearing `paused_mid_run`, touching activity, persisting) unless the
-/// agent is terminal `Completed`/`Killed` (or unknown), in which case it
-/// is left unchanged. Returns true when the agent is now `Running`.
+/// agent is terminal `Killed` (or a non-root `Completed` subagent), in
+/// which case it is left unchanged. Returns true when the agent is now
+/// `Running`.
+///
+/// Roots (level 0, no parent, no job group) are the exception: they rest
+/// at `Completed` between turns and are reused by every later turn, so
+/// a root `Completed` flips back to `Running` here. Subagent `Completed`
+/// stays terminal — wake/complete paths must never resurrect it.
 ///
 /// Main/TUI turn starters should call this instead of flipping status
-/// inline: it is the single funnel that keeps a Completed/Killed root
-/// from being resurrected to Running at turn start.
+/// inline: it is the single funnel that keeps terminal agents from
+/// being resurrected to Running at turn start.
 pub fn mark_running(reg: &mut Registry, id: &str) -> bool {
     let Some(a) = reg.agents.get_mut(id) else {
         return false;
     };
-    if matches!(a.status, AgentStatus::Completed | AgentStatus::Killed) {
+    let is_root = a.level == 0 && a.parent.is_none() && a.job_group.is_none();
+    if a.status == AgentStatus::Killed || (a.status == AgentStatus::Completed && !is_root) {
         return false;
     }
     a.status = AgentStatus::Running;
@@ -3490,8 +3500,11 @@ mod tests {
             AgentStatus::Paused
         );
         assert!(reg.agents.get(&peers[0]).unwrap().paused_mid_run);
-        // L0 main untouched
-        assert_eq!(reg.agents.get(&main).unwrap().status, AgentStatus::Running);
+        // L0 main untouched (created Completed/idle, never Running)
+        assert_eq!(
+            reg.agents.get(&main).unwrap().status,
+            AgentStatus::Completed
+        );
     }
     #[test]
     fn wake_note_paused_vs_after_parent() {
@@ -4171,6 +4184,9 @@ mod tests {
         assert!(*rx.borrow(), "pause_agent must signal own interrupt");
         clear_agent_interrupt(&id);
         // Terminal guards: pause/stop/archive never overwrite Completed.
+        // Make it a non-root subagent first: root Completed is the idle
+        // resting state and may re-enter Running via mark_running.
+        reg.agents.get_mut(&id).unwrap().parent = Some(main.clone());
         reg.agents.get_mut(&id).unwrap().status = AgentStatus::Completed;
         for msg in [
             reg.pause_agent(&id).unwrap(),

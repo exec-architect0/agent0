@@ -545,7 +545,7 @@ fn command_summary(tool: &str, args: &Value) -> String {
         }
         "glob" => format!("glob {}", get("pattern")),
         "board_send" => format!("board->{}: {}", get("to"), truncate(&get("message"), 120)),
-        "delegate" => format!("delegate: {}", truncate(&get("task"), 160)),
+        "delegate" => truncate(&get("task"), 160),
         "notebook_edit_note" => format!(
             "footnote exec {}: {}",
             args.get("exec_id").and_then(|v| v.as_u64()).unwrap_or(0),

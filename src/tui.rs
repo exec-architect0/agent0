@@ -171,6 +171,11 @@ pub struct ChatSession {
     /// Spins in the transcript while present; cleared by `\u{2}TOOL:`.
     #[serde(default)]
     pub live_tool: Option<(String, String)>,
+    /// Tools finished this turn, in order `(name, summary)`. Rendered as
+    /// static rows while the following provider call streams, so a tool
+    /// row never vanishes between its execution and TurnDone synthesis.
+    #[serde(default)]
+    pub live_done_tools: Vec<(String, String)>,
     /// Accumulated reasoning text from `\u{1}REASON:` delta markers.
     /// Captured into the per-turn Thought row at TurnDone.
     #[serde(default)]
@@ -466,6 +471,7 @@ struct MsgCacheKey {
     board_running: bool,
     pending_key: String,
     live_tool_key: String,
+    live_done_key: String,
     live_reasoning_len: usize,
     live_expanded: bool,
     expanded_hash: u64,
@@ -798,6 +804,7 @@ impl App {
             c.running = false;
             c.streaming.clear();
             c.live_tool = None;
+            c.live_done_tools.clear();
             c.live_reasoning.clear();
             c.last_delta_ms = 0;
             c.turn_started_ms = 0;
@@ -1123,6 +1130,7 @@ impl App {
             last_used_ms: now_unix_ms(),
             turn_started_ms: 0,
             live_tool: None,
+            live_done_tools: Vec::new(),
             live_reasoning: String::new(),
             last_delta_ms: 0,
             live_expanded: false,
@@ -1215,6 +1223,7 @@ impl App {
             c.turn_started_ms = now_ms_local();
             c.streaming.clear();
             c.live_tool = None;
+            c.live_done_tools.clear();
             c.live_reasoning.clear();
             c.last_delta_ms = 0;
             c.live_expanded = false;
@@ -1674,15 +1683,10 @@ impl App {
             }
             "quit" | "exit" => self.should_quit = true,
 
-            // Model & provider
-            "models" | "model" if args.trim().is_empty() => self.open_models(),
-            "model" => {
-                let name = args.trim().to_string();
-                self.active_mut().model = name.clone();
-                self.config.active_model = name.clone();
-                let _ = self.config.save();
-                self.set_status(format!("model -> {name}"));
-            }
+            // Model & provider: /model and /models are picker-only
+            // (any typed argument is ignored — selection happens in the
+            // picker, never by parsing a model name out of the input).
+            "models" | "model" => self.open_models(),
             "provider" | "providers" | "connect" => self.open_provider(),
             "disconnect" => {
                 self.config.active_provider.clear();
@@ -2672,7 +2676,9 @@ impl App {
                                     c.live_tool = Some((name, summary));
                                 }
                                 DeltaSeg::ToolDone { .. } => {
-                                    c.live_tool = None;
+                                    if let Some(done) = c.live_tool.take() {
+                                        c.live_done_tools.push(done);
+                                    }
                                 }
                                 DeltaSeg::Text(t) => {
                                     c.streaming.push_str(&t);
@@ -2759,6 +2765,7 @@ impl App {
                         // row's expanded body, then clear all live state.
                         let captured_reasoning = std::mem::take(&mut c.live_reasoning);
                         c.live_tool = None;
+                        c.live_done_tools.clear();
                         c.last_delta_ms = 0;
                         c.live_expanded = false;
                         // Scratch (/btw) answers are shown but never enter history.
@@ -2829,6 +2836,7 @@ impl App {
                         c.turn_started_ms = 0;
                         c.streaming.clear();
                         c.live_tool = None;
+                        c.live_done_tools.clear();
                         c.live_reasoning.clear();
                         c.last_delta_ms = 0;
                         c.live_expanded = false;
@@ -2864,6 +2872,7 @@ impl App {
                         c.running = false;
                         c.turn_started_ms = 0;
                         c.live_tool = None;
+                        c.live_done_tools.clear();
                         c.live_reasoning.clear();
                         c.last_delta_ms = 0;
                         c.live_expanded = false;
@@ -2934,7 +2943,11 @@ impl App {
                     ok,
                     note,
                 } => {
-                    self.set_status(truncate_words(&note, 120));
+                    // Success is silent (the transcript/input already
+                    // reflect it); only failures surface a status line.
+                    if !ok {
+                        self.set_status(truncate_words(&note, 120));
+                    }
                     if ok {
                         if let Some(p) = prompt {
                             if self.active_id == chat_id {
@@ -3293,7 +3306,7 @@ impl App {
                 if regenerate {
                     self.start_turn(user.text.clone(), true);
                 } else {
-                    self.set_status("message reverted");
+                    self.set_status("");
                 }
             }
         }
@@ -4751,19 +4764,16 @@ impl App {
         self.draw_picker(f);
     }
 
-    /// Sidebar dot for a chat: spinner ONLY while this chat is running
-    /// (`chat.running`) or ITS root agent is Running (per-chat gate —
-    /// never a global "anything running" flag); a green `●` ONLY for
-    /// unread chats; otherwise a blank gutter. Stale Running roots are
-    /// settled on boot and fresh roots start Completed, so an idle
-    /// current chat never spins.
-    fn chat_dot(reg: &Registry, chat: &ChatSession, at: u64) -> (&'static str, Style) {
-        let root_running = reg
-            .agents
-            .get(&chat.agent_id)
-            .map(|a| is_spinning_status(a.status))
-            .unwrap_or(false);
-        chat_gutter(chat.running || root_running, chat.unread, at)
+    /// Sidebar dot for a chat: spinner ONLY while this process is
+    /// running this chat's turn (`chat.running`); a green `●` ONLY for
+    /// unread chats; otherwise a blank gutter. The registry snapshot is
+    /// deliberately NOT consulted: it lags the live `Arc` by up to the
+    /// cache TTL and fresh roots were historically created `Running`,
+    /// both of which made idle chats spin. `chat.running` is owned by
+    /// this process's turn lifecycle (set at send, cleared at
+    /// TurnDone/TurnError, false after restart recovery).
+    fn chat_dot(_reg: &Registry, chat: &ChatSession, at: u64) -> (&'static str, Style) {
+        chat_gutter(chat.running, chat.unread, at)
     }
 
     fn draw_sidebar_rail(&mut self, f: &mut Frame, area: Rect, _tick: u64) {
@@ -5125,6 +5135,12 @@ impl App {
                 board_running,
                 pending_key,
                 live_tool_key,
+                live_done_key: chat
+                    .live_done_tools
+                    .iter()
+                    .map(|(n, sm)| format!("{n}:{sm}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 live_reasoning_len: theme::char_len(&chat.live_reasoning),
                 live_expanded: chat.live_expanded,
                 expanded_hash: expanded_hash(&chat.messages),
@@ -5175,6 +5191,21 @@ impl App {
                 let mut live_thinking_line: Option<usize> = None;
                 let mut live_spin_line: Option<usize> = None;
                 let mut live_spin: Option<(String, String)> = None;
+                // Finished-this-turn tool rows stay visible (static)
+                // while the next provider call streams — otherwise the
+                // row vanishes at ToolDone and only pops back above the
+                // assistant text when TurnDone synthesises the turn.
+                if chat.running {
+                    for (name, summary) in &chat.live_done_tools {
+                        lines.push(Line::from(Span::styled(
+                            format!("\u{21b3} {name}: {summary}"),
+                            theme::muted(),
+                        )));
+                    }
+                    if !chat.live_done_tools.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                }
                 if chat.running {
                     if let Some((name, summary)) = &chat.live_tool {
                         live_spin_line = Some(lines.len());
@@ -7889,8 +7920,18 @@ fn render_messages(
             };
             lines.push(pad(&header, thought_style));
             if is_expanded {
-                if let Some(clock) = format_clock_hms(m.ts_ms) {
-                    lines.push(pad(&format!("started {clock}"), thought_style));
+                // m.ts_ms is the END (assistant stamp); base_ts is this
+                // turn's start (the user row's stamp).
+                let start_ts = if base_ts > 0 { base_ts } else { m.ts_ms };
+                let span = match (format_clock_hms(start_ts), format_clock_hms(m.ts_ms), &dur) {
+                    (Some(s0), Some(e0), Some(d)) => {
+                        Some(format!("started {s0} · ended {e0} · {d}"))
+                    }
+                    (Some(s0), _, _) => Some(format!("started {s0}")),
+                    _ => None,
+                };
+                if let Some(span) = span {
+                    lines.push(pad(&span, thought_style));
                 }
                 // Expanded body: captured reasoning (in tool_out) when
                 // present, else the row text — always markdown-rendered.
@@ -8162,7 +8203,7 @@ fn summarize_tool_args(tool: &str, args: &serde_json::Value) -> String {
         ),
         "glob" => format!("glob {}", get("pattern")),
         "board_send" => format!("board->{}: {}", get("to"), get("message")),
-        "delegate" => format!("delegate: {}", get("task")),
+        "delegate" => get("task").to_string(),
         _ => get("command").to_string(),
     };
     let raw = if raw.is_empty() {
@@ -8174,23 +8215,21 @@ fn summarize_tool_args(tool: &str, args: &serde_json::Value) -> String {
 }
 
 /// Chronological per-turn synthesis: exactly one Thought row (summary =
-/// first assistant line, else `called {tools}`, else first reasoning
-/// line), then the tool rows, then the assistant text. Thought duration
-/// renders from assistant_ts - user_ts; its expanded body is the
-/// captured live reasoning, else the full assistant text.
+/// first captured-reasoning line, else `called {tools}`, else first
+/// assistant line), then the tool rows, then the assistant text. The
+/// assistant line is LAST resort: using it first made the Thought row
+/// duplicate the answer text verbatim under a Thought header. Thought
+/// duration renders from assistant_ts - user_ts; its expanded body is
+/// the captured live reasoning, else the full assistant text.
 fn synthesise_turn_messages(
     tool_rows: Vec<DisplayMsg>,
     assistant: Option<DisplayMsg>,
     captured_reasoning: String,
 ) -> Vec<DisplayMsg> {
-    let thought_text = assistant
-        .as_ref()
-        .and_then(|a| {
-            a.text
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_string())
-        })
+    let thought_text = captured_reasoning
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| {
             if tool_rows.is_empty() {
@@ -8206,10 +8245,15 @@ fn synthesise_turn_messages(
             }
         })
         .or_else(|| {
-            captured_reasoning
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_string())
+            assistant
+                .as_ref()
+                .and_then(|a| {
+                    a.text
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
         })
         .or_else(|| assistant.as_ref().map(|_| String::new()));
     let mut out: Vec<DisplayMsg> = Vec::new();
@@ -8241,6 +8285,28 @@ fn synthesise_turn_messages(
 /// one-line tool row whose full output comes from the matching tool
 /// message (filled by tool_call_id). No per-step Thought rows — the
 /// TurnDone handler synthesises ONE Thought row per user turn.
+/// Display-only scrub: raw `group-<n>` tokens (kept in notebook output
+/// because `revert_from` parses them) read as plain `group` in rows.
+fn scrub_raw_group_ids(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with("group-") {
+            let rest = &text[i + 6..];
+            let ndig = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if ndig > 0 {
+                out.push_str("group");
+                i += 6 + ndig;
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 fn tool_rows_from_history(history: &[ChatMessage]) -> Vec<DisplayMsg> {
     let mut out_by_id: HashMap<String, String> = HashMap::new();
     for m in history {
@@ -8256,7 +8322,7 @@ fn tool_rows_from_history(history: &[ChatMessage]) -> Vec<DisplayMsg> {
             continue;
         }
         for tc in &m.tool_calls {
-            let tool_out = out_by_id.get(&tc.id).cloned().unwrap_or_default();
+            let tool_out = scrub_raw_group_ids(&out_by_id.get(&tc.id).cloned().unwrap_or_default());
             let tool_cmd = summarize_tool_args(&tc.name, &tc.arguments);
             let first_out = tool_out.lines().next().unwrap_or("").trim();
             let text = if first_out.is_empty() {
@@ -8471,28 +8537,39 @@ fn md_render_lines(text: &str, width: usize) -> Vec<Line<'static>> {
 fn synth_rows_from_cells(cells: &[crate::notebook::Cell]) -> Vec<DisplayMsg> {
     cells
         .iter()
-        .map(|c| match c.kind.as_str() {
-            "tool" => {
-                let first_out = c.output_preview.lines().next().unwrap_or("").trim();
-                let mut m = DisplayMsg::new(
-                    "tool",
-                    format!("↳ {}: {} · {}", c.tool, c.command_summary, first_out),
-                );
-                m.tool_name = c.tool.clone();
-                m.tool_cmd = c.command_summary.clone();
-                m.tool_out = c.output_preview.clone();
-                m
-            }
-            "note" => {
-                let mut text = c.command_summary.clone();
-                if !c.footnotes.is_empty() {
-                    text.push_str(&format!("\n{}", c.footnotes.join("\n")));
+        .map(|c| {
+            let mut m = match c.kind.as_str() {
+                "tool" => {
+                    let cmd = scrub_raw_group_ids(&c.command_summary);
+                    let out = scrub_raw_group_ids(&c.output_preview);
+                    let first_out = out.lines().next().unwrap_or("").trim();
+                    let mut m =
+                        DisplayMsg::new("tool", format!("↳ {}: {} · {}", c.tool, cmd, first_out));
+                    m.tool_name = c.tool.clone();
+                    m.tool_cmd = cmd;
+                    m.tool_out = out;
+                    m
                 }
-                let mut m = DisplayMsg::new("assistant", text);
-                m.thought = true;
-                m
-            }
-            _ => DisplayMsg::new("system", c.command_summary.clone()),
+                "note" if c.tool == "user_input" => {
+                    // Turn-input notes are USER rows carrying the prompt
+                    // in output_preview — rendering command_summary
+                    // ("turn input") as a Thought made every popup log
+                    // show duplicate Thought · turn input rows.
+                    DisplayMsg::new("user", c.output_preview.clone())
+                }
+                "note" => {
+                    let mut text = c.command_summary.clone();
+                    if !c.footnotes.is_empty() {
+                        text.push_str(&format!("\n{}", c.footnotes.join("\n")));
+                    }
+                    let mut m = DisplayMsg::new("assistant", text);
+                    m.thought = true;
+                    m
+                }
+                _ => DisplayMsg::new("system", c.command_summary.clone()),
+            };
+            m.ts_ms = c.created_ms;
+            m
         })
         .collect()
 }
@@ -9836,6 +9913,7 @@ mod tests {
             last_used_ms: 0,
             turn_started_ms: 0,
             live_tool: None,
+            live_done_tools: Vec::new(),
             live_reasoning: String::new(),
             last_delta_ms: 0,
             live_expanded: false,
@@ -10298,7 +10376,9 @@ mod tests {
         let out = synthesise_turn_messages(vec![tool], Some(assistant), "because".into());
         assert_eq!(out.len(), 3);
         assert!(out[0].thought, "first row must be the Thought row");
-        assert_eq!(out[0].text, "done");
+        // Summary is the reasoning's first line; the assistant's first
+        // line ("done") belongs to the answer row, never the Thought.
+        assert_eq!(out[0].text, "because");
         assert_eq!(out[0].tool_out, "because");
         assert_eq!(out[1].role, "tool");
         assert_eq!(out[2].role, "assistant");
@@ -10330,6 +10410,7 @@ mod tests {
                 board_running: false,
                 pending_key: String::new(),
                 live_tool_key: String::new(),
+                live_done_key: String::new(),
                 live_reasoning_len: 0,
                 live_expanded: false,
                 expanded_hash: 0,

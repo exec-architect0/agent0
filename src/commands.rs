@@ -301,10 +301,10 @@ pub fn builtins() -> Vec<CommandEntry> {
             "model",
             "model",
             &[],
-            "Show or set the active model",
+            "Open the model picker",
             Cat::ModelProvider,
-            "/model <name>",
-            Kind::Inline,
+            "/model",
+            Kind::Picker(Pick::Models),
         ),
         entry(
             "provider",
